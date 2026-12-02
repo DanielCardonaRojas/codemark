@@ -5310,7 +5310,7 @@ mod tests {
     // ---------------------------------------------------------------------
     // Live refresh: writes another process commits to the database rebuild the
     // panels (via `PRAGMA data_version` + `content_version`), debounced and
-    // deferred while the user is busy. Time is moved
+    // deferred while the user is busy; `R` reloads on demand. Time is moved
     // forward by backdating the debounce instants (`elapse`), not by sleeping.
     // ---------------------------------------------------------------------
 
@@ -5555,5 +5555,25 @@ mod tests {
             vec!["tagged".to_string()],
             "and still narrows the list"
         );
+    }
+
+    #[test]
+    fn capital_r_reloads_immediately() {
+        let (mut layout, root, rt) = live_layout();
+        let _rt = rt.enter();
+        layout.set_focus(FocusArea::ContentPanel);
+        external_insert(&root, "now");
+
+        let key = ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('R'),
+            ratatui::crossterm::event::KeyModifiers::SHIFT,
+        );
+        assert!(layout.handle_event(&crate::event::Event::Key(key)));
+
+        assert_eq!(listed_collection_ids(&mut layout), vec!["now".to_string()]);
+        assert_eq!(layout.pending_notification.take().map(|n| n.message), Some("Reloaded".into()));
+        // The baseline moved with the reload, so the poll doesn't repeat it.
+        settle(&mut layout);
+        assert!(layout.pending_external_reload.is_none());
     }
 }

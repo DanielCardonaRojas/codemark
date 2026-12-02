@@ -29,6 +29,7 @@ impl BrowserLayout {
             ("Esc", "Back/Cancel"),
             ("s", "Focus search"),
             ("/", "Filter"),
+            ("R", "Reload from disk"),
             ("[", "Previous tab"),
             ("]", "Next tab"),
         ];
