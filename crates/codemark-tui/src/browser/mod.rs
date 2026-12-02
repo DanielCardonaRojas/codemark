@@ -5437,11 +5437,29 @@ mod tests {
         elapse(&mut layout, events::INPUT_IDLE);
         tick(&mut layout);
         assert!(listed_collection_ids(&mut layout).is_empty());
+        layout.previous_focus = None;
+
+        // And the search bar, even after a pause in typing.
+        layout.set_focus(FocusArea::Search);
+        elapse(&mut layout, events::INPUT_IDLE);
+        tick(&mut layout);
+        assert!(listed_collection_ids(&mut layout).is_empty());
 
         // Once the user is idle again, the pending reload runs.
-        layout.previous_focus = None;
+        layout.set_focus(FocusArea::ContentPanel);
         tick(&mut layout);
         assert_eq!(listed_collection_ids(&mut layout), vec!["later".to_string()]);
+    }
+
+    #[test]
+    fn a_reload_drops_results_computed_before_it() {
+        let (mut layout, root, rt) = live_layout();
+        let _rt = rt.enter();
+        let (generation, request) = (layout.health_generation, layout.active_preview_request);
+        external_insert(&root, "x");
+        settle(&mut layout);
+        assert_ne!(layout.health_generation, generation, "older health batches are dropped");
+        assert_ne!(layout.active_preview_request, request, "an in-flight preview is dropped");
     }
 
     #[test]

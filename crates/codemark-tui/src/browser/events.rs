@@ -255,7 +255,8 @@ impl BrowserLayout {
     /// view shows (agent heartbeats) are ignored. A change
     /// is debounced: the reload runs once no further change has been seen for
     /// [`EXTERNAL_WRITE_SETTLE`], so a burst of CLI calls rebuilds once, and
-    /// it waits while a dialog or input field is open, or until input has been
+    /// it waits while a dialog, the search bar or the filter input is open, or
+    /// until input has been
     /// idle for [`INPUT_IDLE`], so the lists never shift under the user's
     /// cursor. Returns whether a reload ran.
     fn poll_external_writes(&mut self) -> bool {
@@ -268,6 +269,7 @@ impl BrowserLayout {
             || now.duration_since(self.last_input_at) < INPUT_IDLE
             || self.has_active_dialog()
             || !self.should_handle_keybindings()
+            || self.focus == FocusArea::Search
         {
             return false;
         }
@@ -323,6 +325,13 @@ impl BrowserLayout {
         // reads (see `refresh_all_panels_inner`), so the poll won't repeat
         // this reload yet still catches a write that lands while it runs.
         self.pending_external_reload = None;
+
+        // Results computed from the pre-reload state must not land on the
+        // rebuilt panels: advance the health epoch so an older live-health
+        // batch is dropped on arrival, and drop any in-flight bookmark
+        // preview. (A `Full` reload repeats both in `forget_grammar_state`.)
+        self.health_generation = self.health_generation.wrapping_add(1);
+        self.cancel_inflight_preview();
 
         if scope == ReloadScope::Full {
             // The user may have logged in or out via the CLI. Reload the
