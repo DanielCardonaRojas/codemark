@@ -200,7 +200,7 @@ pub struct BrowserLayout {
     /// database, keyed by its path. A content change means another process
     /// (the CLI, an agent's skill) wrote something the panels show, so they
     /// are rebuilt (see `poll_external_writes`).
-    db_versions: HashMap<std::path::PathBuf, (i64, Option<i64>)>,
+    db_versions: HashMap<std::path::PathBuf, events::ChangeMarkers>,
     /// When the most recent external write not yet reloaded was seen. The
     /// reload waits until writes go quiet so a burst of CLI calls rebuilds once.
     pending_external_reload: Option<std::time::Instant>,
@@ -366,10 +366,8 @@ impl BrowserLayout {
         // Record the change markers before anything is read, so a write that
         // lands while the panels load is caught by the first external-write
         // poll instead of becoming its baseline.
-        let db_versions: HashMap<_, _> = db
-            .data_version()
-            .ok()
-            .map(|data| (db.path().to_path_buf(), (data, db.content_version().ok())))
+        let db_versions: HashMap<_, _> = events::ChangeMarkers::read(&db)
+            .map(|markers| (db.path().to_path_buf(), markers))
             .into_iter()
             .collect();
 
@@ -1990,6 +1988,11 @@ impl BrowserLayout {
                     let query = query.clone();
                     self.active_search_request = self.active_search_request.wrapping_add(1);
                     let request_id = self.active_search_request;
+                    // A re-run still in flight for this panel from an earlier
+                    // reload is superseded: forget its marker so its (older)
+                    // result is dropped on arrival instead of overwriting this
+                    // one. Re-runs for other panels stay.
+                    self.reconcile_search_requests.retain(|_, target| *target != idx);
                     self.reconcile_search_requests.insert(request_id, idx);
                     self.left_pane.search.set_loading(true);
                     match tab {
@@ -5403,6 +5406,24 @@ mod tests {
 
         assert!(layout.pending_external_reload.is_none());
         assert!(listed_collection_ids(&mut layout).is_empty());
+    }
+
+    #[test]
+    fn an_own_write_is_not_blamed_on_a_later_bookkeeping_commit() {
+        let (mut layout, root, rt) = live_layout();
+        let _rt = rt.enter();
+        // The TUI writes content itself (bumps content_version, not data_version)…
+        layout.workspace.focus_db().insert_collection(&e2e_collection("mine", "mine")).unwrap();
+        tick(&mut layout);
+        // …then another process commits bookkeeping only.
+        let other = Database::open(&root.join(".codemark").join("codemark.db")).expect("open");
+        other
+            .conn()
+            .execute("UPDATE schema_meta SET value = value WHERE key = 'created_at'", [])
+            .expect("bookkeeping write");
+        tick(&mut layout);
+
+        assert!(layout.pending_external_reload.is_none(), "own write blamed on the heartbeat");
     }
 
     #[test]

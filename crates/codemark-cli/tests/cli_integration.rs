@@ -535,6 +535,7 @@ fn add_from_snippet() {
         .args(["add-from-snippet", "--file", &cm.fixture("rust/auth_service.rs"), "--tag", "auth"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .spawn()
         .and_then(|mut child| {

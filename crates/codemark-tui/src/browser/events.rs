@@ -25,6 +25,28 @@ pub(super) const EXTERNAL_WRITE_SETTLE: std::time::Duration = std::time::Duratio
 /// the lists never rebuild while the user is navigating them.
 pub(super) const INPUT_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Per-database markers the external-write poll compares against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChangeMarkers {
+    /// `PRAGMA data_version`: moves on any other connection's commit.
+    pub(super) data: i64,
+    /// The trigger-maintained `content_version` (`None` if unavailable).
+    pub(super) content: Option<i64>,
+    /// This connection's `total_changes()`, to recognize its own writes.
+    pub(super) own_changes: u64,
+}
+
+impl ChangeMarkers {
+    /// Read the current markers of `db`.
+    pub(super) fn read(db: &codemark_core::storage::db::Database) -> Option<Self> {
+        Some(Self {
+            data: db.data_version().ok()?,
+            content: db.content_version().ok(),
+            own_changes: db.conn().total_changes(),
+        })
+    }
+}
+
 /// What [`BrowserLayout::reload_from_disk`] re-reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReloadScope {
@@ -291,19 +313,31 @@ impl BrowserLayout {
         let mut changed = false;
         for (_, db) in self.workspace.dbs() {
             let Ok(data) = db.data_version() else { continue };
+            // This connection's own writes leave `data_version` alone but do
+            // bump `content_version`; `total_changes` (an in-memory counter)
+            // tells us they happened, so the content baseline is refreshed
+            // and a later unrelated commit (a heartbeat) isn't blamed for them.
+            let own = db.conn().total_changes();
             let path = db.path().to_path_buf();
             let previous = self.db_versions.get(&path).copied();
-            if previous.is_some_and(|(d, _)| d == data) {
+            if let Some(prev) = previous
+                && prev.data == data
+            {
+                if prev.own_changes != own {
+                    let content = db.content_version().ok();
+                    self.db_versions
+                        .insert(path, ChangeMarkers { content, own_changes: own, ..prev });
+                }
                 continue;
             }
             let content = db.content_version().ok();
-            self.db_versions.insert(path, (data, content));
-            let Some((_, previous_content)) = previous else { continue };
-            if content.is_none() || content != previous_content {
+            self.db_versions.insert(path, ChangeMarkers { data, content, own_changes: own });
+            let Some(prev) = previous else { continue };
+            if content.is_none() || content != prev.content {
                 tracing::debug!(
                     target: "codemark::db",
                     path = %db.path().display(),
-                    ?previous_content,
+                    previous_content = ?prev.content,
                     ?content,
                     "displayed content changed by another process"
                 );
@@ -331,6 +365,7 @@ impl BrowserLayout {
         // batch is dropped on arrival, and drop any in-flight bookmark
         // preview. (A `Full` reload repeats both in `forget_grammar_state`.)
         self.health_generation = self.health_generation.wrapping_add(1);
+        let preview_was_loading = self.pending_preview.is_some() || self.inflight_preview.is_some();
         self.cancel_inflight_preview();
 
         if scope == ReloadScope::Full {
@@ -367,6 +402,14 @@ impl BrowserLayout {
         // the visible tab) so selecting one can't open a missing item; the
         // narrowed list stays put.
         self.reconcile_preserved_search_rows();
+
+        // A preview that was still loading for the selected row was cancelled
+        // above, and the rebuild only re-renders what was already on screen:
+        // ask again for the selection so the right pane doesn't keep showing
+        // the previous item.
+        if preview_was_loading {
+            self.update_content_live_preview();
+        }
     }
 
     /// If a debounced preview request is due, spawn the background resolve.
