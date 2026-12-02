@@ -985,7 +985,7 @@ impl BrowserLayout {
     /// Spawn a background task that resolves `bookmarks` against the db at
     /// `db_path` and sends `LiveHealthBatch` events tagged with `repo_root` to
     /// update the list health dots progressively.
-    fn spawn_live_health_task_for(
+    pub(super) fn spawn_live_health_task_for(
         &self,
         repo_root: Option<String>,
         db_path: std::path::PathBuf,

@@ -2233,9 +2233,10 @@ impl BrowserLayout {
         // don't collide on shared ids). With a tag/branch filter checked,
         // rebuild the content lists narrowed by it instead (it spawns the
         // health resolution for the filtered set itself).
+        // (Tours are left as the filter path builds them, like a manual filter
+        // toggle: re-merging the cached remote rows would undo the filter.)
         if self.has_active_tag_or_branch_filter() {
             self.update_tours_collections_inner(preserve_search);
-            self.rebuild_tours_panel();
         } else {
             self.spawn_live_health_all_repos();
         }
@@ -2873,12 +2874,20 @@ impl BrowserLayout {
         self.update_tours_collections_inner(false);
     }
 
-    /// Whether any tag or branch filter is checked.
+    /// Whether any tag filter, or a branch filter that applies to the active
+    /// tab, is checked.
     fn has_active_tag_or_branch_filter(&self) -> bool {
-        self.left_pane.filters_panel.panels.iter().take(2).any(|c| match c {
+        let applies = if self.branch_filter_applies() { 2 } else { 1 };
+        self.left_pane.filters_panel.panels.iter().take(applies).any(|c| match c {
             TabContent::List(p) => p.active_item_count() > 0,
             _ => false,
         })
+    }
+
+    /// Branch filters apply to Collections and Tours only: bookmarks have no
+    /// branch, and the Bookmarks tab hides the Branches filter.
+    fn branch_filter_applies(&self) -> bool {
+        self.active_content_tab() != Some(ContentTab::Bookmarks)
     }
 
     /// Body of [`Self::update_tours_collections`]. With `preserve_search`, a
@@ -2896,23 +2905,30 @@ impl BrowserLayout {
             })
             .unwrap_or_default();
 
-        let active_branches = self
-            .left_pane
-            .filters_panel
-            .panels
-            .get(1)
-            .and_then(|c| match c {
-                TabContent::List(p) => Some(p.active_items()),
-                _ => None,
-            })
-            .unwrap_or_default();
+        // Bookmarks carry no branch and the Bookmarks tab hides Branches, so
+        // a branch checked on another tab must not filter them all out.
+        let active_branches = if self.branch_filter_applies() {
+            self.left_pane
+                .filters_panel
+                .panels
+                .get(1)
+                .and_then(|c| match c {
+                    TabContent::List(p) => Some(p.active_items()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let dbs: Vec<_> = self.workspace.dbs().collect();
         let multi = dbs.len() > 1;
 
         let mut collection_items = Vec::new();
         let mut tour_items = Vec::new();
         let mut bookmark_items = Vec::new();
-        let mut all_filtered_bookmarks = Vec::new();
+        // Filtered bookmarks per repo, so each health pass resolves against
+        // its own repo and tags its results with that repo's root.
+        let mut filtered_by_repo = Vec::new();
 
         for (root, db) in dbs {
             let repo_name = tabbed_panel::repo_display_name(root);
@@ -3030,7 +3046,11 @@ impl BrowserLayout {
                     .collect();
 
                 bookmark_items.extend(filtered_items);
-                all_filtered_bookmarks.extend(filtered_bookmarks);
+                filtered_by_repo.push((
+                    db_repo_root(db),
+                    db.path().to_path_buf(),
+                    filtered_bookmarks,
+                ));
             }
         }
 
@@ -3046,8 +3066,11 @@ impl BrowserLayout {
                 p.set_items(items);
             }
         }
-        // Spawn background live health resolution for filtered bookmarks
-        self.spawn_live_health_task(all_filtered_bookmarks);
+        // Spawn background live health resolution for the filtered bookmarks,
+        // one pass per repo (like `spawn_live_health_all_repos`).
+        for (repo_root, db_path, bookmarks) in filtered_by_repo {
+            self.spawn_live_health_task_for(repo_root, db_path, bookmarks);
+        }
 
         // A tag/branch toggle rebuilds the collection rows from the (cached) live
         // health; refresh the cache so newly-relevant collections are current.
@@ -5460,6 +5483,23 @@ mod tests {
         settle(&mut layout);
         assert_ne!(layout.health_generation, generation, "older health batches are dropped");
         assert_ne!(layout.active_preview_request, request, "an in-flight preview is dropped");
+    }
+
+    #[test]
+    fn a_branch_checked_elsewhere_does_not_filter_bookmarks() {
+        let (mut layout, _root, rt) = live_layout();
+        let _rt = rt.enter();
+        let branches = layout.left_pane.filters_panel.get_list_panel_mut(1).unwrap();
+        branches.set_items(vec![PanelItem::new("main").user_data("main")]);
+        branches.activate_by_user_data("main");
+
+        let bookmarks = layout.tab_position(ContentTab::Bookmarks);
+        layout.left_pane.content_panel.tabs.set_selected(bookmarks);
+        assert!(!layout.has_active_tag_or_branch_filter(), "Bookmarks hide Branches");
+
+        let collections = layout.tab_position(ContentTab::Collections);
+        layout.left_pane.content_panel.tabs.set_selected(collections);
+        assert!(layout.has_active_tag_or_branch_filter(), "Collections honor it");
     }
 
     #[test]
