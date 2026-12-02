@@ -76,6 +76,20 @@ These work from anywhere (except while typing in the search bar, unless noted):
 | `,` | Toggle the settings overlay |
 | `s` | Focus the search bar |
 | `/` | Enter filter mode |
+| `R` | Reload everything from disk (the same reload as refocusing the terminal) |
+
+### Live updates
+
+The dashboard notices when another process (the CLI, or an agent using the
+codemark skill) writes to an open repo's database, and rebuilds its lists within
+about a second. You don't need to switch focus away and back. It checks SQLite's
+`PRAGMA data_version`, which is a cheap in-memory read. When that moves, it reads a
+trigger-maintained `content_version` counter, so writes to tables no view shows
+(such as agent-session heartbeats) don't cause a rebuild. A burst of writes
+rebuilds once, and the reload waits while you type in a dialog or the search bar,
+or press keys, so lists never shift under your cursor. Press `R` to pick up
+changes that aren't database writes, such as a branch switch, a grammar install
+or a login.
 
 ## Content & action keys
 

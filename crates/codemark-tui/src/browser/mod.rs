@@ -196,6 +196,17 @@ pub struct BrowserLayout {
     spinner_clear_at: Option<usize>,
     /// Tick counter for spinner animation
     tick_count: usize,
+    /// `(PRAGMA data_version, content_version)` last seen for each open
+    /// database, keyed by its path. A content change means another process
+    /// (the CLI, an agent's skill) wrote something the panels show, so they
+    /// are rebuilt (see `poll_external_writes`).
+    db_versions: HashMap<std::path::PathBuf, (i64, Option<i64>)>,
+    /// Tick of the most recent external write not yet reloaded. The reload
+    /// waits until writes go quiet so a burst of CLI calls rebuilds once.
+    pending_external_reload: Option<usize>,
+    /// Tick of the last key, mouse or paste input. An external-write reload
+    /// waits until input has been idle so lists don't shift mid-navigation.
+    last_input_tick: usize,
     /// Last-fetched remote tours (cached to avoid re-fetching after pull)
     cached_remote_tours: Vec<codemark_core::sync::RemoteTourSummary>,
     /// Repos scope (comma-joined `owner/name`) used for the in-flight remote
@@ -414,6 +425,9 @@ impl BrowserLayout {
             spinning_items: Vec::new(),
             spinner_clear_at: None,
             tick_count: 0,
+            db_versions: HashMap::new(),
+            pending_external_reload: None,
+            last_input_tick: 0,
             cached_remote_tours: Vec::new(),
             collection_live_health: HashMap::new(),
             bookmark_live_health: HashMap::new(),
@@ -5218,5 +5232,152 @@ mod tests {
         layout.apply_layout(StartupLayout::List);
         assert_eq!(layout.focus(), FocusArea::ContentPanel);
         assert_eq!(layout.pane_sizes().0, LeftPaneSize::Full);
+    }
+
+    // ---------------------------------------------------------------------
+    // Live refresh: writes another process commits to the database rebuild the
+    // panels (via `PRAGMA data_version`), debounced and deferred while the user
+    // is busy; `R` reloads on demand.
+    // ---------------------------------------------------------------------
+
+    /// Ids listed on the Collections tab.
+    fn listed_collection_ids(layout: &mut BrowserLayout) -> Vec<String> {
+        let pos = layout.tab_position(ContentTab::Collections);
+        layout
+            .left_pane
+            .content_panel
+            .get_list_panel_mut(pos)
+            .expect("collections panel")
+            .all_items()
+            .iter()
+            .filter_map(|i| i.user_data.clone())
+            .collect()
+    }
+
+    /// Commit a collection through a second connection, as the CLI would.
+    fn external_insert(root: &std::path::Path, id: &str) {
+        let other = Database::open(&root.join(".codemark").join("codemark.db")).expect("open");
+        other.insert_collection(&e2e_collection(id, id)).expect("insert");
+    }
+
+    fn tick(layout: &mut BrowserLayout, n: usize) {
+        for _ in 0..n {
+            layout.handle_event(&crate::event::Event::Tick);
+        }
+    }
+
+    /// A layout that has idled long enough to record its baseline versions,
+    /// plus the Tokio runtime the reload's background health tasks spawn on
+    /// (entered for the caller's scope via the returned guard's runtime).
+    fn live_layout() -> (BrowserLayout, std::path::PathBuf, tokio::runtime::Runtime) {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let (mut layout, root) = repo_layout();
+        tick(&mut layout, 6);
+        assert!(layout.pending_external_reload.is_none());
+        (layout, root, rt)
+    }
+
+    #[test]
+    fn external_write_reloads_the_collections_tab() {
+        let (mut layout, root, rt) = live_layout();
+        let _rt = rt.enter();
+        external_insert(&root, "agent-col");
+        assert!(!listed_collection_ids(&mut layout).contains(&"agent-col".to_string()));
+
+        tick(&mut layout, 6);
+
+        assert!(listed_collection_ids(&mut layout).contains(&"agent-col".to_string()));
+        assert!(layout.pending_external_reload.is_none(), "reloaded once, nothing pending");
+    }
+
+    #[test]
+    fn own_writes_do_not_trigger_a_reload() {
+        let (mut layout, _root, rt) = live_layout();
+        let _rt = rt.enter();
+        layout.workspace.focus_db().insert_collection(&e2e_collection("mine", "mine")).unwrap();
+
+        tick(&mut layout, 6);
+
+        assert!(layout.pending_external_reload.is_none());
+        assert!(!listed_collection_ids(&mut layout).contains(&"mine".to_string()));
+    }
+
+    #[test]
+    fn bookkeeping_writes_by_another_process_do_not_reload() {
+        let (mut layout, root, rt) = live_layout();
+        let _rt = rt.enter();
+        // Like an agent-bridge heartbeat: a commit to a table no view shows.
+        let other = Database::open(&root.join(".codemark").join("codemark.db")).expect("open");
+        for _ in 0..3 {
+            other
+                .conn()
+                .execute("UPDATE schema_meta SET value = value WHERE key = 'created_at'", [])
+                .expect("bookkeeping write");
+            tick(&mut layout, 2);
+            assert!(layout.pending_external_reload.is_none(), "heartbeat queued a reload");
+        }
+    }
+
+    #[test]
+    fn a_burst_of_writes_reloads_once_it_goes_quiet() {
+        let (mut layout, root, rt) = live_layout();
+        let _rt = rt.enter();
+        // Keep writing faster than the settle window: no reload yet.
+        for i in 0..5 {
+            external_insert(&root, &format!("burst-{i}"));
+            tick(&mut layout, 2);
+            assert!(layout.pending_external_reload.is_some());
+            assert!(listed_collection_ids(&mut layout).is_empty(), "rebuilt mid-burst");
+        }
+
+        tick(&mut layout, 6);
+
+        assert_eq!(listed_collection_ids(&mut layout).len(), 5);
+        assert!(layout.pending_external_reload.is_none());
+    }
+
+    #[test]
+    fn reload_waits_while_the_user_is_typing_or_in_a_dialog() {
+        let (mut layout, root, rt) = live_layout();
+        let _rt = rt.enter();
+        external_insert(&root, "later");
+
+        // Recent input holds the reload back.
+        for _ in 0..8 {
+            layout.last_input_tick = layout.tick_count;
+            tick(&mut layout, 1);
+        }
+        assert!(layout.pending_external_reload.is_some());
+        assert!(listed_collection_ids(&mut layout).is_empty());
+
+        // So does the filter input.
+        layout.previous_focus = Some(FocusArea::ContentPanel);
+        tick(&mut layout, 8);
+        assert!(listed_collection_ids(&mut layout).is_empty());
+
+        // Once the user is idle again, the pending reload runs.
+        layout.previous_focus = None;
+        tick(&mut layout, 8);
+        assert_eq!(listed_collection_ids(&mut layout), vec!["later".to_string()]);
+    }
+
+    #[test]
+    fn capital_r_reloads_immediately() {
+        let (mut layout, root, rt) = live_layout();
+        let _rt = rt.enter();
+        layout.set_focus(FocusArea::ContentPanel);
+        external_insert(&root, "now");
+
+        let key = ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char('R'),
+            ratatui::crossterm::event::KeyModifiers::SHIFT,
+        );
+        assert!(layout.handle_event(&crate::event::Event::Key(key)));
+
+        assert_eq!(listed_collection_ids(&mut layout), vec!["now".to_string()]);
+        assert_eq!(layout.pending_notification.take().map(|n| n.message), Some("Reloaded".into()));
+        // The baseline moved with the reload, so the poll doesn't repeat it.
+        tick(&mut layout, 6);
+        assert!(layout.pending_external_reload.is_none());
     }
 }

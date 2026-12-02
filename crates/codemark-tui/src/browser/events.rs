@@ -17,9 +17,32 @@ use super::{
     HealNotification, RightPaneFocus, RightPaneSize, TabContent, shorten_path,
 };
 
+/// Ticks between `PRAGMA data_version` reads (250 ms ticks: ~0.5 s).
+const EXTERNAL_WRITE_POLL_TICKS: usize = 2;
+/// Quiet ticks after the last external write before the panels reload.
+const EXTERNAL_WRITE_SETTLE_TICKS: usize = 2;
+
+/// Ticks without key/mouse input before an external-write reload may run
+/// (~1 s), so the lists never rebuild while the user is navigating them.
+const INPUT_IDLE_TICKS: usize = 4;
+
+/// What [`BrowserLayout::reload_from_disk`] re-reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReloadScope {
+    /// Only the databases: another process wrote to one.
+    Db,
+    /// The databases plus the auth registry, installed grammars and git HEAD:
+    /// the terminal regained focus or the user pressed `R`.
+    Full,
+}
+
 impl BrowserLayout {
     /// Handle an event, dispatching to the appropriate sub-handler.
     pub fn handle_event(&mut self, event: &Event) -> bool {
+        if matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) {
+            self.last_input_tick = self.tick_count;
+        }
+
         // A modal dialog captures all key/mouse input while visible. Tick and
         // app-level events still fall through so background tasks keep updating.
         if self.has_active_dialog() {
@@ -178,6 +201,12 @@ impl BrowserLayout {
             dirty = true;
         }
 
+        // Another process (the CLI, an agent's skill) wrote to a database:
+        // rebuild the panels once the writes go quiet.
+        if self.poll_external_writes() {
+            dirty = true;
+        }
+
         // Animate the right-pane "Loading preview…" spinner while resolving.
         if self.right_pane.is_loading() {
             self.right_pane.advance_loading_spinner();
@@ -213,6 +242,124 @@ impl BrowserLayout {
             }
         }
         true
+    }
+
+    /// Notice writes another process committed to any open database and
+    /// rebuild the panels from disk, so a collection an agent creates through
+    /// the CLI shows up without the terminal losing and regaining focus (which
+    /// never happens to a TUI kept in a split pane).
+    ///
+    /// Every [`EXTERNAL_WRITE_POLL_TICKS`] ticks this reads each database's
+    /// `PRAGMA data_version` — an in-memory read that moves only on another
+    /// connection's commits, so the TUI's own writes never trigger it — and,
+    /// when that moved, the `content_version` counter, so commits to tables no
+    /// view shows (agent heartbeats) are ignored. A change
+    /// is debounced: the reload runs once no further change has been seen for
+    /// [`EXTERNAL_WRITE_SETTLE_TICKS`], so a burst of CLI calls rebuilds once,
+    /// and it waits while a dialog or input field is open, or until input has
+    /// been idle for [`INPUT_IDLE_TICKS`], so the lists never shift under the
+    /// user's cursor. Returns whether a reload ran.
+    fn poll_external_writes(&mut self) -> bool {
+        if self.tick_count.is_multiple_of(EXTERNAL_WRITE_POLL_TICKS) && self.external_write_seen() {
+            self.pending_external_reload = Some(self.tick_count);
+        }
+        let Some(changed_at) = self.pending_external_reload else { return false };
+        if self.tick_count.wrapping_sub(changed_at) < EXTERNAL_WRITE_SETTLE_TICKS
+            || self.tick_count.wrapping_sub(self.last_input_tick) < INPUT_IDLE_TICKS
+            || self.has_active_dialog()
+            || !self.should_handle_keybindings()
+        {
+            return false;
+        }
+        tracing::debug!(target: "codemark::db", "external database write; reloading panels");
+        self.reload_from_disk(ReloadScope::Db);
+        true
+    }
+
+    /// Read every open database's change markers into the baseline and report
+    /// whether any displayed content moved. A database seen for the first time
+    /// only records its markers: there is nothing stale to reload yet.
+    ///
+    /// `data_version` is the near-free gate; only when it moves is the
+    /// trigger-maintained `content_version` read, so commits that touch no
+    /// displayed table (agent-session heartbeats, embeddings) never reload.
+    /// A database without the counter (it failed to install) falls back to
+    /// treating every commit as a change.
+    fn external_write_seen(&mut self) -> bool {
+        let mut changed = false;
+        for (_, db) in self.workspace.dbs() {
+            let Ok(data) = db.data_version() else { continue };
+            let path = db.path().to_path_buf();
+            let previous = self.db_versions.get(&path).copied();
+            if previous.is_some_and(|(d, _)| d == data) {
+                continue;
+            }
+            let content = db.content_version().ok();
+            self.db_versions.insert(path, (data, content));
+            let Some((_, previous_content)) = previous else { continue };
+            if content.is_none() || content != previous_content {
+                tracing::debug!(
+                    target: "codemark::db",
+                    path = %db.path().display(),
+                    ?previous_content,
+                    ?content,
+                    "displayed content changed by another process"
+                );
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Re-read what may have changed behind the TUI's back and rebuild the
+    /// panels, keeping an active search narrowing in place.
+    ///
+    /// [`ReloadScope::Full`] (terminal refocus, `R`) also reloads what only
+    /// changes outside the database: the auth registry, installed grammars and
+    /// the git HEAD. [`ReloadScope::Db`] (an external database write) skips
+    /// those.
+    pub(super) fn reload_from_disk(&mut self, scope: ReloadScope) {
+        // Take the baseline *before* reading, so the poll doesn't repeat this
+        // reload but still catches a write that lands while it runs (the CLI
+        // commits a bookmark, then its collection membership, separately;
+        // baselining afterwards swallowed the second commit).
+        self.external_write_seen();
+        self.pending_external_reload = None;
+
+        if scope == ReloadScope::Full {
+            // The user may have logged in or out via the CLI. Reload the
+            // registry and update Tours tab visibility.
+            if let Ok(registry) = codemark_core::storage::registry::open_registry() {
+                self.registry = registry;
+            }
+            // The user may also have installed or removed a WASM grammar via
+            // `codemark languages add`/`remove`. Only a real change drops the
+            // parse caches.
+            self.forget_grammar_state(false);
+            self.update_tours_tab_visibility();
+
+            // Leaving the terminal is the only way the git HEAD moves while a
+            // collection stays open (an external branch switch). Refresh the
+            // cached HEAD now — before the panel rebuild below re-resolves the
+            // open collection's steps — so their health projects against the
+            // current checkout. Paging itself no longer refreshes HEAD (that
+            // subprocess was the source of the navigation lag), so this is
+            // where a branch change gets reflected in the pager dots.
+            self.right_pane.refresh_head_commit(self.workspace.focus_db());
+        }
+
+        // A plain `refresh_all_panels` rebuilds the Bookmarks/Collections
+        // lists from the full DB set, which would drop any active search
+        // narrowing (the query text lingers in the search bar but the list
+        // reverts to unfiltered). Preserve the search-active panel instead,
+        // so the filtered results stay put with no full-list flicker.
+        self.refresh_all_panels_preserving_search();
+        // Preserving keeps the rows captured before the reload, which may
+        // reference bookmarks/collections the CLI deleted meanwhile. Prune
+        // those stale rows in place (across all search-active panels, not just
+        // the visible tab) so selecting one can't open a missing item; the
+        // narrowed list stays put.
+        self.reconcile_preserved_search_rows();
     }
 
     /// If a debounced preview request is due, spawn the background resolve.
@@ -390,38 +537,7 @@ impl BrowserLayout {
                 Some(true)
             }
             Event::FocusGained => {
-                // When the terminal regains focus, the user may have logged in or out
-                // via the CLI. Reload the registry and update Tours tab visibility.
-                if let Ok(registry) = codemark_core::storage::registry::open_registry() {
-                    self.registry = registry;
-                }
-                // The user may also have installed or removed a WASM grammar via
-                // `codemark languages add`/`remove` while unfocused. Only a real
-                // change drops the parse caches.
-                self.forget_grammar_state(false);
-                self.update_tours_tab_visibility();
-
-                // Leaving the terminal is the only way the git HEAD moves while a
-                // collection stays open (an external branch switch). Refresh the
-                // cached HEAD now — before the panel rebuild below re-resolves the
-                // open collection's steps — so their health projects against the
-                // current checkout. Paging itself no longer refreshes HEAD (that
-                // subprocess was the source of the navigation lag), so this is
-                // where a branch change gets reflected in the pager dots.
-                self.right_pane.refresh_head_commit(self.workspace.focus_db());
-
-                // A plain `refresh_all_panels` rebuilds the Bookmarks/Collections
-                // lists from the full DB set, which would drop any active search
-                // narrowing (the query text lingers in the search bar but the list
-                // reverts to unfiltered). Preserve the search-active panel instead,
-                // so the filtered results stay put with no full-list flicker.
-                self.refresh_all_panels_preserving_search();
-                // Preserving keeps the rows captured before we lost focus, which
-                // may reference bookmarks/collections the CLI deleted while
-                // unfocused. Prune those stale rows in place (across all
-                // search-active panels, not just the visible tab) so selecting
-                // one can't open a missing item; the narrowed list stays put.
-                self.reconcile_preserved_search_rows();
+                self.reload_from_disk(ReloadScope::Full);
                 Some(true)
             }
             Event::HealComplete(msg, success) => {
@@ -1339,6 +1455,18 @@ impl BrowserLayout {
     /// Returns `Some(true/false)` if handled, `None` to fall through to delegation.
     fn handle_key_event(&mut self, key: &ratatui::crossterm::event::KeyEvent) -> Option<bool> {
         match key.code {
+            // `R` reloads everything from disk — the same reload as a terminal
+            // refocus — for changes the external-write poll can't see (a git
+            // branch switch, a grammar install, a login) or just on demand.
+            ratatui::crossterm::event::KeyCode::Char('R')
+                if self.should_handle_keybindings() && self.focus != FocusArea::Search =>
+            {
+                tracing::debug!(target: "codemark::ui", "manual reload (R)");
+                self.reload_from_disk(ReloadScope::Full);
+                self.pending_notification =
+                    Some(HealNotification { message: "Reloaded".to_string(), success: true });
+                return Some(true);
+            }
             ratatui::crossterm::event::KeyCode::Enter => {
                 return self.handle_enter_key();
             }

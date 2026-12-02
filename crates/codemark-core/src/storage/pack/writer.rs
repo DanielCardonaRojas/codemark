@@ -57,6 +57,8 @@ impl Packer {
             let _ = conn.execute("DROP TRIGGER IF EXISTS bookmarks_ai", []);
             let _ = conn.execute("DROP TRIGGER IF EXISTS bookmarks_ad", []);
             let _ = conn.execute("DROP TRIGGER IF EXISTS bookmarks_au", []);
+            // Local-only change tracking for live TUI refresh.
+            Database::drop_content_version_on(conn)?;
 
             conn.execute("VACUUM", [])?;
         }

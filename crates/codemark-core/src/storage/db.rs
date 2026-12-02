@@ -69,6 +69,23 @@ pub struct Database {
     path: PathBuf,
 }
 
+/// Tables whose writes bump `content_version`: everything a list, preview or
+/// comment view shows. Bookkeeping tables (agent sessions/deliveries,
+/// embeddings, schema metadata) are deliberately left out.
+const CONTENT_TABLES: &[&str] = &[
+    "bookmarks",
+    "bookmark_annotations",
+    "bookmark_comments",
+    "bookmark_tags",
+    "collections",
+    "collection_bookmarks",
+    "collection_links",
+    "collection_tags",
+    "resolutions",
+    "repos",
+    "published_tours",
+];
+
 impl Database {
     /// Current schema version supported by this crate.
     pub const CURRENT_VERSION: i64 = 28;
@@ -121,6 +138,14 @@ impl Database {
         &self.path
     }
 
+    /// `PRAGMA data_version`: changes whenever *another* connection (another
+    /// process, e.g. the CLI) commits to this database, never for this
+    /// connection's own writes. A cheap read with no disk I/O, so a
+    /// long-lived reader can poll it to notice external writes.
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self.conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
+    }
+
     fn init(&mut self) -> Result<()> {
         // Set busy timeout to 30 seconds to handle concurrent access
         self.conn.busy_timeout(std::time::Duration::from_secs(30))?;
@@ -130,6 +155,9 @@ impl Database {
              PRAGMA foreign_keys=ON;",
         )?;
         self.run_migrations()?;
+        // Local databases only: packs are migrated with `run_migrations_on`
+        // and must stay free of triggers (see the pack schema allowlist).
+        Self::ensure_content_version_on(&self.conn)?;
         Ok(())
     }
 
@@ -231,6 +259,82 @@ impl Database {
         }
 
         Ok(())
+    }
+
+    /// Install (or repair) the `content_version` counter: a one-row table that
+    /// triggers bump on every insert/update/delete of the tables the TUI
+    /// displays.
+    ///
+    /// `PRAGMA data_version` says *some* other connection committed, which
+    /// includes bookkeeping no view shows (agent-session heartbeats, embedding
+    /// writes). A long-lived reader checks this counter when `data_version`
+    /// moves and reloads only if it moved too.
+    ///
+    /// This is an idempotent ensure step rather than a numbered migration on
+    /// purpose: a migration that rebuilds a table drops that table's triggers,
+    /// so they are re-checked on every open. When everything is in place it
+    /// only reads `sqlite_master` and never writes, so opening a database
+    /// doesn't itself look like a change to other connections.
+    fn ensure_content_version_on(conn: &Connection) -> Result<()> {
+        let mut stmt =
+            conn.prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger')")?;
+        let present: std::collections::HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<_, _>>()?;
+
+        let mut sql = String::new();
+        if !present.contains("content_version") {
+            sql.push_str(
+                "CREATE TABLE IF NOT EXISTS content_version (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     version INTEGER NOT NULL
+                 );
+                 INSERT OR IGNORE INTO content_version (id, version) VALUES (1, 0);\n",
+            );
+        }
+        for table in CONTENT_TABLES.iter().filter(|t| present.contains(**t)) {
+            for op in ["INSERT", "UPDATE", "DELETE"] {
+                let name = format!("content_version_{table}_{}", op.to_lowercase());
+                if !present.contains(&name) {
+                    sql.push_str(&format!(
+                        "CREATE TRIGGER IF NOT EXISTS {name} AFTER {op} ON {table} BEGIN
+                             UPDATE content_version SET version = version + 1 WHERE id = 1;
+                         END;\n"
+                    ));
+                }
+            }
+        }
+        if !sql.is_empty() {
+            tracing::debug!(target: "codemark::db", "installing content_version triggers");
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(&sql)?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Remove the `content_version` table and its triggers. Packs carry only
+    /// allowlisted tables and no triggers, so the pack writer strips this
+    /// local-only change tracking before shipping.
+    pub fn drop_content_version_on(conn: &Connection) -> Result<()> {
+        let mut sql = String::new();
+        for table in CONTENT_TABLES {
+            for op in ["insert", "update", "delete"] {
+                sql.push_str(&format!("DROP TRIGGER IF EXISTS content_version_{table}_{op};\n"));
+            }
+        }
+        sql.push_str("DROP TABLE IF EXISTS content_version;");
+        conn.execute_batch(&sql)?;
+        Ok(())
+    }
+
+    /// The `content_version` counter: moves whenever a row the TUI displays
+    /// (bookmarks, collections, notes, tags, comments, …) is written by any
+    /// connection. See [`Self::ensure_content_version_on`].
+    pub fn content_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT version FROM content_version WHERE id = 1", [], |r| r.get(0))?)
     }
 
     /// Run a migration made only of `ALTER TABLE ... ADD COLUMN` statements,
@@ -435,6 +539,72 @@ mod tests {
     // Initialize sqlite-vec extension for all tests
     // This must be called before any database operations
     fn init_test_env() {}
+
+    fn temp_db() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codemark.db");
+        Database::open(&path).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn content_writes_bump_content_version_but_bookkeeping_does_not() {
+        let (_dir, path) = temp_db();
+        let db = Database::open(&path).unwrap();
+        let start = db.content_version().unwrap();
+
+        db.conn()
+            .execute(
+                "INSERT INTO collections (id, name, created_at) VALUES ('c1', 'c1', '2026-01-01')",
+                [],
+            )
+            .unwrap();
+        let after_insert = db.content_version().unwrap();
+        assert!(after_insert > start);
+
+        db.conn().execute("UPDATE collections SET name = 'renamed' WHERE id = 'c1'", []).unwrap();
+        db.conn().execute("DELETE FROM collections WHERE id = 'c1'", []).unwrap();
+        let after_delete = db.content_version().unwrap();
+        assert_eq!(after_delete, after_insert + 2);
+
+        // Schema bookkeeping isn't content.
+        db.conn()
+            .execute("UPDATE schema_meta SET value = value WHERE key = 'created_at'", [])
+            .unwrap();
+        assert_eq!(db.content_version().unwrap(), after_delete);
+    }
+
+    #[test]
+    fn reopening_a_database_is_not_an_external_write() {
+        let (_dir, path) = temp_db();
+        let watcher = Database::open(&path).unwrap();
+        let before = watcher.data_version().unwrap();
+
+        drop(Database::open(&path).unwrap());
+
+        assert_eq!(watcher.data_version().unwrap(), before);
+    }
+
+    #[test]
+    fn a_dropped_content_trigger_is_reinstalled_on_open() {
+        let (_dir, path) = temp_db();
+        Database::open(&path)
+            .unwrap()
+            .conn()
+            .execute_batch("DROP TRIGGER content_version_bookmarks_insert;")
+            .unwrap();
+
+        let db = Database::open(&path).unwrap();
+        let exists: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'content_version_bookmarks_insert'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1);
+    }
 
     #[test]
     fn open_in_memory_succeeds() {
