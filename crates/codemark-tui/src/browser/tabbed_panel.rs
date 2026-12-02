@@ -515,7 +515,7 @@ impl TabbedPanel {
             sorted_branches.sort();
             sorted_branches
                 .into_iter()
-                .map(|branch| PanelItem::new(branch).no_health().icon(""))
+                .map(|branch| PanelItem::new(&branch).user_data(branch).no_health().icon(""))
                 .collect()
         };
 

@@ -17,14 +17,13 @@ use super::{
     HealNotification, RightPaneFocus, RightPaneSize, TabContent, shorten_path,
 };
 
-/// Ticks between `PRAGMA data_version` reads (250 ms ticks: ~0.5 s).
-const EXTERNAL_WRITE_POLL_TICKS: usize = 2;
-/// Quiet ticks after the last external write before the panels reload.
-const EXTERNAL_WRITE_SETTLE_TICKS: usize = 2;
-
-/// Ticks without key/mouse input before an external-write reload may run
-/// (~1 s), so the lists never rebuild while the user is navigating them.
-const INPUT_IDLE_TICKS: usize = 4;
+/// Quiet time after the last external write before the panels reload, so a
+/// burst of CLI calls rebuilds once. Wall-clock, not ticks: the tick rate is
+/// configured by the caller (100 ms in the app).
+pub(super) const EXTERNAL_WRITE_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+/// Time without key/mouse input before an external-write reload may run, so
+/// the lists never rebuild while the user is navigating them.
+pub(super) const INPUT_IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What [`BrowserLayout::reload_from_disk`] re-reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +39,7 @@ impl BrowserLayout {
     /// Handle an event, dispatching to the appropriate sub-handler.
     pub fn handle_event(&mut self, event: &Event) -> bool {
         if matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) {
-            self.last_input_tick = self.tick_count;
+            self.last_input_at = std::time::Instant::now();
         }
 
         // A modal dialog captures all key/mouse input while visible. Tick and
@@ -249,23 +248,24 @@ impl BrowserLayout {
     /// the CLI shows up without the terminal losing and regaining focus (which
     /// never happens to a TUI kept in a split pane).
     ///
-    /// Every [`EXTERNAL_WRITE_POLL_TICKS`] ticks this reads each database's
+    /// On every tick this reads each database's
     /// `PRAGMA data_version` — an in-memory read that moves only on another
     /// connection's commits, so the TUI's own writes never trigger it — and,
     /// when that moved, the `content_version` counter, so commits to tables no
     /// view shows (agent heartbeats) are ignored. A change
     /// is debounced: the reload runs once no further change has been seen for
-    /// [`EXTERNAL_WRITE_SETTLE_TICKS`], so a burst of CLI calls rebuilds once,
-    /// and it waits while a dialog or input field is open, or until input has
-    /// been idle for [`INPUT_IDLE_TICKS`], so the lists never shift under the
-    /// user's cursor. Returns whether a reload ran.
+    /// [`EXTERNAL_WRITE_SETTLE`], so a burst of CLI calls rebuilds once, and
+    /// it waits while a dialog or input field is open, or until input has been
+    /// idle for [`INPUT_IDLE`], so the lists never shift under the user's
+    /// cursor. Returns whether a reload ran.
     fn poll_external_writes(&mut self) -> bool {
-        if self.tick_count.is_multiple_of(EXTERNAL_WRITE_POLL_TICKS) && self.external_write_seen() {
-            self.pending_external_reload = Some(self.tick_count);
+        let now = std::time::Instant::now();
+        if self.external_write_seen() {
+            self.pending_external_reload = Some(now);
         }
         let Some(changed_at) = self.pending_external_reload else { return false };
-        if self.tick_count.wrapping_sub(changed_at) < EXTERNAL_WRITE_SETTLE_TICKS
-            || self.tick_count.wrapping_sub(self.last_input_tick) < INPUT_IDLE_TICKS
+        if now.duration_since(changed_at) < EXTERNAL_WRITE_SETTLE
+            || now.duration_since(self.last_input_at) < INPUT_IDLE
             || self.has_active_dialog()
             || !self.should_handle_keybindings()
         {
@@ -285,7 +285,7 @@ impl BrowserLayout {
     /// displayed table (agent-session heartbeats, embeddings) never reload.
     /// A database without the counter (it failed to install) falls back to
     /// treating every commit as a change.
-    fn external_write_seen(&mut self) -> bool {
+    pub(super) fn external_write_seen(&mut self) -> bool {
         let mut changed = false;
         for (_, db) in self.workspace.dbs() {
             let Ok(data) = db.data_version() else { continue };
@@ -319,11 +319,9 @@ impl BrowserLayout {
     /// the git HEAD. [`ReloadScope::Db`] (an external database write) skips
     /// those.
     pub(super) fn reload_from_disk(&mut self, scope: ReloadScope) {
-        // Take the baseline *before* reading, so the poll doesn't repeat this
-        // reload but still catches a write that lands while it runs (the CLI
-        // commits a bookmark, then its collection membership, separately;
-        // baselining afterwards swallowed the second commit).
-        self.external_write_seen();
+        // The panel rebuild below baselines the change markers before it
+        // reads (see `refresh_all_panels_inner`), so the poll won't repeat
+        // this reload yet still catches a write that lands while it runs.
         self.pending_external_reload = None;
 
         if scope == ReloadScope::Full {
