@@ -196,6 +196,17 @@ pub struct BrowserLayout {
     spinner_clear_at: Option<usize>,
     /// Tick counter for spinner animation
     tick_count: usize,
+    /// `(PRAGMA data_version, content_version)` last seen for each open
+    /// database, keyed by its path. A content change means another process
+    /// (the CLI, an agent's skill) wrote something the panels show, so they
+    /// are rebuilt (see `poll_external_writes`).
+    db_versions: HashMap<std::path::PathBuf, events::ChangeMarkers>,
+    /// When the most recent external write not yet reloaded was seen. The
+    /// reload waits until writes go quiet so a burst of CLI calls rebuilds once.
+    pending_external_reload: Option<std::time::Instant>,
+    /// When the last key, mouse or paste input arrived. An external-write
+    /// reload waits until input has been idle so lists don't shift mid-navigation.
+    last_input_at: std::time::Instant,
     /// Last-fetched remote tours (cached to avoid re-fetching after pull)
     cached_remote_tours: Vec<codemark_core::sync::RemoteTourSummary>,
     /// Repos scope (comma-joined `owner/name`) used for the in-flight remote
@@ -352,6 +363,14 @@ impl BrowserLayout {
         use codemark_core::storage::registry;
         let registry = registry::open_registry().expect("Failed to open global registry");
 
+        // Record the change markers before anything is read, so a write that
+        // lands while the panels load is caught by the first external-write
+        // poll instead of becoming its baseline.
+        let db_versions: HashMap<_, _> = events::ChangeMarkers::read(&db)
+            .map(|markers| (db.path().to_path_buf(), markers))
+            .into_iter()
+            .collect();
+
         // Determine initial focus: if there are no bookmarks in the current database,
         // focus the repos pane (ContextPanel) so the user can select a repository.
         // Otherwise, focus the bookmarks pane (ContentPanel).
@@ -414,6 +433,9 @@ impl BrowserLayout {
             spinning_items: Vec::new(),
             spinner_clear_at: None,
             tick_count: 0,
+            db_versions,
+            pending_external_reload: None,
+            last_input_at: std::time::Instant::now(),
             cached_remote_tours: Vec::new(),
             collection_live_health: HashMap::new(),
             bookmark_live_health: HashMap::new(),
@@ -1966,6 +1988,11 @@ impl BrowserLayout {
                     let query = query.clone();
                     self.active_search_request = self.active_search_request.wrapping_add(1);
                     let request_id = self.active_search_request;
+                    // A re-run still in flight for this panel from an earlier
+                    // reload is superseded: forget its marker so its (older)
+                    // result is dropped on arrival instead of overwriting this
+                    // one. Re-runs for other panels stay.
+                    self.reconcile_search_requests.retain(|_, target| *target != idx);
                     self.reconcile_search_requests.insert(request_id, idx);
                     self.left_pane.search.set_loading(true);
                     match tab {
@@ -2102,6 +2129,13 @@ impl BrowserLayout {
     /// and `search_active`) keeps its narrowed items rather than being rebuilt
     /// from the full DB set.
     fn refresh_all_panels_inner(&mut self, preserve_search: bool) {
+        // Baseline the external-write markers *before* reading: everything
+        // committed so far is about to be shown, and a write landing while the
+        // rebuild runs is still caught by the next poll (the CLI commits a
+        // bookmark and its collection membership separately). This also
+        // covers a repo newly added to the scope.
+        self.external_write_seen();
+
         // 1. Update Context panel Owners (preserving active owner selections)
         let active_owners: Vec<String> = self
             .left_pane
@@ -2199,8 +2233,16 @@ impl BrowserLayout {
 
         // 3c. Spawn background live health resolution for all bookmarks across
         // every checked repo (each batch tagged with its repo root so the caches
-        // don't collide on shared ids).
-        self.spawn_live_health_all_repos();
+        // don't collide on shared ids). With a tag/branch filter checked,
+        // rebuild the content lists narrowed by it instead (it spawns the
+        // health resolution for the filtered set itself).
+        // (Tours are left as the filter path builds them, like a manual filter
+        // toggle: re-merging the cached remote rows would undo the filter.)
+        if self.has_active_tag_or_branch_filter() {
+            self.update_tours_collections_inner(preserve_search);
+        } else {
+            self.spawn_live_health_all_repos();
+        }
 
         // 4. Update Step previews (Right Pane) using live resolution
         let current_step = self.right_pane.pager_current;
@@ -2327,11 +2369,17 @@ impl BrowserLayout {
             self.workspace.dbs().map(|(_, db)| db),
             active_tab,
         );
-        if let Some(p) = self.left_pane.filters_panel.get_list_panel_mut(0) {
-            p.set_items(tags);
-        }
-        if let Some(p) = self.left_pane.filters_panel.get_list_panel_mut(1) {
-            p.set_items(branches);
+        // Rebuilding the rows drops their checkmarks; re-check the tags and
+        // branches the user had selected so a refresh (an external write, a
+        // terminal refocus) doesn't silently widen the filtered view.
+        for (idx, items) in [(0, tags), (1, branches)] {
+            if let Some(p) = self.left_pane.filters_panel.get_list_panel_mut(idx) {
+                let checked = p.active_items();
+                p.set_items(items);
+                for value in &checked {
+                    p.activate_by_user_data(value);
+                }
+            }
         }
         // Bookmarks have no associated branch, so hide Filters panel's Branches tab
         // when they are active; only Collections and Tours carry a branch.
@@ -2826,6 +2874,29 @@ impl BrowserLayout {
 
     /// Update the Tours/Collections/Bookmarks panel based on active filters (tags/branches).
     fn update_tours_collections(&mut self) {
+        self.update_tours_collections_inner(false);
+    }
+
+    /// Whether any tag filter, or a branch filter that applies to the active
+    /// tab, is checked.
+    fn has_active_tag_or_branch_filter(&self) -> bool {
+        let applies = if self.branch_filter_applies() { 2 } else { 1 };
+        self.left_pane.filters_panel.panels.iter().take(applies).any(|c| match c {
+            TabContent::List(p) => p.active_item_count() > 0,
+            _ => false,
+        })
+    }
+
+    /// Branch filters apply to Collections and Tours only: bookmarks have no
+    /// branch, and the Bookmarks tab hides the Branches filter.
+    fn branch_filter_applies(&self) -> bool {
+        self.active_content_tab() != Some(ContentTab::Bookmarks)
+    }
+
+    /// Body of [`Self::update_tours_collections`]. With `preserve_search`, a
+    /// panel showing search results keeps them (see
+    /// [`Self::refresh_all_panels_preserving_search`]).
+    fn update_tours_collections_inner(&mut self, preserve_search: bool) {
         let active_tags = self
             .left_pane
             .filters_panel
@@ -2837,23 +2908,30 @@ impl BrowserLayout {
             })
             .unwrap_or_default();
 
-        let active_branches = self
-            .left_pane
-            .filters_panel
-            .panels
-            .get(1)
-            .and_then(|c| match c {
-                TabContent::List(p) => Some(p.active_items()),
-                _ => None,
-            })
-            .unwrap_or_default();
+        // Bookmarks carry no branch and the Bookmarks tab hides Branches, so
+        // a branch checked on another tab must not filter them all out.
+        let active_branches = if self.branch_filter_applies() {
+            self.left_pane
+                .filters_panel
+                .panels
+                .get(1)
+                .and_then(|c| match c {
+                    TabContent::List(p) => Some(p.active_items()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let dbs: Vec<_> = self.workspace.dbs().collect();
         let multi = dbs.len() > 1;
 
         let mut collection_items = Vec::new();
         let mut tour_items = Vec::new();
         let mut bookmark_items = Vec::new();
-        let mut all_filtered_bookmarks = Vec::new();
+        // Filtered bookmarks per repo, so each health pass resolves against
+        // its own repo and tags its results with that repo's root.
+        let mut filtered_by_repo = Vec::new();
 
         for (root, db) in dbs {
             let repo_name = tabbed_panel::repo_display_name(root);
@@ -2971,7 +3049,11 @@ impl BrowserLayout {
                     .collect();
 
                 bookmark_items.extend(filtered_items);
-                all_filtered_bookmarks.extend(filtered_bookmarks);
+                filtered_by_repo.push((
+                    db_repo_root(db),
+                    db.path().to_path_buf(),
+                    filtered_bookmarks,
+                ));
             }
         }
 
@@ -2981,12 +3063,17 @@ impl BrowserLayout {
             (ContentTab::Bookmarks, bookmark_items),
         ] {
             let pos = self.tab_position(tab);
-            if let Some(TabContent::List(p)) = self.left_pane.content_panel.panels.get_mut(pos) {
+            if let Some(TabContent::List(p)) = self.left_pane.content_panel.panels.get_mut(pos)
+                && !(preserve_search && p.is_search_active())
+            {
                 p.set_items(items);
             }
         }
-        // Spawn background live health resolution for filtered bookmarks
-        self.spawn_live_health_task(all_filtered_bookmarks);
+        // Spawn background live health resolution for the filtered bookmarks,
+        // one pass per repo (like `spawn_live_health_all_repos`).
+        for (repo_root, db_path, bookmarks) in filtered_by_repo {
+            self.spawn_live_health_task_for(repo_root, db_path, bookmarks);
+        }
 
         // A tag/branch toggle rebuilds the collection rows from the (cached) live
         // health; refresh the cache so newly-relevant collections are current.
@@ -5218,5 +5305,255 @@ mod tests {
         layout.apply_layout(StartupLayout::List);
         assert_eq!(layout.focus(), FocusArea::ContentPanel);
         assert_eq!(layout.pane_sizes().0, LeftPaneSize::Full);
+    }
+
+    // ---------------------------------------------------------------------
+    // Live refresh: writes another process commits to the database rebuild the
+    // panels (via `PRAGMA data_version` + `content_version`), debounced and
+    // deferred while the user is busy. Time is moved
+    // forward by backdating the debounce instants (`elapse`), not by sleeping.
+    // ---------------------------------------------------------------------
+
+    /// Ids listed on the Collections tab.
+    fn listed_collection_ids(layout: &mut BrowserLayout) -> Vec<String> {
+        let pos = layout.tab_position(ContentTab::Collections);
+        layout
+            .left_pane
+            .content_panel
+            .get_list_panel_mut(pos)
+            .expect("collections panel")
+            .all_items()
+            .iter()
+            .filter_map(|i| i.user_data.clone())
+            .collect()
+    }
+
+    /// Commit a collection through a second connection, as the CLI would.
+    fn external_insert(root: &std::path::Path, id: &str) -> Database {
+        let other = Database::open(&root.join(".codemark").join("codemark.db")).expect("open");
+        other.insert_collection(&e2e_collection(id, id)).expect("insert");
+        other
+    }
+
+    fn tick(layout: &mut BrowserLayout) {
+        layout.handle_event(&crate::event::Event::Tick);
+    }
+
+    /// Pretend `by` has passed since the last input and the pending write.
+    fn elapse(layout: &mut BrowserLayout, by: std::time::Duration) {
+        layout.last_input_at -= by;
+        if let Some(at) = layout.pending_external_reload.as_mut() {
+            *at -= by;
+        }
+    }
+
+    /// Tick once to notice a write, then once more after the debounce windows.
+    fn settle(layout: &mut BrowserLayout) {
+        tick(layout);
+        elapse(layout, events::EXTERNAL_WRITE_SETTLE + events::INPUT_IDLE);
+        tick(layout);
+    }
+
+    /// A layout past its startup input-idle window, plus the Tokio runtime
+    /// the reload's background health tasks spawn on.
+    fn live_layout() -> (BrowserLayout, std::path::PathBuf, tokio::runtime::Runtime) {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let (mut layout, root) = repo_layout();
+        elapse(&mut layout, events::INPUT_IDLE);
+        tick(&mut layout);
+        assert!(layout.pending_external_reload.is_none());
+        (layout, root, rt)
+    }
+
+    #[test]
+    fn external_write_reloads_the_collections_tab() {
+        let (mut layout, root, rt) = live_layout();
+        let _rt = rt.enter();
+        external_insert(&root, "agent-col");
+        assert!(listed_collection_ids(&mut layout).is_empty());
+
+        tick(&mut layout);
+        assert!(layout.pending_external_reload.is_some(), "noticed");
+        assert!(listed_collection_ids(&mut layout).is_empty(), "but waits to settle");
+
+        elapse(&mut layout, events::EXTERNAL_WRITE_SETTLE + events::INPUT_IDLE);
+        tick(&mut layout);
+        assert_eq!(listed_collection_ids(&mut layout), vec!["agent-col".to_string()]);
+        assert!(layout.pending_external_reload.is_none(), "reloaded once, nothing pending");
+    }
+
+    #[test]
+    fn a_write_before_the_first_poll_is_not_mistaken_for_the_baseline() {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let _rt = rt.enter();
+        let (mut layout, root) = repo_layout();
+        // Lands after the panels loaded but before any tick polled.
+        external_insert(&root, "early");
+
+        elapse(&mut layout, events::INPUT_IDLE);
+        settle(&mut layout);
+
+        assert_eq!(listed_collection_ids(&mut layout), vec!["early".to_string()]);
+    }
+
+    #[test]
+    fn own_writes_do_not_trigger_a_reload() {
+        let (mut layout, _root, rt) = live_layout();
+        let _rt = rt.enter();
+        layout.workspace.focus_db().insert_collection(&e2e_collection("mine", "mine")).unwrap();
+
+        settle(&mut layout);
+
+        assert!(layout.pending_external_reload.is_none());
+        assert!(listed_collection_ids(&mut layout).is_empty());
+    }
+
+    #[test]
+    fn an_own_write_is_not_blamed_on_a_later_bookkeeping_commit() {
+        let (mut layout, root, rt) = live_layout();
+        let _rt = rt.enter();
+        // The TUI writes content itself (bumps content_version, not data_version)…
+        layout.workspace.focus_db().insert_collection(&e2e_collection("mine", "mine")).unwrap();
+        tick(&mut layout);
+        // …then another process commits bookkeeping only.
+        let other = Database::open(&root.join(".codemark").join("codemark.db")).expect("open");
+        other
+            .conn()
+            .execute("UPDATE schema_meta SET value = value WHERE key = 'created_at'", [])
+            .expect("bookkeeping write");
+        tick(&mut layout);
+
+        assert!(layout.pending_external_reload.is_none(), "own write blamed on the heartbeat");
+    }
+
+    #[test]
+    fn bookkeeping_writes_by_another_process_do_not_reload() {
+        let (mut layout, root, rt) = live_layout();
+        let _rt = rt.enter();
+        // Like an agent-bridge heartbeat: a commit to a table no view shows.
+        let other = Database::open(&root.join(".codemark").join("codemark.db")).expect("open");
+        for _ in 0..3 {
+            other
+                .conn()
+                .execute("UPDATE schema_meta SET value = value WHERE key = 'created_at'", [])
+                .expect("bookkeeping write");
+            tick(&mut layout);
+            assert!(layout.pending_external_reload.is_none(), "heartbeat queued a reload");
+        }
+    }
+
+    #[test]
+    fn a_burst_of_writes_reloads_once_it_goes_quiet() {
+        let (mut layout, root, rt) = live_layout();
+        let _rt = rt.enter();
+        // Keep writing inside the settle window: no reload yet.
+        for i in 0..5 {
+            external_insert(&root, &format!("burst-{i}"));
+            tick(&mut layout);
+            elapse(&mut layout, events::EXTERNAL_WRITE_SETTLE / 2);
+            assert!(layout.pending_external_reload.is_some());
+            assert!(listed_collection_ids(&mut layout).is_empty(), "rebuilt mid-burst");
+        }
+
+        elapse(&mut layout, events::EXTERNAL_WRITE_SETTLE + events::INPUT_IDLE);
+        tick(&mut layout);
+
+        assert_eq!(listed_collection_ids(&mut layout).len(), 5);
+        assert!(layout.pending_external_reload.is_none());
+    }
+
+    #[test]
+    fn reload_waits_while_the_user_is_typing_or_in_a_dialog() {
+        let (mut layout, root, rt) = live_layout();
+        let _rt = rt.enter();
+        external_insert(&root, "later");
+        tick(&mut layout);
+        elapse(&mut layout, events::EXTERNAL_WRITE_SETTLE);
+
+        // Recent input holds the reload back.
+        layout.last_input_at = std::time::Instant::now();
+        tick(&mut layout);
+        assert!(layout.pending_external_reload.is_some());
+        assert!(listed_collection_ids(&mut layout).is_empty());
+
+        // So does the filter input, however long it stays open.
+        layout.previous_focus = Some(FocusArea::ContentPanel);
+        elapse(&mut layout, events::INPUT_IDLE);
+        tick(&mut layout);
+        assert!(listed_collection_ids(&mut layout).is_empty());
+        layout.previous_focus = None;
+
+        // And the search bar, even after a pause in typing.
+        layout.set_focus(FocusArea::Search);
+        elapse(&mut layout, events::INPUT_IDLE);
+        tick(&mut layout);
+        assert!(listed_collection_ids(&mut layout).is_empty());
+
+        // Once the user is idle again, the pending reload runs.
+        layout.set_focus(FocusArea::ContentPanel);
+        tick(&mut layout);
+        assert_eq!(listed_collection_ids(&mut layout), vec!["later".to_string()]);
+    }
+
+    #[test]
+    fn a_reload_drops_results_computed_before_it() {
+        let (mut layout, root, rt) = live_layout();
+        let _rt = rt.enter();
+        let (generation, request) = (layout.health_generation, layout.active_preview_request);
+        external_insert(&root, "x");
+        settle(&mut layout);
+        assert_ne!(layout.health_generation, generation, "older health batches are dropped");
+        assert_ne!(layout.active_preview_request, request, "an in-flight preview is dropped");
+    }
+
+    #[test]
+    fn a_branch_checked_elsewhere_does_not_filter_bookmarks() {
+        let (mut layout, _root, rt) = live_layout();
+        let _rt = rt.enter();
+        let branches = layout.left_pane.filters_panel.get_list_panel_mut(1).unwrap();
+        branches.set_items(vec![PanelItem::new("main").user_data("main")]);
+        branches.activate_by_user_data("main");
+
+        let bookmarks = layout.tab_position(ContentTab::Bookmarks);
+        layout.left_pane.content_panel.tabs.set_selected(bookmarks);
+        assert!(!layout.has_active_tag_or_branch_filter(), "Bookmarks hide Branches");
+
+        let collections = layout.tab_position(ContentTab::Collections);
+        layout.left_pane.content_panel.tabs.set_selected(collections);
+        assert!(layout.has_active_tag_or_branch_filter(), "Collections honor it");
+    }
+
+    #[test]
+    fn a_reload_keeps_checked_tag_filters() {
+        use codemark_core::engine::bookmark::CollectionTag;
+        let (mut layout, root, rt) = live_layout();
+        let _rt = rt.enter();
+        let other = external_insert(&root, "tagged");
+        other.insert_collection(&e2e_collection("untagged", "untagged")).unwrap();
+        other
+            .insert_collection_tag(&CollectionTag {
+                collection_id: "tagged".into(),
+                tag: "auth".into(),
+                added_at: "2026-01-01T00:00:00Z".into(),
+                added_by: None,
+            })
+            .unwrap();
+        settle(&mut layout);
+        assert_eq!(listed_collection_ids(&mut layout).len(), 2);
+
+        // Check the `auth` tag filter, then let another process write.
+        layout.left_pane.filters_panel.get_list_panel_mut(0).unwrap().activate_by_user_data("auth");
+        layout.update_tours_collections();
+        assert_eq!(listed_collection_ids(&mut layout), vec!["tagged".to_string()]);
+        external_insert(&root, "another-untagged");
+        settle(&mut layout);
+
+        let tags = layout.left_pane.filters_panel.get_list_panel_mut(0).unwrap().active_items();
+        assert_eq!(tags, vec!["auth".to_string()], "the checked tag survives the reload");
+        assert_eq!(
+            listed_collection_ids(&mut layout),
+            vec!["tagged".to_string()],
+            "and still narrows the list"
+        );
     }
 }

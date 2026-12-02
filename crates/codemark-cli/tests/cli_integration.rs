@@ -172,7 +172,7 @@ impl Codemark {
         CmdResult {
             stdout: String::from_utf8_lossy(&output.stdout).to_string(),
             stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            status: output.status.code().unwrap_or(-1),
+            status: exit_code(&output.status),
         }
     }
 
@@ -188,7 +188,7 @@ impl Codemark {
         CmdResult {
             stdout: String::from_utf8_lossy(&output.stdout).to_string(),
             stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            status: output.status.code().unwrap_or(-1),
+            status: exit_code(&output.status),
         }
     }
 
@@ -241,6 +241,20 @@ struct CmdResult {
     stdout: String,
     stderr: String,
     status: i32,
+}
+
+/// The process exit code, or `-<signal>` when it was killed by a signal, so
+/// a crash (SIGSEGV = -11, SIGABRT = -6) or an OOM kill (SIGKILL = -9) is
+/// distinguishable from an ordinary failure in assertion messages.
+fn exit_code(status: &std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return -signal;
+        }
+    }
+    status.code().unwrap_or(-1)
 }
 
 fn uuid() -> String {
@@ -521,6 +535,7 @@ fn add_from_snippet() {
         .args(["add-from-snippet", "--file", &cm.fixture("rust/auth_service.rs"), "--tag", "auth"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .spawn()
         .and_then(|mut child| {
@@ -530,7 +545,13 @@ fn add_from_snippet() {
         })
         .unwrap();
 
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON ({e}); exit {}; stderr: {}",
+            exit_code(&output.status),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
     assert_eq!(json["success"], true);
 }
 

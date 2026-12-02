@@ -822,6 +822,7 @@ mod tests {
                  PRAGMA user_version = 24;",
             )
             .unwrap();
+            Database::drop_content_version_on(&conn).unwrap();
         }
 
         // Reading it as-is fails, which is what an old pack looks like.
