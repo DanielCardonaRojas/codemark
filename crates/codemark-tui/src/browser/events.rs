@@ -325,8 +325,14 @@ impl BrowserLayout {
             {
                 if prev.own_changes != own {
                     let content = db.content_version().ok();
-                    self.db_versions
-                        .insert(path, ChangeMarkers { content, own_changes: own, ..prev });
+                    // A foreign commit landing between the two reads would be
+                    // folded into this baseline and never reloaded: accept the
+                    // new content counter only if `data_version` hasn't moved,
+                    // otherwise keep the old baseline so the next poll sees it.
+                    if db.data_version().ok() == Some(data) {
+                        self.db_versions
+                            .insert(path, ChangeMarkers { content, own_changes: own, ..prev });
+                    }
                 }
                 continue;
             }
