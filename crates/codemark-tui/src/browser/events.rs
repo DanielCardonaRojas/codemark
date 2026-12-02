@@ -31,7 +31,7 @@ pub(super) enum ReloadScope {
     /// Only the databases: another process wrote to one.
     Db,
     /// The databases plus the auth registry, installed grammars and git HEAD:
-    /// the terminal regained focus or the user pressed `R`.
+    /// the terminal regained focus.
     Full,
 }
 
@@ -314,7 +314,7 @@ impl BrowserLayout {
     /// Re-read what may have changed behind the TUI's back and rebuild the
     /// panels, keeping an active search narrowing in place.
     ///
-    /// [`ReloadScope::Full`] (terminal refocus, `R`) also reloads what only
+    /// [`ReloadScope::Full`] (terminal refocus) also reloads what only
     /// changes outside the database: the auth registry, installed grammars and
     /// the git HEAD. [`ReloadScope::Db`] (an external database write) skips
     /// those.
@@ -1453,18 +1453,6 @@ impl BrowserLayout {
     /// Returns `Some(true/false)` if handled, `None` to fall through to delegation.
     fn handle_key_event(&mut self, key: &ratatui::crossterm::event::KeyEvent) -> Option<bool> {
         match key.code {
-            // `R` reloads everything from disk — the same reload as a terminal
-            // refocus — for changes the external-write poll can't see (a git
-            // branch switch, a grammar install, a login) or just on demand.
-            ratatui::crossterm::event::KeyCode::Char('R')
-                if self.should_handle_keybindings() && self.focus != FocusArea::Search =>
-            {
-                tracing::debug!(target: "codemark::ui", "manual reload (R)");
-                self.reload_from_disk(ReloadScope::Full);
-                self.pending_notification =
-                    Some(HealNotification { message: "Reloaded".to_string(), success: true });
-                return Some(true);
-            }
             ratatui::crossterm::event::KeyCode::Enter => {
                 return self.handle_enter_key();
             }
