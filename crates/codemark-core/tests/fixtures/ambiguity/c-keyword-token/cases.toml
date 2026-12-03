@@ -1,0 +1,49 @@
+# C: the look-alikes differ in a keyword token on the target, such as `get`
+# and `set`. Fixed by an anonymous token in the pattern.
+
+[[case]]
+file = "typescript.ts"
+lines = "2-4"
+note = "`get value()`"
+expect = "unique"
+today = "ambiguous"
+edit = { find = "return 1", replace = "return 10" }
+swap = { lines = "6-8", find = "this.stored = v", replace = "this.other = v" }
+
+[[case]]
+file = "typescript.ts"
+lines = "6-8"
+note = "`set value(v)`"
+expect = "unique"
+today = "ambiguous"
+edit = { find = "this.stored = v", replace = "this.other = v" }
+swap = { lines = "2-4", find = "return 1", replace = "return 10" }
+
+[[case]]
+file = "csharp.cs"
+lines = "5-8"
+note = "accessor named by the anonymous `get` token in its `name` field"
+expect = "unique"
+today = "ambiguous"
+edit = { find = "return 1", replace = "return 10" }
+swap = { lines = "9-12", find = "stored = value", replace = "other = value" }
+
+[[case]]
+file = "csharp.cs"
+lines = "9-12"
+expect = "unique"
+today = "ambiguous"
+edit = { find = "stored = value", replace = "other = value" }
+swap = { lines = "5-8", find = "return 1", replace = "return 10" }
+
+[[case]]
+file = "swift.swift"
+lines = "5-7"
+note = "different node kinds, so never ambiguous; but `computed_getter` is treated as a body and the query lands on the `get` keyword"
+expect = "unique"
+today = "wrong-node"
+
+[[case]]
+file = "swift.swift"
+lines = "8-10"
+expect = "unique"

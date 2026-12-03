@@ -1,0 +1,52 @@
+# F: the target is unique in its method, but the method is one of the
+# look-alikes in A-E. Fixing the enclosing method fixes the statement, so
+# these cases reuse the other categories' files.
+
+[[case]]
+file = "../a-ancestor-field/rust.rs"
+lines = "13"
+expect = "unique"
+today = "ambiguous"
+
+[[case]]
+file = "../a-ancestor-field/rust.rs"
+lines = "19"
+expect = "unique"
+today = "ambiguous"
+
+[[case]]
+file = "../b-nested-target-field/go.go"
+lines = "8"
+note = "`return nil` is identical in both methods"
+expect = "unique"
+today = "ambiguous"
+
+[[case]]
+file = "../b-nested-target-field/java.java"
+lines = "7"
+note = "unique by its own name already"
+expect = "unique"
+
+[[case]]
+file = "../b-nested-target-field/csharp.cs"
+lines = "10"
+expect = "unique"
+today = "ambiguous"
+
+[[case]]
+file = "../c-keyword-token/typescript.ts"
+lines = "7"
+note = "unique by its own name already"
+expect = "unique"
+
+[[case]]
+file = "../d-unnamed-child/swift.swift"
+lines = "13"
+note = "unique by its own name already"
+expect = "unique"
+
+[[case]]
+file = "../e-wrapper/python.py"
+lines = "7"
+expect = "unique"
+today = "ambiguous"

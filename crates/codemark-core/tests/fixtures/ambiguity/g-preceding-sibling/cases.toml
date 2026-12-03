@@ -1,0 +1,16 @@
+# G: the look-alikes differ in a preceding sibling, like a Rust attribute.
+# Expressible with the `.` anchor between siblings.
+
+[[case]]
+file = "rust.rs"
+lines = "1-4"
+note = "`#[cfg(unix)]`, attribute included: two siblings, so the selection widens to the file"
+expect = "unique"
+today = "wrong-node"
+
+[[case]]
+file = "rust.rs"
+lines = "7-9"
+note = "`#[cfg(windows)]`, the fn alone"
+expect = "unique"
+today = "ambiguous"

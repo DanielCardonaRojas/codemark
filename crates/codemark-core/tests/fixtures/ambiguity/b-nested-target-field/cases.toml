@@ -1,0 +1,71 @@
+# B: the look-alikes differ in a field of the target itself, nested below
+# its name: Go receivers, Java/C# overloads, Swift argument labels. Fixed by
+# descending into the field to a leaf and matching its text.
+
+[[case]]
+file = "go.go"
+lines = "7-9"
+note = "receiver `(a A)`"
+expect = "unique"
+today = "ambiguous"
+swap = { lines = "11-13", find = "return nil", replace = "return error(nil)" }
+
+[[case]]
+file = "go.go"
+lines = "11-13"
+note = "receiver `(b B)`"
+expect = "unique"
+today = "ambiguous"
+swap = { lines = "7-9", find = "return nil", replace = "return error(nil)" }
+
+[[case]]
+file = "java.java"
+lines = "2-4"
+note = "overload on `int`"
+expect = "unique"
+today = "ambiguous"
+edit = { find = "a = 1", replace = "a = 10" }
+swap = { lines = "6-8", find = "b = 2", replace = "b = 20" }
+
+[[case]]
+file = "java.java"
+lines = "6-8"
+note = "overload on `String`"
+expect = "unique"
+today = "ambiguous"
+edit = { find = "b = 2", replace = "b = 20" }
+swap = { lines = "2-4", find = "a = 1", replace = "a = 10" }
+
+[[case]]
+file = "csharp.cs"
+lines = "3-6"
+expect = "unique"
+today = "ambiguous"
+edit = { find = "a = 1", replace = "a = 10" }
+swap = { lines = "8-11", find = "b = 2", replace = "b = 20" }
+
+[[case]]
+file = "csharp.cs"
+lines = "8-11"
+expect = "unique"
+today = "ambiguous"
+edit = { find = "b = 2", replace = "b = 20" }
+swap = { lines = "3-6", find = "a = 1", replace = "a = 10" }
+
+[[case]]
+file = "swift.swift"
+lines = "2-4"
+note = "argument label `to`; the parameter is a fieldless child"
+expect = "unique"
+today = "ambiguous"
+edit = { find = "a = 1", replace = "a = 10" }
+swap = { lines = "6-8", find = "b = 2", replace = "b = 20" }
+
+[[case]]
+file = "swift.swift"
+lines = "6-8"
+note = "argument label `by`"
+expect = "unique"
+today = "ambiguous"
+edit = { find = "b = 2", replace = "b = 20" }
+swap = { lines = "2-4", find = "a = 1", replace = "a = 10" }

@@ -1,0 +1,28 @@
+# E: the look-alikes differ in a wrapper around the target, like a Python
+# decorator. The wrapper is skipped in the path, so the distinguishing child
+# is lost.
+
+[[case]]
+file = "python.py"
+lines = "5-7"
+note = "`@property`, decorator included"
+expect = "unique"
+today = "wrong-node"
+edit = { find = "return self._celsius", replace = "return self._celsius + 0" }
+swap = { lines = "9-11", find = "self._celsius = value", replace = "self._celsius = value + 0" }
+
+[[case]]
+file = "python.py"
+lines = "6-7"
+note = "`@property`, the def alone"
+expect = "unique"
+today = "wrong-node"
+
+[[case]]
+file = "python.py"
+lines = "9-11"
+note = "`@celsius.setter`"
+expect = "unique"
+today = "wrong-node"
+edit = { find = "self._celsius = value", replace = "self._celsius = value + 0" }
+swap = { lines = "5-7", find = "return self._celsius", replace = "return self._celsius + 0" }
