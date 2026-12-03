@@ -7,14 +7,13 @@ file = "swift.swift"
 lines = "6-8"
 note = "`extension Foo`: the side without the child"
 expect = "fallback"
-today = "ambiguous"
 
 [[case]]
 file = "swift.swift"
 lines = "12-14"
 note = "`extension Foo: Drawable`: the side with the child"
 expect = "unique"
-today = "ambiguous"
+today = "fallback"
 edit = { find = "conforming = 2", replace = "conforming = 20" }
 swap = { lines = "6-8", find = "plain = 1", replace = "plain = 10" }
 
@@ -23,13 +22,12 @@ file = "csharp.cs"
 lines = "8-11"
 note = "`Run()`: the side without the explicit interface"
 expect = "fallback"
-today = "ambiguous"
 
 [[case]]
 file = "csharp.cs"
 lines = "13-16"
 note = "`IFoo.Run()`"
 expect = "unique"
-today = "ambiguous"
+today = "fallback"
 edit = { find = "b = 2", replace = "b = 20" }
 swap = { lines = "8-11", find = "a = 1", replace = "a = 10" }

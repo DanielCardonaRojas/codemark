@@ -208,6 +208,17 @@ fn fixture_cases_get_their_recorded_outcome() {
                 continue;
             }
 
+            // An ambiguity error has to help: say where the look-alikes are
+            // and how to get past them.
+            if result.outcome == Outcome::Ambiguous
+                && !(result.detail.contains("--query") && result.detail.contains("line"))
+            {
+                failures.push(format!(
+                    "{id}: the error should name the colliding lines and suggest --query: {}",
+                    result.detail
+                ));
+            }
+
             // A unique query must keep working after edits, without help from
             // the content hash.
             if result.outcome != Outcome::Unique {

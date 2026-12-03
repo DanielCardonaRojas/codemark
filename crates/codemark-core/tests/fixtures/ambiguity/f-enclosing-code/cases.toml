@@ -6,13 +6,13 @@
 file = "../a-ancestor-field/rust.rs"
 lines = "13"
 expect = "unique"
-today = "ambiguous"
+today = "fallback"
 
 [[case]]
 file = "../a-ancestor-field/rust.rs"
 lines = "19"
 expect = "unique"
-today = "ambiguous"
+today = "fallback"
 
 [[case]]
 file = "../b-nested-target-field/go.go"
@@ -31,7 +31,7 @@ expect = "unique"
 file = "../b-nested-target-field/csharp.cs"
 lines = "10"
 expect = "unique"
-today = "ambiguous"
+today = "fallback"
 
 [[case]]
 file = "../c-keyword-token/typescript.ts"

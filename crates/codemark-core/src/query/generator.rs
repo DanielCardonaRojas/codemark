@@ -146,14 +146,15 @@ pub fn generate_query(
     // 2. Disambiguate and anchor. A comma-trimmed member is tried first; when
     //    it repeats a sibling, the wider node the selection covers is kept.
     let wide = descend_into_bodies(tightest.node, ctx.source, ctx.byte_range);
-    let (node, query) = match tightest.member {
+    let (node, best) = match tightest.member {
         Some(member) => match disambiguate_query(member, &ctx) {
-            Ok(query) => (member, query),
-            Err(Error::AmbiguousQuery(_)) => (wide, disambiguate_query(wide, &ctx)?),
+            Ok(best) if best.is_unique() => (member, best),
+            Ok(_) | Err(Error::AmbiguousQuery(_)) => (wide, disambiguate_query(wide, &ctx)?),
             Err(e) => return Err(e),
         },
         None => (wide, disambiguate_query(wide, &ctx)?),
     };
+    let query = accept_or_explain(node, best, &ctx)?;
 
     // The query may capture an ancestor of the selection: a selected name
     // lifts to the node it names (a key to its pair). Report the node it
@@ -350,10 +351,11 @@ fn verified_scoped_query(
     let structural = || build_structural_path(target, ctx.source, ctx.profile, None, Some(scope));
     let mut candidates = Vec::new();
     match disambiguate_query_in(target, ctx, Some(scope)) {
-        Ok(query) => candidates.push(query),
-        // Several nodes in the scope look alike (`helper(1); helper(2);`
-        // when the pattern checks the callee only). Keep the selected node:
-        // resolution tells the matches apart by content hash.
+        // Possibly not unique: several nodes in the scope can look alike
+        // (`helper(1); helper(2);` when the pattern checks the callee only).
+        // Keep the selected node: resolution tells the matches apart by
+        // content hash.
+        Ok(best) => candidates.push(best.query),
         Err(Error::AmbiguousQuery(_)) => candidates.push(build_tier1_query(&structural())),
         // A query that fails to compile surfaces here as a tree-sitter error;
         // the simpler candidates below may still work.
@@ -682,8 +684,90 @@ fn build_base_query(
     Ok(build_tier1_query(&path))
 }
 
+/// The best query [`disambiguate_query_in`] found for a target, with what it
+/// matches.
+#[derive(Debug)]
+struct Disambiguated {
+    query: String,
+    /// Every match of `query`.
+    matches: Vec<matcher::MatchResult>,
+    /// The range of the match that is the target, when one is.
+    captured: Option<(usize, usize)>,
+}
+
+impl Disambiguated {
+    fn is_unique(&self) -> bool {
+        self.matches.len() == 1 && self.captured.is_some()
+    }
+}
+
+/// Accept a disambiguated query for `target`, or explain why there is none.
+///
+/// A unique query is accepted as is. Several matches are accepted too when the
+/// target's content hash differs from every other match's: resolution picks
+/// among matches by content hash, so the bookmark still lands on the right
+/// node, though an edit to the target can lose it. Callers see this from the
+/// match count and should warn about it.
+///
+/// When the look-alikes' text is identical, nothing can tell them apart, and
+/// the error names their lines.
+fn accept_or_explain(target: Node, best: Disambiguated, ctx: &QueryContext<'_>) -> Result<String> {
+    if best.is_unique() {
+        return Ok(best.query);
+    }
+    let captured = best.captured;
+    let line = |m: &matcher::MatchResult| m.start_point.0 + 1;
+    let Some(captured) = captured else {
+        return Err(Error::AmbiguousQuery(format!(
+            "no generated query finds the selected `{}` at {} (best attempt matched {} other \
+             node{}). Try selecting a more specific range, or write the query yourself \
+             (`--query`).",
+            target.kind(),
+            lines_of(target),
+            best.matches.len(),
+            if best.matches.len() == 1 { "" } else { "s" }
+        )));
+    };
+    let hash = |text: &str| crate::engine::hash::content_hash(text);
+    let target_hash = hash(&node_text_range(captured, ctx.source));
+    let twins: Vec<_> = best
+        .matches
+        .iter()
+        .filter(|m| m.byte_range != captured && hash(&m.node_text) == target_hash)
+        .collect();
+    if twins.is_empty() {
+        tracing::debug!(
+            target: "codemark::query",
+            matches = best.matches.len(),
+            query = %best.query,
+            "no unique query; falling back on the content hash"
+        );
+        return Ok(best.query);
+    }
+    let lines: Vec<String> = twins.iter().map(|m| line(m).to_string()).collect();
+    Err(Error::AmbiguousQuery(format!(
+        "the selected `{}` at line {} is identical to the code at line{} {}, so no query can \
+         tell them apart. Select a larger range that includes something unique, or write the \
+         query yourself (`--query`).",
+        target.kind(),
+        crate::query::classify::line_of(ctx.source, captured.0),
+        if lines.len() == 1 { "" } else { "s" },
+        lines.join(", ")
+    )))
+}
+
+/// `line N` or `lines N-M` for `node`, 1-based.
+fn lines_of(node: Node) -> String {
+    let (first, last) = (node.start_position().row + 1, node.end_position().row + 1);
+    if first == last { format!("line {first}") } else { format!("lines {first}-{last}") }
+}
+
+fn node_text_range(range: (usize, usize), source: &[u8]) -> String {
+    String::from_utf8_lossy(&source[range.0..range.1]).into_owned()
+}
+
 /// Helper to ensure a query is unique and anchored by walking up parents.
-fn disambiguate_query(target_node: Node, ctx: &QueryContext<'_>) -> Result<String> {
+fn disambiguate_query(target_node: Node, ctx: &QueryContext<'_>) -> Result<Disambiguated> {
     disambiguate_query_in(target_node, ctx, None)
 }
 
@@ -692,18 +776,32 @@ fn disambiguate_query(target_node: Node, ctx: &QueryContext<'_>) -> Result<Strin
 /// With a scope the path stops below it and uniqueness is measured inside it
 /// only. The named-landmark requirement is dropped too: the scope node is
 /// the anchor, so the query needs no landmark of its own.
+///
+/// Returns the most specific query that finds the target, unique or not; the
+/// caller decides whether several matches are acceptable. A query that is
+/// unique but finds some *other* node is never returned: that would be a
+/// bookmark silently pointing at the wrong code. Errors with
+/// [`Error::AmbiguousQuery`] when no query finds the target at all.
 fn disambiguate_query_in(
     target_node: Node,
     ctx: &QueryContext<'_>,
     scope: Option<Node>,
-) -> Result<String> {
+) -> Result<Disambiguated> {
     // Scoped to this call so the memoized answers cannot outlive the grammar
     // they were measured against. See [`FieldProbe`].
     let probe = FieldProbe::new(ctx.language);
     let mut path = build_structural_path(target_node, ctx.source, ctx.profile, Some(&probe), scope);
     let search_root = scope.unwrap_or(ctx.root);
-    let count = |q: &str| -> Result<usize> {
-        Ok(matcher::run_query_in(q, search_root, ctx.source, ctx.language)?.len())
+    let run = |q: &str| -> Result<Vec<matcher::MatchResult>> {
+        matcher::run_query_in(q, search_root, ctx.source, ctx.language)
+    };
+    // The path may start at the target's parent: a selected name lifts to the
+    // node it names. That parent is the one other node that counts as found.
+    let start = path_start(target_node, ctx.source, Some(&probe));
+    let target_ranges = [target_node, start].map(|n| (n.start_byte(), n.end_byte()));
+    let attempt = |query: String, matches: Vec<matcher::MatchResult>| {
+        let captured = matches.iter().map(|m| m.byte_range).find(|r| target_ranges.contains(r));
+        Disambiguated { query, matches, captured }
     };
 
     if path.is_empty() {
@@ -712,13 +810,10 @@ fn disambiguate_query_in(
             .map(|info| info.text)
             .or_else(|| extract_identifier_from_node(target_node, ctx.source));
         let semantic_info = extract_semantic_info(target_node, ctx.source);
-        return build_base_query(
-            target_node,
-            name.as_deref(),
-            semantic_info,
-            ctx.source,
-            ctx.profile,
-        );
+        let query =
+            build_base_query(target_node, name.as_deref(), semantic_info, ctx.source, ctx.profile)?;
+        let matches = run(&query)?;
+        return Ok(attempt(query, matches));
     }
 
     // First, clear all names in the path to start with a pure structural query
@@ -753,8 +848,9 @@ fn disambiguate_query_in(
     };
 
     let query = build_tier1_query(&current_path);
-    if count(&query)? == 1 && (scope.is_some() || has_named_landmark(&current_path) || depth == 1) {
-        return Ok(query);
+    let first = attempt(query.clone(), run(&query)?);
+    if first.is_unique() && (scope.is_some() || has_named_landmark(&current_path) || depth == 1) {
+        return Ok(first);
     }
 
     // 2. Progressively add names to landmarks from target upwards
@@ -762,41 +858,44 @@ fn disambiguate_query_in(
         if path[i].is_landmark {
             current_path[i].name_info = names[i].clone();
             let query = build_tier1_query(&current_path);
-            if count(&query)? == 1 {
-                return Ok(query);
+            let found = attempt(query.clone(), run(&query)?);
+            if found.is_unique() {
+                return Ok(found);
             }
         }
     }
 
-    // 3. If still not unique, add all names
+    // 3. If still not unique, add all names. Names only ever narrow a
+    //    pattern, so this is the most specific candidate yet.
     for i in (0..depth - 1).rev() {
         current_path[i].name_info = names[i].clone();
     }
     let query = build_tier1_query(&current_path);
-    let match_count = count(&query)?;
-    if match_count == 1 {
-        return Ok(query);
+    let named = attempt(query.clone(), run(&query)?);
+    if named.is_unique() {
+        return Ok(named);
     }
 
-    // 4. Final resort: try unnamed path (only if naming the target didn't work and we reach the root)
+    // 4. The unnamed path. It can only match more than the named one, so it
+    //    is tried for the case where a name stops the target matching at all.
     let query = build_tier1_query(&path);
-    if count(&query)? == 1 {
-        return Ok(query);
+    let unnamed = attempt(query.clone(), run(&query)?);
+    if unnamed.is_unique() {
+        return Ok(unnamed);
     }
 
-    // If still not unique, use the base_query if it was unique,
-    // otherwise return the best we could do (which might still be ambiguous)
-    let final_query = build_tier1_query(&path);
-    let final_count = count(&final_query)?;
-
-    if final_count != 1 {
-        return Err(Error::AmbiguousQuery(format!(
-            "Generated query matched {} nodes, expected 1. Try selecting a more specific range.",
-            final_count
-        )));
+    // Keep the best attempt: the fewest matches that still include the
+    // target. The caller decides whether several matches are acceptable.
+    match (named, unnamed) {
+        (named, _) if named.captured.is_some() => Ok(named),
+        (_, unnamed) if unnamed.captured.is_some() => Ok(unnamed),
+        _ => Err(Error::AmbiguousQuery(format!(
+            "no generated query finds the selected `{}` at {}. Try selecting a more specific \
+             range, or write the query yourself (`--query`).",
+            target_node.kind(),
+            lines_of(target_node)
+        ))),
     }
-
-    Ok(final_query)
 }
 
 /// Given a specific AST node, generate a tree-sitter query for it.
@@ -834,35 +933,7 @@ fn build_structural_path(
         );
     }
     let mut path = Vec::new();
-    let mut current = target;
-
-    // Special case: if the target is a leaf node (like an identifier) and its
-    // parent names it, start the path from the parent to avoid "Impossible
-    // pattern" errors where the query expects two different children for the
-    // same node.
-    //
-    // Asks the extractor which child it would name rather than looking only at
-    // a `name` field: Rust's `impl_item` names itself through `type`, so
-    // bookmarking the `Claims` in `impl Claims` produced
-    // `(impl_item type: (type_identifier) @n ((type_identifier) @target ...))`
-    // — the same single child demanded twice.
-    if let Some(parent) = current.parent()
-        && let Some(info) = extract_name_info(parent, source)
-        // Only a *field-named* child is a true duplicate. A recovered name
-        // (`field: None`) renders as `(intermediate (identifier) @n)`, which
-        // reaches a level deeper than the lifted node would, so lifting there
-        // discards the predicate rather than de-duplicating it.
-        //
-        // A field-named name with inner hops is still that one field child:
-        // a pair's `key: (string (string_fragment) @n)` *is* the key string.
-        // Not lifting there made the path ask for two string children, and
-        // `@target` slid onto the value.
-        && info.field.is_some()
-        && let Some(name_node) = locate_name_node(parent, &info, probe)
-        && name_node.id() == current.id()
-    {
-        current = parent;
-    }
+    let mut current = path_start(target, source, probe);
 
     let mut is_first = true;
     // The node the previous iteration emitted, i.e. the child this entry will
@@ -945,6 +1016,38 @@ fn build_structural_path(
 
     path.reverse(); // outermost first
     path
+}
+
+/// The node a structural path for `target` captures: `target`, or its parent
+/// when `target` is the name that parent is known by.
+///
+/// Starting from the parent avoids "Impossible pattern" errors where the query
+/// expects two different children for the same node.
+///
+/// Asks the extractor which child it would name rather than looking only at
+/// a `name` field: Rust's `impl_item` names itself through `type`, so
+/// bookmarking the `Claims` in `impl Claims` produced
+/// `(impl_item type: (type_identifier) @n ((type_identifier) @target ...))`
+/// — the same single child demanded twice.
+fn path_start<'t>(target: Node<'t>, source: &[u8], probe: Option<&FieldProbe<'_>>) -> Node<'t> {
+    if let Some(parent) = target.parent()
+        && let Some(info) = extract_name_info(parent, source)
+        // Only a *field-named* child is a true duplicate. A recovered name
+        // (`field: None`) renders as `(intermediate (identifier) @n)`, which
+        // reaches a level deeper than the lifted node would, so lifting there
+        // discards the predicate rather than de-duplicating it.
+        //
+        // A field-named name with inner hops is still that one field child:
+        // a pair's `key: (string (string_fragment) @n)` *is* the key string.
+        // Not lifting there made the path ask for two string children, and
+        // `@target` slid onto the value.
+        && info.field.is_some()
+        && let Some(name_node) = locate_name_node(parent, &info, probe)
+        && name_node.id() == target.id()
+    {
+        return parent;
+    }
+    target
 }
 
 /// Does `node`'s name node come after the child the path descends into?

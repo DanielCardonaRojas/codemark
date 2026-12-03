@@ -81,6 +81,7 @@ pub async fn handle_add(cli: &Cli, mode: &OutputMode, args: &AddArgsOriginal) ->
     // Compute the line range of the target for display
     let target_start_line = super::byte_to_line(&source, generated.byte_range.0);
     let target_end_line = super::byte_to_line(&source, generated.byte_range.1.saturating_sub(1));
+    warn_if_not_unique(match_count, target_start_line, target_end_line);
 
     if args.dry_run {
         return write_dry_run(
@@ -342,6 +343,7 @@ pub async fn handle_add_from_snippet(
 
     let target_start_line = super::byte_to_line(&source, generated.byte_range.0);
     let target_end_line = super::byte_to_line(&source, generated.byte_range.1.saturating_sub(1));
+    warn_if_not_unique(match_count, target_start_line, target_end_line);
 
     if args.dry_run {
         return write_dry_run(
@@ -814,6 +816,21 @@ pub async fn handle_add_from_query(
         }
     }
     Ok(())
+}
+
+/// Warn that a bookmark relies on its content hash to be found.
+///
+/// The generator accepts a query that matches several look-alikes when the
+/// target's text tells it apart: resolution then picks the match by content
+/// hash. That works until the target itself is edited, so say so.
+fn warn_if_not_unique(match_count: usize, start_line: usize, end_line: usize) {
+    if match_count > 1 {
+        eprintln!(
+            "codemark: warning: no query is unique to lines {start_line}-{end_line} \
+             ({match_count} look-alikes match); the bookmark is told apart by its content \
+             and may be lost when that code is edited. Pass --query to write a unique query."
+        );
+    }
 }
 
 fn write_dry_run(
