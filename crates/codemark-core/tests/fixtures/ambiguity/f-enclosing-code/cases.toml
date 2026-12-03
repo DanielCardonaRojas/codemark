@@ -6,20 +6,17 @@
 file = "../a-ancestor-field/rust.rs"
 lines = "13"
 expect = "unique"
-today = "fallback"
 
 [[case]]
 file = "../a-ancestor-field/rust.rs"
 lines = "19"
 expect = "unique"
-today = "fallback"
 
 [[case]]
 file = "../b-nested-target-field/go.go"
 lines = "8"
 note = "`return nil` is identical in both methods"
 expect = "unique"
-today = "ambiguous"
 
 [[case]]
 file = "../b-nested-target-field/java.java"
@@ -31,7 +28,6 @@ expect = "unique"
 file = "../b-nested-target-field/csharp.cs"
 lines = "10"
 expect = "unique"
-today = "fallback"
 
 [[case]]
 file = "../c-keyword-token/typescript.ts"

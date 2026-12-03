@@ -6,7 +6,6 @@ file = "typescript.ts"
 lines = "2-4"
 note = "`get value()`"
 expect = "unique"
-today = "fallback"
 edit = { find = "return 1", replace = "return 10" }
 swap = { lines = "6-8", find = "this.stored = v", replace = "this.other = v" }
 
@@ -15,7 +14,6 @@ file = "typescript.ts"
 lines = "6-8"
 note = "`set value(v)`"
 expect = "unique"
-today = "fallback"
 edit = { find = "this.stored = v", replace = "this.other = v" }
 swap = { lines = "2-4", find = "return 1", replace = "return 10" }
 
@@ -24,7 +22,6 @@ file = "csharp.cs"
 lines = "5-8"
 note = "accessor named by the anonymous `get` token in its `name` field"
 expect = "unique"
-today = "fallback"
 edit = { find = "return 1", replace = "return 10" }
 swap = { lines = "9-12", find = "stored = value", replace = "other = value" }
 
@@ -32,7 +29,6 @@ swap = { lines = "9-12", find = "stored = value", replace = "other = value" }
 file = "csharp.cs"
 lines = "9-12"
 expect = "unique"
-today = "fallback"
 edit = { find = "stored = value", replace = "other = value" }
 swap = { lines = "5-8", find = "return 1", replace = "return 10" }
 

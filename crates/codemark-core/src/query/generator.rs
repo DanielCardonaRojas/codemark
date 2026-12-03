@@ -71,6 +71,32 @@ struct PathEntry {
     /// an "Impossible pattern" while the reverse order compiles. Emitting the
     /// name first unconditionally made every such bookmark unreachable.
     name_after_child: bool,
+    /// The node's byte range, to find it again in the tree.
+    byte_range: (usize, usize),
+    /// Constraints beyond the name that tell this node apart from look-alikes;
+    /// see [`discriminate`]. Empty for almost every query.
+    extras: Vec<Extra>,
+    /// Fields this node lacks and its look-alikes have, written `!field`.
+    negated: Vec<String>,
+    /// Child indices of the name node and of the child the path descends
+    /// into, so [`Extra`]s can be placed among them in grammar order. Only
+    /// set alongside `extras`.
+    layout: Option<(Option<usize>, Option<usize>)>,
+}
+
+/// A pattern for one child of a path entry, added to tell it apart from
+/// look-alikes: a field's leaf (`trait: (type_identifier) @d0`), a fieldless
+/// child's leaf, or a keyword token (`"get"`).
+#[derive(Debug, Clone)]
+struct Extra {
+    /// The child's index among its parent's children. Sibling patterns are an
+    /// ordered sequence, so this decides where the pattern goes.
+    index: usize,
+    pattern: String,
+    /// `pattern` without field labels, to retry when the grammar rejects one.
+    positional: Option<String>,
+    /// `(#eq? @d0 "...")`, when the pattern captures text.
+    predicate: Option<String>,
 }
 
 /// One nesting level on the way down to a name, with the field it occupies.
@@ -678,6 +704,10 @@ fn build_base_query(
         sticky_tag: get_sticky_tag(node.kind()).map(|s| s.to_string()),
         // A single-entry path nests no child, so nothing can be mis-ordered.
         name_after_child: false,
+        byte_range: (node.start_byte(), node.end_byte()),
+        extras: Vec::new(),
+        negated: Vec::new(),
+        layout: None,
     };
 
     let path = vec![entry];
@@ -871,9 +901,19 @@ fn disambiguate_query_in(
         current_path[i].name_info = names[i].clone();
     }
     let query = build_tier1_query(&current_path);
-    let named = attempt(query.clone(), run(&query)?);
+    let mut named = attempt(query.clone(), run(&query)?);
     if named.is_unique() {
         return Ok(named);
+    }
+
+    // 3b. Names are not enough: look for what else tells the target apart.
+    if named.captured.is_some() {
+        named = discriminate(&mut current_path, &names, named, ctx, &probe, &|q| {
+            Ok(attempt(q.to_string(), run(q)?))
+        });
+        if named.is_unique() {
+            return Ok(named);
+        }
     }
 
     // 4. The unnamed path. It can only match more than the named one, so it
@@ -895,6 +935,393 @@ fn disambiguate_query_in(
             target_node.kind(),
             lines_of(target_node)
         ))),
+    }
+}
+
+/// How many candidate constraints [`discriminate`] may try per target. Each
+/// try runs a query over the whole file.
+const MAX_DISCRIMINATOR_TRIES: usize = 64;
+
+/// A candidate constraint for one path entry.
+enum Discriminator {
+    /// A child pattern, with the child it tests (see [`child_key`]) and the
+    /// text it asserts.
+    Extra(Extra, (String, String)),
+    Negated(String),
+}
+
+/// What a look-alike has that a [`Discriminator`] could test for: the fields
+/// it fills and the token texts of its signature (children other than
+/// bodies, like [`discriminators_for`] reads them).
+struct Signature {
+    fields: Vec<&'static str>,
+    /// `(child key, token text)` pairs.
+    texts: std::collections::HashSet<(String, String)>,
+}
+
+impl Signature {
+    fn of(node: Node, source: &[u8]) -> Self {
+        let mut fields = Vec::new();
+        let mut texts = std::collections::HashSet::new();
+        let mut cursor = node.walk();
+        for (index, child) in node.children(&mut cursor).enumerate() {
+            let field = u32::try_from(index).ok().and_then(|i| node.field_name_for_child(i));
+            fields.extend(field);
+            let key = child_key(child, field);
+            if !child.is_named() {
+                texts.insert((key, node_text(child, source)));
+            } else if !is_body_node(child.kind()) && field != Some("body") {
+                texts.extend(
+                    named_leaves(child, 64)
+                        .into_iter()
+                        .map(|l| (key.clone(), node_text(l, source))),
+                );
+            }
+        }
+        Signature { fields, texts }
+    }
+
+    /// Whether this look-alike satisfies `candidate` too, so it can't be what
+    /// tells the target apart from it.
+    fn has(&self, candidate: &Discriminator) -> bool {
+        match candidate {
+            Discriminator::Extra(_, text) => self.texts.contains(text),
+            Discriminator::Negated(field) => !self.fields.contains(&field.as_str()),
+        }
+    }
+}
+
+/// Which child a discriminator tests: its field, else its kind. A parameter
+/// typed `String` must not be mistaken for a return type `String`.
+fn child_key(child: Node, field: Option<&str>) -> String {
+    match field {
+        Some(field) => format!("{field}:"),
+        None if child.is_named() => child.kind().to_string(),
+        None => String::new(),
+    }
+}
+
+/// How many parent steps lead from `node` up to `ancestor`.
+fn ancestor_distance(node: Node, ancestor: Node) -> usize {
+    let mut steps = 0;
+    let mut n = node;
+    while n.id() != ancestor.id() {
+        match n.parent() {
+            Some(parent) => n = parent,
+            None => break,
+        }
+        steps += 1;
+    }
+    steps
+}
+
+/// The ancestor of look-alike `node` that corresponds to a path entry of
+/// `kind` `steps` above the target. Wrappers can shift it by a level or two.
+fn counterpart<'t>(node: Node<'t>, steps: usize, kind: &str) -> Option<Node<'t>> {
+    let mut n = node;
+    for _ in 0..steps {
+        n = n.parent()?;
+    }
+    for _ in 0..3 {
+        if n.kind() == kind {
+            return Some(n);
+        }
+        n = n.parent()?;
+    }
+    None
+}
+
+/// Narrow `path` with constraints beyond names until it matches only the
+/// target, keeping each constraint that removes look-alikes.
+///
+/// Names leave look-alikes when the difference lives elsewhere: the `trait` of
+/// an `impl` block, a Go receiver's type, an overload's parameter types, a
+/// `get` keyword, a Swift extension's conformance. None of that is special-
+/// cased here. The candidates come from the actual nodes on the path, read
+/// through the grammar's own fields ([`discriminators_for`]), and each is kept
+/// only if running the query shows it helps. That keeps the code grammar-blind
+/// and the query as short as the difference allows.
+///
+/// Entries are tried from the target upward, so a difference on the target
+/// itself wins over one on an enclosing block.
+fn discriminate(
+    path: &mut [PathEntry],
+    names: &[Option<NameInfo>],
+    mut best: Disambiguated,
+    ctx: &QueryContext<'_>,
+    probe: &FieldProbe<'_>,
+    try_query: &dyn Fn(&str) -> Result<Disambiguated>,
+) -> Disambiguated {
+    let mut tries = 0;
+    let mut captures = 0;
+    let Some(last) = path.last() else { return best };
+    let Some(target) = node_at(ctx.root, last.byte_range, &last.node_type) else { return best };
+    // The other nodes the query matches. A candidate is worth trying only if
+    // it is absent from at least one of them, which is checked against the
+    // tree before paying for a query compile.
+    let lookalikes: Vec<Node> = best
+        .matches
+        .iter()
+        .filter(|m| Some(m.byte_range) != best.captured)
+        .filter_map(|m| node_at(ctx.root, m.byte_range, &last.node_type))
+        .collect();
+
+    for i in (0..path.len()).rev() {
+        if is_body_node(&path[i].node_type) {
+            continue;
+        }
+        let Some(node) = node_at(ctx.root, path[i].byte_range, &path[i].node_type) else {
+            continue;
+        };
+        // Each look-alike's node at this level: as far above it as `node` is
+        // above the target.
+        let steps = ancestor_distance(target, node);
+        let counterparts: Vec<Signature> = lookalikes
+            .iter()
+            .filter_map(|l| counterpart(*l, steps, node.kind()))
+            .map(|c| Signature::of(c, ctx.source))
+            .collect();
+        if counterparts.is_empty() {
+            continue;
+        }
+        // The direct child of `node` the path descends through.
+        let child_on_path = path.get(i + 1).and_then(|next| {
+            let mut n = node_at(ctx.root, next.byte_range, &next.node_type)?;
+            while n.parent()?.id() != node.id() {
+                n = n.parent()?;
+            }
+            Some(n)
+        });
+        let name_node = names[i]
+            .as_ref()
+            .filter(|_| path[i].name_info.is_some())
+            .and_then(|info| locate_name_node(node, info, Some(probe)));
+        let skip: Vec<usize> =
+            [child_on_path, name_node].into_iter().flatten().map(|n| n.id()).collect();
+
+        let lookalike_fields: Vec<&'static str> =
+            counterparts.iter().flat_map(|sig| sig.fields.iter().copied()).collect();
+        let candidates =
+            discriminators_for(node, &skip, &lookalike_fields, ctx.source, probe, &mut captures)
+                .into_iter()
+                .filter(|c| counterparts.iter().any(|sig| !sig.has(c)));
+        for candidate in candidates {
+            if tries == MAX_DISCRIMINATOR_TRIES {
+                return best;
+            }
+            tries += 1;
+            let mut trial = path.to_vec();
+            let entry = &mut trial[i];
+            entry.layout.get_or_insert_with(|| {
+                (
+                    name_node.map(|n| child_index(node, n)),
+                    child_on_path.map(|n| child_index(node, n)),
+                )
+            });
+            match candidate {
+                Discriminator::Extra(extra, _) => entry.extras.push(extra),
+                Discriminator::Negated(field) => entry.negated.push(field),
+            }
+            let query = build_tier1_query(&trial);
+            // A candidate the grammar rejects is simply not used.
+            let found = match try_query(&query) {
+                Ok(found) => found,
+                // The compiler can reject a field for one child kind while
+                // accepting it for another (Swift's `parameter` names its type
+                // `name:`, yet `(parameter name: (user_type))` is impossible).
+                // Retry without field labels; a candidate still rejected is
+                // simply not used.
+                Err(_) => {
+                    let Some(extra) = trial[i].extras.last_mut() else { continue };
+                    let Some(positional) = extra.positional.take() else { continue };
+                    extra.pattern = positional;
+                    match try_query(&build_tier1_query(&trial)) {
+                        Ok(found) => found,
+                        Err(_) => continue,
+                    }
+                }
+            };
+            if found.captured.is_some() && found.matches.len() < best.matches.len() {
+                tracing::debug!(
+                    target: "codemark::query",
+                    entry = %trial[i].node_type,
+                    matches = found.matches.len(),
+                    "discriminator narrows the query"
+                );
+                path.clone_from_slice(&trial);
+                best = found;
+                if best.is_unique() {
+                    return best;
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Constraints that could tell `node` apart from nodes shaped like it, in
+/// child order: a leaf of each small child (through its field when it has
+/// one), each keyword token, then each field a look-alike fills but this
+/// node lacks.
+///
+/// `skip` holds children already constrained: the name, and the child the
+/// path descends through. Bodies are skipped too: a discriminator should come
+/// from a declaration's signature, which edits to its body leave alone.
+fn discriminators_for(
+    node: Node,
+    skip: &[usize],
+    lookalike_fields: &[&'static str],
+    source: &[u8],
+    probe: &FieldProbe<'_>,
+    captures: &mut usize,
+) -> Vec<Discriminator> {
+    const MAX_LEAVES_PER_CHILD: usize = 6;
+    const MAX_CHILD_BYTES: usize = 160;
+    const MAX_LEAF_BYTES: usize = 80;
+
+    let mut out = Vec::new();
+    let mut cursor = node.walk();
+    let children: Vec<Node> = node.children(&mut cursor).collect();
+    let mut present_fields = Vec::new();
+    for (index, child) in children.iter().enumerate() {
+        let field = u32::try_from(index).ok().and_then(|i| node.field_name_for_child(i));
+        if let Some(field) = field {
+            present_fields.push(field);
+        }
+        if skip.contains(&child.id()) {
+            continue;
+        }
+        let text = node_text(*child, source);
+        if !child.is_named() {
+            // A keyword (`get`, `static`), not punctuation.
+            if text.len() >= 2 && text.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_') {
+                out.push(Discriminator::Extra(
+                    Extra {
+                        index,
+                        pattern: format!("\"{}\"", escape_query_text(&text)),
+                        positional: None,
+                        predicate: None,
+                    },
+                    (String::new(), text),
+                ));
+            }
+            continue;
+        }
+        if is_body_node(child.kind())
+            || field == Some("body")
+            || (text.contains('\n') && text.len() > MAX_CHILD_BYTES)
+        {
+            continue;
+        }
+        let raw_field = field;
+        let field = field.filter(|f| probe.field_is_queryable(node.kind(), f));
+        // A leaf under a `name` field is usually a local (a parameter's or
+        // receiver's variable name), so it goes last: types and argument
+        // labels are the signature and survive a rename.
+        let mut leaves = named_leaves(*child, MAX_LEAVES_PER_CHILD);
+        leaves.sort_by_key(|leaf| {
+            leaf.parent().and_then(|p| own_field(p, *leaf)) == Some("name")
+                && leaf.id() != child.id()
+        });
+        for leaf in leaves {
+            let leaf_text = node_text(leaf, source);
+            if leaf_text.is_empty() || leaf_text.contains('\n') || leaf_text.len() > MAX_LEAF_BYTES
+            {
+                continue;
+            }
+            let capture = format!("d{}", *captures);
+            *captures += 1;
+            // Nest from the leaf back up to the child, each hop with the
+            // field it fills in its own parent.
+            let mut pattern = format!("({}) @{capture}", leaf.kind());
+            let mut positional = pattern.clone();
+            let mut hop = leaf;
+            while hop.id() != child.id() {
+                let Some(parent) = hop.parent() else { break };
+                if let Some(f) =
+                    own_field(parent, hop).filter(|f| probe.field_is_queryable(parent.kind(), f))
+                {
+                    pattern = format!("{f}: {pattern}");
+                }
+                pattern = format!("({} {pattern})", parent.kind());
+                positional = format!("({} {positional})", parent.kind());
+                hop = parent;
+            }
+            if let Some(f) = field {
+                pattern = format!("{f}: {pattern}");
+            }
+            let positional = (positional != pattern).then_some(positional);
+            out.push(Discriminator::Extra(
+                Extra {
+                    index,
+                    pattern,
+                    positional,
+                    predicate: Some(format!(
+                        "(#eq? @{capture} \"{}\")",
+                        escape_query_text(&leaf_text)
+                    )),
+                },
+                (child_key(*child, raw_field), leaf_text),
+            ));
+        }
+    }
+
+    // Fields a look-alike fills and this node lacks: `!trait` tells an
+    // inherent `impl` from the trait impls of the same type.
+    for field in lookalike_fields {
+        if !present_fields.contains(field)
+            && !out.iter().any(|d| matches!(d, Discriminator::Negated(f) if f == field))
+            && probe.field_is_queryable(node.kind(), field)
+        {
+            out.push(Discriminator::Negated((*field).to_string()));
+        }
+    }
+    out
+}
+
+/// Up to `limit` named nodes without named children under `node` (itself,
+/// when it has none), in document order.
+fn named_leaves(node: Node, limit: usize) -> Vec<Node> {
+    let mut out = Vec::new();
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if out.len() == limit {
+            break;
+        }
+        if n.named_child_count() == 0 {
+            out.push(n);
+            continue;
+        }
+        let mut cursor = n.walk();
+        let children: Vec<Node> = n.named_children(&mut cursor).collect();
+        stack.extend(children.into_iter().rev());
+    }
+    out
+}
+
+/// The field `child` fills in `parent`, if any.
+fn own_field<'a>(parent: Node<'a>, child: Node) -> Option<&'static str> {
+    let index = child_index(parent, child);
+    u32::try_from(index).ok().and_then(|i| parent.field_name_for_child(i))
+}
+
+/// `child`'s index among all of `parent`'s children.
+fn child_index(parent: Node, child: Node) -> usize {
+    let mut cursor = parent.walk();
+    parent.children(&mut cursor).position(|c| c.id() == child.id()).unwrap_or(usize::MAX)
+}
+
+/// The node of `kind` spanning exactly `range`.
+fn node_at<'t>(root: Node<'t>, range: (usize, usize), kind: &str) -> Option<Node<'t>> {
+    let mut node = root.descendant_for_byte_range(range.0, range.1)?;
+    loop {
+        if (node.start_byte(), node.end_byte()) != range {
+            return None;
+        }
+        if node.kind() == kind {
+            return Some(node);
+        }
+        node = node.parent()?;
     }
 }
 
@@ -987,6 +1414,10 @@ fn build_structural_path(
                 is_landmark: is_landmark_kind(current.kind(), profile)
                     && !is_local_declaration(current),
                 sticky_tag: get_sticky_tag(current.kind()).map(|s| s.to_string()),
+                byte_range: (current.start_byte(), current.end_byte()),
+                extras: Vec::new(),
+                negated: Vec::new(),
+                layout: None,
             };
             child_on_path = Some(current);
             if std::env::var("CODEMARK_DEBUG_QUERY").is_ok() {
@@ -1796,12 +2227,18 @@ fn build_tier1_query(path: &[PathEntry]) -> String {
             }
         }
 
+        let has_extras = !entry.extras.is_empty() || !entry.negated.is_empty();
         if is_target {
-            // No nested child, so there is nothing for the name to be ordered
-            // against.
-            s.push_str(&name_pattern);
-            // Add inner predicate and close inner node
-            s.push_str(&inner_predicate);
+            if has_extras {
+                s.push_str(&ordered_children(entry, &pad, &name_pattern, None));
+                s.push_str(&inner_predicate);
+                s.push_str(&extra_predicates(entry, &pad));
+            } else {
+                // No nested child, so there is nothing for the name to be
+                // ordered against.
+                s.push_str(&name_pattern);
+                s.push_str(&inner_predicate);
+            }
             s.push(')');
 
             // Add name capture if it was on the node itself. Reuses the
@@ -1833,7 +2270,11 @@ fn build_tier1_query(path: &[PathEntry]) -> String {
             // Predicates are position-independent, so they stay where they were
             // to avoid churning the text of every already-stored query.
             let child_str = build_node(path, idx + 1, depth, indent + 1, counter);
-            if entry.name_after_child {
+            if has_extras {
+                s.push_str(&ordered_children(entry, &pad, &name_pattern, Some(&child_str)));
+                s.push_str(&inner_predicate);
+                s.push_str(&extra_predicates(entry, &pad));
+            } else if entry.name_after_child {
                 s.push('\n');
                 s.push_str(&child_str);
                 s.push_str(&name_pattern);
@@ -1873,6 +2314,43 @@ fn build_tier1_query(path: &[PathEntry]) -> String {
     }
 
     build_node(path, 0, depth, 0, &mut capture_counter)
+}
+
+/// The child patterns of an entry with [`Extra`]s, in the order the grammar
+/// emits the children: sibling patterns are an ordered sequence, so the name,
+/// the extras and the nested path child must follow child order. Negated
+/// fields are not children and go first.
+fn ordered_children(
+    entry: &PathEntry,
+    pad: &str,
+    name_pattern: &str,
+    child: Option<&str>,
+) -> String {
+    let (name_index, child_index) = entry.layout.unwrap_or((None, None));
+    let mut parts: Vec<(usize, String)> = Vec::new();
+    if !name_pattern.is_empty() {
+        let fallback = if entry.name_after_child { usize::MAX } else { 0 };
+        parts.push((name_index.unwrap_or(fallback), name_pattern.to_string()));
+    }
+    if let Some(child) = child {
+        parts.push((child_index.unwrap_or(usize::MAX), format!("\n{child}")));
+    }
+    for extra in &entry.extras {
+        parts.push((extra.index, format!("\n{pad}  {}", extra.pattern)));
+    }
+    parts.sort_by_key(|(index, _)| *index);
+    let mut s: String = entry.negated.iter().map(|f| format!("\n{pad}  !{f}")).collect();
+    s.extend(parts.into_iter().map(|(_, part)| part));
+    s
+}
+
+fn extra_predicates(entry: &PathEntry, pad: &str) -> String {
+    entry
+        .extras
+        .iter()
+        .filter_map(|e| e.predicate.as_ref())
+        .map(|p| format!("\n{pad}  {p}"))
+        .collect()
 }
 
 fn escape_query_text(text: &str) -> String {
@@ -2228,6 +2706,34 @@ mod tests {
         let matches = matcher::run_query(&result.query, &tree, source.as_bytes(), &lang).unwrap();
         // Should match at least 1 (may match trait decl too if query isn't precise enough)
         assert!(!matches.is_empty(), "query:\n{}", result.query);
+    }
+
+    /// #350: the same method in `impl T`, `impl A for T` and `impl B for T`
+    /// differs only in the impl's `trait` field. Each gets a query unique to
+    /// it: `!trait` for the inherent impl, `trait: ...` for the others.
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn rust_same_method_in_inherent_and_trait_impls() {
+        let source = "struct W;\n\
+                      impl W {\n    fn render(&self) {}\n}\n\
+                      impl A for W {\n    fn render(&self) {}\n}\n\
+                      impl B for W {\n    fn render(&self) {}\n}\n";
+        let cm_lang = crate::testing::grammar("rust");
+        let mut parser = Parser::new(cm_lang.clone()).unwrap();
+        let tree = parser.parse(source.as_bytes()).unwrap();
+        let lang = cm_lang.tree_sitter_language();
+
+        for (nth, (start, _)) in source.match_indices("fn render(&self) {}").enumerate() {
+            let range = (start, start + "fn render(&self) {}".len());
+            let result =
+                generate_query(&tree, source.as_bytes(), range, &lang, cm_lang.profile()).unwrap();
+            let matches =
+                matcher::run_query(&result.query, &tree, source.as_bytes(), &lang).unwrap();
+            assert_eq!(matches.len(), 1, "render #{nth} is not unique:\n{}", result.query);
+            assert_eq!(matches[0].byte_range, range, "render #{nth} found elsewhere");
+            let expected = ["!trait", "\"A\"", "\"B\""][nth];
+            assert!(result.query.contains(expected), "render #{nth}:\n{}", result.query);
+        }
     }
 
     #[tokio::test]

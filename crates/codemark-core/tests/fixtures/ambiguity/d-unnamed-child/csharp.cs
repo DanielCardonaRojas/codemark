@@ -5,7 +5,7 @@ interface IFoo
 
 class Runner : IFoo
 {
-    public void Run()
+    void Run()
     {
         var a = 1;
     }
