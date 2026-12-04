@@ -13,6 +13,9 @@ impl BrowserLayout {
     /// Returns a list of (key, description) tuples suitable for display in the help panel.
     /// The bindings are contextual based on the current focus area and active tab.
     pub fn get_help_bindings(&self) -> Vec<(&'static str, &'static str)> {
+        if self.yank_menu.is_some() {
+            return Self::yank_menu_bindings().to_vec();
+        }
         if self.branch_picker.is_some() {
             return Self::branch_picker_bindings().to_vec();
         }
@@ -92,6 +95,7 @@ impl BrowserLayout {
                         bindings.push(("d", "Delete collection"));
                         bindings.push(("H", "Heal all"));
                         bindings.push(("S", "Sort"));
+                        bindings.push(("y", "Copy… (name, ID)"));
                         bindings.push(("Ctrl+O", "Copy ID"));
                     }
                     Some(ContentTab::Bookmarks) => {
@@ -100,6 +104,7 @@ impl BrowserLayout {
                         bindings.push(("d", "Delete bookmark"));
                         bindings.push(("H", "Heal"));
                         bindings.push(("S", "Sort"));
+                        bindings.push(("y", "Copy… (location, notes, query, ID)"));
                         bindings.push(("Ctrl+O", "Copy ID"));
                     }
                     None => {}
@@ -148,6 +153,7 @@ impl BrowserLayout {
                 bindings.push(("↑", "Focus steps"));
                 bindings.push(("↓", "Focus details"));
                 bindings.push(("+/-", "Cycle layout"));
+                bindings.push(("y", "Copy… (link, text, code, location)"));
                 // Only show Ctrl+O binding when Info tab is selected
                 if self.right_pane.steps.tabs.selected_index() == INFO_TAB_INDEX {
                     bindings.push(("Ctrl+O", "Copy markdown"));
@@ -186,6 +192,12 @@ impl BrowserLayout {
     /// - 1..50: low-value extras (Resize, Copy ID)
     /// - 0: hidden from the bar entirely (e.g. Enter, which is universal)
     fn get_context_bindings(&self) -> Vec<KeyBinding> {
+        if self.yank_menu.is_some() {
+            return Self::yank_menu_bindings()
+                .into_iter()
+                .map(|(k, d)| KeyBinding::new(k, d))
+                .collect();
+        }
         if self.branch_picker.is_some() {
             return Self::branch_picker_bindings()
                 .into_iter()
@@ -277,6 +289,7 @@ impl BrowserLayout {
                             KeyBinding::new("H", "Heal all").with_priority(HIDDEN_BINDING_PRIORITY),
                         );
                         bindings.push(KeyBinding::new("S", "Sort").with_priority(35));
+                        bindings.push(KeyBinding::new("y", "Copy").with_priority(45));
                         bindings.push(KeyBinding::new("Ctrl+O", "Copy ID").with_priority(30));
                         bindings.push(KeyBinding::new("+/-", "Resize").with_priority(20));
                     }
@@ -291,6 +304,7 @@ impl BrowserLayout {
                             KeyBinding::new("H", "Heal").with_priority(HIDDEN_BINDING_PRIORITY),
                         );
                         bindings.push(KeyBinding::new("S", "Sort").with_priority(35));
+                        bindings.push(KeyBinding::new("y", "Copy").with_priority(45));
                         bindings.push(KeyBinding::new("Ctrl+O", "Copy ID").with_priority(30));
                         bindings.push(KeyBinding::new("+/-", "Resize").with_priority(20));
                     }
@@ -328,6 +342,7 @@ impl BrowserLayout {
                 if self.right_pane.steps.tabs.selected_index() == INFO_TAB_INDEX {
                     bindings.push(KeyBinding::new("Ctrl+O", "Copy markdown").with_priority(30));
                 }
+                bindings.push(KeyBinding::new("y", "Copy").with_priority(45));
                 bindings.push(KeyBinding::new("+/-", "Cycle layout").with_priority(25));
             }
             FocusArea::Filter => {}
