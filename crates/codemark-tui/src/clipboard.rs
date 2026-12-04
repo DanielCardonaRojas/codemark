@@ -10,7 +10,14 @@
 //!   host's clipboard, if one exists at all) and on headless Linux.
 //!
 //! Over SSH, OSC 52 goes first; elsewhere native goes first and OSC 52 is the
-//! fallback when native fails. The OSC 52 write happens once per explicit user
+//! fallback when native fails.
+//!
+//! Inside tmux an application's OSC 52 only reaches the outer terminal through
+//! a DCS passthrough, which tmux drops unless `allow-passthrough` is on (off
+//! by default). So inside tmux the terminal path first hands the text to
+//! `tmux load-buffer -w`, which sets tmux's buffer and (with `set-clipboard`)
+//! forwards it to the outer terminal itself; the passthrough wrapper is the
+//! fallback, and only when tmux would actually pass it through. The OSC 52 write happens once per explicit user
 //! action, so it never breaks the "idle TUI writes nothing" invariant.
 
 use std::io::Write;
@@ -20,6 +27,8 @@ use std::io::Write;
 pub enum CopyVia {
     Native,
     Osc52,
+    /// `tmux load-buffer -w`: tmux's buffer, forwarded to the outer terminal.
+    Tmux,
 }
 
 /// The result of a successful copy.
@@ -54,9 +63,9 @@ impl Clipboard {
     pub fn copy(&mut self, text: &str) -> Result<CopyOutcome, String> {
         let chars = text.chars().count();
         if is_remote_session() {
-            tracing::debug!(target: "codemark::clipboard", chars, "SSH session: copying via OSC 52");
-            write_osc52(text).map_err(|e| format!("Failed to copy via OSC 52: {e}"))?;
-            return Ok(CopyOutcome { chars, via: CopyVia::Osc52 });
+            tracing::debug!(target: "codemark::clipboard", chars, "SSH session: copying via the terminal");
+            let via = copy_via_terminal(text)?;
+            return Ok(CopyOutcome { chars, via });
         }
         match self.copy_native(text) {
             Ok(()) => {
@@ -69,9 +78,8 @@ impl Clipboard {
                     error = %native_err,
                     "native clipboard failed; falling back to OSC 52"
                 );
-                write_osc52(text)
-                    .map_err(|e| format!("{native_err}; OSC 52 fallback failed: {e}"))?;
-                Ok(CopyOutcome { chars, via: CopyVia::Osc52 })
+                let via = copy_via_terminal(text).map_err(|e| format!("{native_err}; {e}"))?;
+                Ok(CopyOutcome { chars, via })
             }
         }
     }
@@ -98,9 +106,66 @@ fn is_remote_session() -> bool {
         .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
 }
 
+fn inside_tmux() -> bool {
+    std::env::var_os("TMUX").is_some_and(|v| !v.is_empty())
+}
+
+/// Copy through the terminal emulator rather than the local OS clipboard:
+/// tmux's own clipboard path inside tmux, else OSC 52. Errors (rather than
+/// claiming success) when tmux would silently drop the escape sequence.
+fn copy_via_terminal(text: &str) -> Result<CopyVia, String> {
+    if inside_tmux() {
+        match tmux_load_buffer(text) {
+            Ok(()) => {
+                tracing::debug!(target: "codemark::clipboard", "copied via tmux load-buffer -w");
+                return Ok(CopyVia::Tmux);
+            }
+            Err(e) => {
+                tracing::warn!(target: "codemark::clipboard", error = %e, "tmux load-buffer failed; trying OSC 52 passthrough");
+            }
+        }
+        if tmux_option("allow-passthrough").as_deref() == Some("off") {
+            return Err("tmux drops clipboard escapes: add `set -g allow-passthrough on` to \
+                        tmux.conf, or use tmux 3.2+ for `load-buffer -w`"
+                .to_string());
+        }
+    }
+    write_osc52(text).map_err(|e| format!("Failed to copy via OSC 52: {e}"))?;
+    Ok(CopyVia::Osc52)
+}
+
+/// `tmux load-buffer -w -` with `text` on stdin (tmux 3.2+ for `-w`).
+fn tmux_load_buffer(text: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("tmux")
+        .args(["load-buffer", "-w", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run tmux: {e}"))?;
+    child
+        .stdin
+        .take()
+        .ok_or("tmux stdin unavailable")?
+        .write_all(text.as_bytes())
+        .map_err(|e| format!("failed to write to tmux: {e}"))?;
+    let output = child.wait_with_output().map_err(|e| format!("tmux failed: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+/// A global tmux option's value (`tmux show -gv <name>`), if readable.
+fn tmux_option(name: &str) -> Option<String> {
+    let output = std::process::Command::new("tmux").args(["show", "-gv", name]).output().ok()?;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 fn write_osc52(text: &str) -> std::io::Result<()> {
-    let inside_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
-    let seq = osc52_sequence(text, inside_tmux);
+    let seq = osc52_sequence(text, inside_tmux());
     let mut out = std::io::stdout().lock();
     out.write_all(seq.as_bytes())?;
     out.flush()
