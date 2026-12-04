@@ -307,11 +307,15 @@ impl BrowserLayout {
                             return (String::new(), Vec::new());
                         };
                         // The preview shows the selected bookmark, so its
-                        // resolved lines are the bookmark's current location.
+                        // resolved lines are the bookmark's current location;
+                        // the repo must match too, as IDs can repeat across
+                        // the repos of a merged list.
+                        let same_repo = item.repo_root().is_none()
+                            || self.right_pane.active_repo_root.as_deref() == item.repo_root();
                         let location = self
                             .right_pane
                             .current_step()
-                            .filter(|s| s.bookmark.id == bookmark.id)
+                            .filter(|s| same_repo && s.bookmark.id == bookmark.id)
                             .and_then(Location::of_step);
                         (
                             "Copy from bookmark".into(),
