@@ -50,9 +50,16 @@ pub fn begin_frame() {
 /// pane's borders), excluding chrome the pane draws there, e.g. a line number
 /// gutter. Call from `render`.
 pub fn register_content_region(pane: Rect, content: Rect) {
-    if !pane.is_empty() && !content.is_empty() {
-        CONTENT_REGIONS
-            .with(|r| r.borrow_mut().push(ContentRegion { pane, content: Some(content) }));
+    if !content.is_empty() {
+        register_region(pane, Some(content));
+    }
+}
+
+/// Register `pane` over what was registered beneath it: `content` is its
+/// selectable part, or `None` to bound drags by the pane's own borders.
+pub fn register_region(pane: Rect, content: Option<Rect>) {
+    if !pane.is_empty() {
+        CONTENT_REGIONS.with(|r| r.borrow_mut().push(ContentRegion { pane, content }));
     }
 }
 
@@ -61,9 +68,7 @@ pub fn register_content_region(pane: Rect, content: Rect) {
 /// own borders. Use in place of rendering `Clear` directly.
 pub fn clear_popup(area: Rect, buf: &mut Buffer) {
     ratatui::widgets::Widget::render(ratatui::widgets::Clear, area, buf);
-    if !area.is_empty() {
-        CONTENT_REGIONS.with(|r| r.borrow_mut().push(ContentRegion { pane: area, content: None }));
-    }
+    register_region(area, None);
 }
 
 fn content_regions() -> Vec<ContentRegion> {
@@ -168,6 +173,10 @@ pub struct MouseSelector {
     dragging: bool,
     /// The current (or last finished) selection, painted until cleared.
     selection: Option<Selection>,
+    /// The selection bounds' text when the drag started. A background update
+    /// (a preview arriving) can replace it mid-drag; the gesture is then
+    /// cancelled rather than copying text the user never selected.
+    snapshot: Vec<String>,
 }
 
 impl MouseSelector {
@@ -187,6 +196,7 @@ impl MouseSelector {
     pub fn clear(&mut self) -> bool {
         self.press = None;
         self.dragging = false;
+        self.snapshot.clear();
         self.selection.take().is_some()
     }
 
@@ -263,6 +273,9 @@ impl MouseSelector {
                         "mouse selection started"
                     );
                     self.selection = Some(Selection { anchor, head: anchor, bounds });
+                    self.snapshot = rows_of(frame, bounds);
+                } else if self.content_changed(frame) {
+                    return MouseOutcome::Consumed;
                 }
                 if let Some(sel) = self.selection.as_mut() {
                     sel.head = clamp_to(sel.bounds, pos);
@@ -273,6 +286,9 @@ impl MouseSelector {
                 let press = self.press.take();
                 if !std::mem::take(&mut self.dragging) {
                     return press.map_or(MouseOutcome::PassThrough, MouseOutcome::Click);
+                }
+                if self.content_changed(frame) {
+                    return MouseOutcome::Consumed;
                 }
                 let Some(sel) = self.selection.as_mut() else { return MouseOutcome::Consumed };
                 // The pointer may have moved since the last motion report.
@@ -293,6 +309,27 @@ impl MouseSelector {
             _ => MouseOutcome::PassThrough,
         }
     }
+}
+
+impl MouseSelector {
+    /// Whether the text under the selection changed since the drag started;
+    /// if so, cancel the gesture.
+    fn content_changed(&mut self, frame: &Buffer) -> bool {
+        let Some(sel) = self.selection else { return false };
+        if rows_of(frame, sel.bounds) == self.snapshot {
+            return false;
+        }
+        tracing::debug!(target: "codemark::clipboard", "content changed under a drag; cancelled");
+        self.clear();
+        true
+    }
+}
+
+/// The symbols of each row of `rect`, for change detection.
+fn rows_of(frame: &Buffer, rect: Rect) -> Vec<String> {
+    (rect.top()..rect.bottom())
+        .map(|y| (rect.left()..rect.right()).map(|x| symbol_at(frame, x, y)).collect())
+        .collect()
 }
 
 fn clamp_to(bounds: Rect, pos: Position) -> Position {
@@ -563,6 +600,28 @@ mod tests {
         selector.handle(&mouse(MouseEventKind::Drag(MouseButton::Left), 6, 2), &buf);
         selector.clear(); // a key or resize
         assert_eq!(selector.handle(&up, &buf), MouseOutcome::PassThrough, "nothing copied");
+    }
+
+    #[test]
+    fn content_replaced_mid_drag_cancels_the_gesture() {
+        let buf = frame();
+        let mut selector = MouseSelector::new();
+        selector.handle(&mouse(MouseEventKind::Down(MouseButton::Left), 3, 1), &buf);
+        selector.handle(&mouse(MouseEventKind::Drag(MouseButton::Left), 6, 2), &buf);
+        // A preview lands: the left pane's text is replaced.
+        let mut updated = frame();
+        updated.set_string(3, 1, "omega", ratatui::style::Style::default());
+        let up = mouse(MouseEventKind::Up(MouseButton::Left), 6, 2);
+        assert_eq!(selector.handle(&up, &updated), MouseOutcome::Consumed, "nothing copied");
+        assert!(selector.selection().is_none());
+
+        // A change elsewhere (the other pane) doesn't matter.
+        let mut selector = MouseSelector::new();
+        selector.handle(&mouse(MouseEventKind::Down(MouseButton::Left), 3, 1), &buf);
+        selector.handle(&mouse(MouseEventKind::Drag(MouseButton::Left), 6, 2), &buf);
+        let mut elsewhere = frame();
+        elsewhere.set_string(14, 1, "other", ratatui::style::Style::default());
+        assert_eq!(selector.handle(&up, &elsewhere), MouseOutcome::Copy("alpha\nbeta".into()));
     }
 
     #[test]

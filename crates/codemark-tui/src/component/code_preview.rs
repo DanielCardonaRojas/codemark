@@ -1612,6 +1612,9 @@ impl Component for CodePreview {
         // would hide the top of a file that fits on screen.
         let offset = (self.scroll_offset.get() as usize).min(list_len.saturating_sub(height));
         let mut text_lines = Vec::with_capacity(height);
+        // Visible bubble rows per thread, as (screen row, whether it is the
+        // box's top or bottom edge), for mouse selection below.
+        let mut bubble_rows: HashMap<usize, Vec<(u16, bool)>> = HashMap::new();
         for display_row in layout.rows.iter().skip(offset).take(height) {
             match *display_row {
                 DisplayRow::Code(i) => {
@@ -1646,8 +1649,13 @@ impl Component for CodePreview {
                         dim: palette.dim,
                         accent: palette.accent,
                     };
+                    let bubble_line = &layout.bubbles[thread][row];
+                    bubble_rows.entry(thread).or_default().push((
+                        code_area.y + text_lines.len() as u16,
+                        matches!(bubble_line, BubbleLine::Top { .. } | BubbleLine::Bottom),
+                    ));
                     text_lines.push(render_bubble_line(
-                        &layout.bubbles[thread][row],
+                        bubble_line,
                         gutter,
                         // Leave the last column to the scrollbar.
                         row_width.saturating_sub(1),
@@ -1656,6 +1664,31 @@ impl Component for CodePreview {
                     ));
                 }
             }
+        }
+
+        // Each visible bubble is selectable on its own, over the code region:
+        // its rows as the pane, the text between `│ ` and ` │` on its body
+        // rows as the content.
+        let box_x = code_area.x + gutter as u16 + 1;
+        let box_width = row_width.saturating_sub(1).saturating_sub(gutter + 1).max(6) as u16;
+        for rows in bubble_rows.values() {
+            let (Some(&(top, _)), Some(&(bottom, _))) = (rows.first(), rows.last()) else {
+                continue;
+            };
+            // The whole rows: a press beside the box (the gutter) is still
+            // on the bubble, not on code.
+            let pane = Rect { y: top, height: bottom - top + 1, ..code_area };
+            let body: Vec<u16> = rows.iter().filter(|(_, edge)| !edge).map(|(y, _)| *y).collect();
+            let content = match (body.first(), body.last()) {
+                (Some(&first), Some(&last)) => Some(Rect {
+                    x: box_x + 2,
+                    y: first,
+                    width: box_width.saturating_sub(4),
+                    height: last - first + 1,
+                }),
+                _ => None,
+            };
+            crate::selection::register_region(pane.intersection(code_area), content);
         }
 
         // The focused comment's node as (display row, from cell, to cell).
@@ -2610,6 +2643,34 @@ mod tests {
                 "box ends left of the scrollbar: {edge:?}"
             );
         }
+    }
+
+    #[test]
+    fn dragging_across_a_bubble_copies_its_text_without_borders() {
+        use crate::selection::{MouseOutcome, MouseSelector, begin_frame};
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut preview = CodePreview::new(numbered_code(40), "txt");
+        render_to_buffer(&preview, 50, 10);
+        preview.set_threads(vec![thread("t1", 0, 0, &["body", "reply"])]);
+        begin_frame();
+        let buf = render_to_buffer(&preview, 50, 10);
+        let ev =
+            |kind, column, row| MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE };
+        let mut selector = MouseSelector::new();
+        // From the bubble's left border on its body row to past its right
+        // border on the reply's body row (rows 2..=4 are inside the box).
+        selector.handle(&ev(MouseEventKind::Down(MouseButton::Left), 0, 2), &buf);
+        selector.handle(&ev(MouseEventKind::Drag(MouseButton::Left), 49, 4), &buf);
+        let copied = match selector.handle(&ev(MouseEventKind::Up(MouseButton::Left), 49, 4), &buf)
+        {
+            MouseOutcome::Copy(text) => text,
+            other => panic!("expected a copy, got {other:?}"),
+        };
+        begin_frame();
+        assert!(!copied.contains('│'), "bubble borders were copied: {copied:?}");
+        assert!(copied.contains("body") && copied.contains("reply"), "{copied:?}");
+        // Code above or below the box is not part of it.
+        assert!(!copied.contains("line"), "{copied:?}");
     }
 
     #[test]
