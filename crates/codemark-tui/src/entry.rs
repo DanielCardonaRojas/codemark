@@ -243,6 +243,13 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
     // (env var or layered config), not just the persisted global config.
     let mut settings = crate::settings::SettingsOverlay::new(theme_name);
 
+    // Mouse drag selection (copy on release). Mouse capture disables the
+    // terminal's own selection, so it is rebuilt on top of the rendered frame:
+    // `last_frame` is the previous frame *without* the selection highlight,
+    // which the selector reads bounds and text from.
+    let mut mouse_selector = crate::selection::MouseSelector::new();
+    let mut last_frame = ratatui::buffer::Buffer::default();
+
     while state.is_running() {
         // Draw the UI
         terminal.draw(|f| {
@@ -300,6 +307,13 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
                 };
                 ui::render_notification(notif_area, f.buffer_mut(), msg, *notification_type);
             }
+
+            // Snapshot the frame before painting the selection over it, so the
+            // selector always reads the real content.
+            last_frame.clone_from(f.buffer_mut());
+            if let Some(selection) = mouse_selector.selection() {
+                crate::selection::apply_highlight(f.buffer_mut(), &selection);
+            }
         })?;
 
         // Handle events (blocking wait for next event)
@@ -331,7 +345,27 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
                 let mut handled = false;
                 let mode_before = state.mode();
 
+                // Drag selection sees mouse input first: a drag is swallowed and
+                // its release copies; plain clicks and the wheel pass through.
+                // Any key or resize makes a painted selection stale.
                 match &event {
+                    Event::Mouse(mouse) => match mouse_selector.handle(mouse, &last_frame) {
+                        crate::selection::MouseOutcome::PassThrough => {}
+                        crate::selection::MouseOutcome::Consumed => handled = true,
+                        crate::selection::MouseOutcome::Copy(text) => {
+                            layout.copy_and_notify(&text, None);
+                            handled = true;
+                        }
+                    },
+                    Event::Key(_) | Event::Resize(..) => {
+                        mouse_selector.clear();
+                    }
+                    _ => {}
+                }
+
+                match &event {
+                    // Already consumed by the drag selection above.
+                    Event::Mouse(_) if handled => {}
                     Event::Key(key) => {
                         // Ctrl+C quits from any mode or overlay, mirroring lazygit:
                         // it's the universal "get me out" escape hatch. Raw mode
