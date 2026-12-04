@@ -1199,7 +1199,13 @@ fn discriminate(
             counterparts.iter().flat_map(|sig| sig.fields.iter().copied()).collect();
         let candidates = discriminators_for(node, &skip, &lookalike_fields, ctx.source, probe)
             .into_iter()
-            .filter(|c| counterparts.iter().any(|sig| !sig.has(c)));
+            .filter(|c| {
+                // A combined candidate is ordered and the signature check is
+                // not (`Trait<u8, u16>` and `Trait<u16, u8>` hold the same
+                // texts), so only running it can tell.
+                matches!(c, Discriminator::Extra(_, texts) if texts.len() > 1)
+                    || counterparts.iter().any(|sig| !sig.has(c))
+            });
         for candidate in candidates {
             if tries == MAX_DISCRIMINATOR_TRIES {
                 return best;
@@ -2931,6 +2937,17 @@ mod tests {
                       impl Trait<u8, u16> for Foo {\n    fn run(&self) {}\n}\n\
                       impl Trait<u8, u32> for Foo {\n    fn run(&self) {}\n}\n\
                       impl Trait<u64, u16> for Foo {\n    fn run(&self) {}\n}\n";
+        assert_each_unique(source, "fn run(&self) {}");
+    }
+
+    /// The same texts in another order are still a difference: the combined
+    /// pattern is ordered, even though look-alike filtering is not.
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn reordered_differences_in_one_child_are_told_apart() {
+        let source = "struct Foo;\n\
+                      impl Trait<u8, u16> for Foo {\n    fn run(&self) {}\n}\n\
+                      impl Trait<u16, u8> for Foo {\n    fn run(&self) {}\n}\n";
         assert_each_unique(source, "fn run(&self) {}");
     }
 
