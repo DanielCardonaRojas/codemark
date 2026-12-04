@@ -92,11 +92,21 @@ struct Extra {
     /// The child's index among its parent's children. Sibling patterns are an
     /// ordered sequence, so this decides where the pattern goes.
     index: usize,
+    /// Child pattern. Holds only grammar kinds and fields, and a numbered
+    /// placeholder (see [`placeholder`]) where each capture goes, never source
+    /// text, so naming the captures cannot rewrite what they compare against.
     pattern: String,
     /// `pattern` without field labels, to retry when the grammar rejects one.
     positional: Option<String>,
-    /// `(#eq? @d0 "...")`, when the pattern captures text.
-    predicate: Option<String>,
+    /// The source text each capture must equal, in placeholder order.
+    texts: Vec<String>,
+    /// The capture names, one per text, assigned when the extra is kept.
+    captures: Vec<String>,
+}
+
+/// The stand-in for an [`Extra`]'s `k`th capture until it is named.
+fn placeholder(k: usize) -> String {
+    format!("{CAPTURE_PLACEHOLDER}{k}_")
 }
 
 /// One nesting level on the way down to a name, with the field it occupies.
@@ -1020,9 +1030,9 @@ const MAX_DISCRIMINATOR_TRIES: usize = 64;
 
 /// A candidate constraint for one path entry.
 enum Discriminator {
-    /// A child pattern, with the child it tests (see [`child_key`]) and the
-    /// text it asserts.
-    Extra(Extra, (String, String)),
+    /// A child pattern, with the `(child key, text)` pairs it asserts (see
+    /// [`child_key`]).
+    Extra(Extra, Vec<(String, String)>),
     Negated(String),
 }
 
@@ -1061,7 +1071,7 @@ impl Signature {
     /// tells the target apart from it.
     fn has(&self, candidate: &Discriminator) -> bool {
         match candidate {
-            Discriminator::Extra(_, text) => self.texts.contains(text),
+            Discriminator::Extra(_, texts) => texts.iter().all(|t| self.texts.contains(t)),
             Discriminator::Negated(field) => !self.fields.contains(&field.as_str()),
         }
     }
@@ -1205,14 +1215,19 @@ fn discriminate(
             });
             match candidate {
                 Discriminator::Extra(mut extra, _) => {
-                    let name = format!("d{kept}");
-                    for text in [Some(&mut extra.pattern), extra.positional.as_mut()]
-                        .into_iter()
-                        .chain([extra.predicate.as_mut()])
-                        .flatten()
-                    {
-                        *text = text.replace(CAPTURE_PLACEHOLDER, &name);
+                    extra.captures =
+                        (0..extra.texts.len()).map(|k| format!("d{}", kept + k)).collect();
+                    for (k, name) in extra.captures.iter().enumerate() {
+                        let at = format!("@{}", placeholder(k));
+                        let named = format!("@{name}");
+                        extra.pattern = extra.pattern.replace(&at, &named);
+                        extra.positional =
+                            extra.positional.as_deref().map(|p| p.replace(&at, &named));
                     }
+                    // A child is one pattern: a combined candidate replaces
+                    // a single-leaf one kept on the same child, since two
+                    // patterns would ask for two such children.
+                    entry.extras.retain(|e| e.index != extra.index);
                     entry.extras.push(extra);
                 }
                 Discriminator::Negated(field) => entry.negated.push(field),
@@ -1248,8 +1263,8 @@ fn discriminate(
                     matches = found.matches.len(),
                     "discriminator narrows the query"
                 );
+                kept += trial[i].extras.last().map_or(0, |e| e.captures.len());
                 path.clone_from_slice(&trial);
-                kept += 1;
                 best = found;
                 if best.is_unique() {
                     return best;
@@ -1300,9 +1315,10 @@ fn discriminators_for(
                         index,
                         pattern: format!("\"{}\"", escape_query_text(&text)),
                         positional: None,
-                        predicate: None,
+                        texts: Vec::new(),
+                        captures: Vec::new(),
                     },
-                    (String::new(), text),
+                    vec![(String::new(), text)],
                 ));
             }
             continue;
@@ -1323,45 +1339,46 @@ fn discriminators_for(
             leaf.parent().and_then(|p| own_field(p, *leaf)) == Some("name")
                 && leaf.id() != child.id()
         });
-        for leaf in leaves {
-            let leaf_text = node_text(leaf, source);
-            if leaf_text.is_empty() || leaf_text.contains('\n') || leaf_text.len() > MAX_LEAF_BYTES
-            {
-                continue;
-            }
-            let capture = CAPTURE_PLACEHOLDER;
-            // Nest from the leaf back up to the child, each hop with the
-            // field it fills in its own parent.
-            let mut pattern = format!("({}) @{capture}", leaf.kind());
-            let mut positional = pattern.clone();
-            let mut hop = leaf;
-            while hop.id() != child.id() {
-                let Some(parent) = hop.parent() else { break };
-                if let Some(f) =
-                    own_field(parent, hop).filter(|f| probe.field_is_queryable(parent.kind(), f))
-                {
-                    pattern = format!("{f}: {pattern}");
+        let leaves: Vec<Node> = leaves
+            .into_iter()
+            .filter(|leaf| {
+                let text = node_text(*leaf, source);
+                !text.is_empty() && !text.contains('\n') && text.len() <= MAX_LEAF_BYTES
+            })
+            .collect();
+        let key = child_key(*child, raw_field);
+        let candidate = |chosen: &[Node]| {
+            let render = |positional: bool| {
+                let subtree = leaf_subtree(*child, chosen, probe, positional);
+                match field {
+                    Some(f) if !positional => format!("{f}: {subtree}"),
+                    _ => subtree,
                 }
-                pattern = format!("({} {pattern})", parent.kind());
-                positional = format!("({} {positional})", parent.kind());
-                hop = parent;
-            }
-            if let Some(f) = field {
-                pattern = format!("{f}: {pattern}");
-            }
-            let positional = (positional != pattern).then_some(positional);
-            out.push(Discriminator::Extra(
+            };
+            let (pattern, positional) = (render(false), render(true));
+            let texts: Vec<String> = chosen.iter().map(|l| node_text(*l, source)).collect();
+            Discriminator::Extra(
                 Extra {
                     index,
+                    positional: (positional != pattern).then_some(positional),
                     pattern,
-                    positional,
-                    predicate: Some(format!(
-                        "(#eq? @{capture} \"{}\")",
-                        escape_query_text(&leaf_text)
-                    )),
+                    captures: Vec::new(),
+                    texts: texts.clone(),
                 },
-                (child_key(*child, raw_field), leaf_text),
-            ));
+                texts.into_iter().map(|t| (key.clone(), t)).collect(),
+            )
+        };
+        for leaf in &leaves {
+            out.push(candidate(std::slice::from_ref(leaf)));
+        }
+        // All of them at once, for look-alikes that differ in two places of
+        // one child (`Trait<u8, u16>` vs `Trait<u8, u32>` vs `Trait<u64, u16>`):
+        // each single leaf leaves a look-alike, and two single-leaf patterns
+        // would ask for two such children.
+        if leaves.len() > 1 {
+            let mut in_order = leaves.clone();
+            in_order.sort_by_key(|l| l.start_byte());
+            out.push(candidate(&in_order));
         }
     }
 
@@ -1376,6 +1393,34 @@ fn discriminators_for(
         }
     }
     out
+}
+
+/// `node`'s pattern constrained down to each of `leaves` (its descendants,
+/// or itself), each leaf captured as [`placeholder`] `k` in `leaves` order.
+/// Branches are kept in child order and, unless `positional`, labelled with
+/// the field each hop fills.
+fn leaf_subtree(node: Node, leaves: &[Node], probe: &FieldProbe<'_>, positional: bool) -> String {
+    if let Some(k) = leaves.iter().position(|l| l.id() == node.id()) {
+        return format!("({}) @{}", node.kind(), placeholder(k));
+    }
+    let contains = |n: Node| {
+        leaves.iter().any(|l| l.start_byte() >= n.start_byte() && l.end_byte() <= n.end_byte())
+    };
+    let mut cursor = node.walk();
+    let parts: Vec<String> = node
+        .named_children(&mut cursor)
+        .filter(|c| contains(*c))
+        .map(|c| {
+            let inner = leaf_subtree(c, leaves, probe, positional);
+            match own_field(node, c)
+                .filter(|f| !positional && probe.field_is_queryable(node.kind(), f))
+            {
+                Some(f) => format!("{f}: {inner}"),
+                None => inner,
+            }
+        })
+        .collect();
+    format!("({} {})", node.kind(), parts.join(" "))
 }
 
 /// Up to `limit` named nodes without named children under `node` (itself,
@@ -2459,8 +2504,10 @@ fn extra_predicates(entry: &PathEntry, pad: &str) -> String {
     entry
         .extras
         .iter()
-        .filter_map(|e| e.predicate.as_ref())
-        .map(|p| format!("\n{pad}  {p}"))
+        .flat_map(|e| e.captures.iter().zip(&e.texts))
+        .map(|(capture, text)| {
+            format!("\n{pad}  (#eq? @{capture} \"{}\")", escape_query_text(text))
+        })
         .collect()
 }
 
@@ -2840,6 +2887,51 @@ mod tests {
         let landmark = attached_landmark(tree.root_node(), source.as_bytes(), range, profile)
             .expect("a comment is an attached line");
         assert_eq!(landmark.kind(), "function_definition");
+    }
+
+    /// Each occurrence of `needle` in `source` gets a Rust query
+    /// that matches it and nothing else.
+    fn assert_each_unique(source: &str, needle: &str) -> Vec<String> {
+        let cm_lang = crate::testing::grammar("rust");
+        let mut parser = Parser::new(cm_lang.clone()).unwrap();
+        let tree = parser.parse(source.as_bytes()).unwrap();
+        let lang = cm_lang.tree_sitter_language();
+        let mut queries = Vec::new();
+        for (nth, (start, _)) in source.match_indices(needle).enumerate() {
+            let range = (start, start + needle.len());
+            let result = generate_query(&tree, source.as_bytes(), range, &lang, cm_lang.profile())
+                .unwrap_or_else(|e| panic!("occurrence #{nth}: {e}"));
+            let matches =
+                matcher::run_query(&result.query, &tree, source.as_bytes(), &lang).unwrap();
+            assert_eq!(matches.len(), 1, "occurrence #{nth} is not unique:\n{}", result.query);
+            assert_eq!(matches[0].byte_range, range, "occurrence #{nth} found elsewhere");
+            queries.push(result.query);
+        }
+        queries
+    }
+
+    /// Naming a capture must not touch the source text it compares against,
+    /// even when that text looks like the capture placeholder.
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn a_discriminator_text_is_never_rewritten() {
+        let source = "struct W;\n\
+                      impl __discriminator__0_ for W {\n    fn render(&self) {}\n}\n\
+                      impl Other for W {\n    fn render(&self) {}\n}\n";
+        let queries = assert_each_unique(source, "fn render(&self) {}");
+        assert!(queries[0].contains("\"__discriminator__0_\""), "{}", queries[0]);
+    }
+
+    /// Look-alikes that differ in two places of one child need both in one
+    /// pattern: two patterns would ask for two `trait` children.
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn two_differences_in_one_child_are_combined() {
+        let source = "struct Foo;\n\
+                      impl Trait<u8, u16> for Foo {\n    fn run(&self) {}\n}\n\
+                      impl Trait<u8, u32> for Foo {\n    fn run(&self) {}\n}\n\
+                      impl Trait<u64, u16> for Foo {\n    fn run(&self) {}\n}\n";
+        assert_each_unique(source, "fn run(&self) {}");
     }
 
     /// #350: the same method in `impl T`, `impl A for T` and `impl B for T`

@@ -85,8 +85,8 @@ expression: text
       name: (property_identifier) @name1 @sticky.method
       (statement_block
         (expression_statement
-          (call_expression function: (member_expression object: (this) @d1))
-          (#eq? @d1 "this")) @target)
+          (call_expression function: (member_expression object: (this) @d0))
+          (#eq? @d0 "this")) @target)
       (#eq? @name1 "value"))))
 
 == swift.swift:13 unique -- `render()` in `extension Foo: Drawable`
