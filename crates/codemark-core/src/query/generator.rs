@@ -167,7 +167,10 @@ pub fn generate_query(
     let ctx = QueryContext { source, language, profile, byte_range, root: tree.root_node(), tree };
 
     // 1. Select the tightest meaningful target node
-    let tightest = find_tightest_node(&ctx.root, ctx.source, ctx.byte_range)?;
+    let mut tightest = find_tightest_node(&ctx.root, ctx.source, ctx.byte_range)?;
+    if let Some(landmark) = attached_landmark(tightest.node, ctx.source, ctx.byte_range, profile) {
+        tightest = Tightest { node: landmark, member: None };
+    }
 
     // 2. Disambiguate and anchor. A comma-trimmed member is tried first; when
     //    it repeats a sibling, the wider node the selection covers is kept.
@@ -441,6 +444,35 @@ fn scoped_result(target: Node, query: String, source: &[u8]) -> GeneratedQuery {
             .or_else(|| extract_identifier_from_node(target, source)),
         byte_range: (target.start_byte(), target.end_byte()),
     }
+}
+
+/// The declaration a selection is about when it spans that declaration and
+/// the lines attached before it: `#[cfg(unix)]` and the `fn` below it are
+/// sibling nodes in Rust, so the smallest node covering both is the enclosing
+/// file or block, and a bookmark on it would point at far more than was
+/// selected.
+///
+/// Applies when the selection ends exactly where a landmark ends and every
+/// other child it covers comes before that landmark and is not a landmark
+/// itself (attributes, decorators, comments).
+fn attached_landmark<'t>(
+    node: Node<'t>,
+    source: &[u8],
+    byte_range: (usize, usize),
+    profile: &Profile,
+) -> Option<Node<'t>> {
+    let (start, end) = trimmed_range(source, byte_range);
+    let mut cursor = node.walk();
+    let covered: Vec<Node> = node
+        .named_children(&mut cursor)
+        .filter(|c| c.start_byte() < end && c.end_byte() > start)
+        .collect();
+    let (last, attached) = covered.split_last()?;
+    (!attached.is_empty()
+        && last.end_byte() == end
+        && is_scope_landmark(*last, profile)
+        && attached.iter().all(|c| !is_landmark_kind(c.kind(), profile)))
+    .then_some(*last)
 }
 
 /// `range` without surrounding whitespace.
