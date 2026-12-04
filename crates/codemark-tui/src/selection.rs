@@ -24,11 +24,13 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Modifier;
 use unicode_width::UnicodeWidthStr;
 
-/// A pane's area and the selectable content inside it.
+/// A pane's area and the selectable content inside it. `content: None` is a
+/// popup: it only shadows what is drawn beneath it, and its own bounds come
+/// from its borders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContentRegion {
     pub pane: Rect,
-    pub content: Rect,
+    pub content: Option<Rect>,
 }
 
 thread_local! {
@@ -49,7 +51,18 @@ pub fn begin_frame() {
 /// gutter. Call from `render`.
 pub fn register_content_region(pane: Rect, content: Rect) {
     if !pane.is_empty() && !content.is_empty() {
-        CONTENT_REGIONS.with(|r| r.borrow_mut().push(ContentRegion { pane, content }));
+        CONTENT_REGIONS
+            .with(|r| r.borrow_mut().push(ContentRegion { pane, content: Some(content) }));
+    }
+}
+
+/// Clear `area` for a popup and record that it covers whatever registered
+/// content lies beneath, so a drag on the popup is bounded by the popup's
+/// own borders. Use in place of rendering `Clear` directly.
+pub fn clear_popup(area: Rect, buf: &mut Buffer) {
+    ratatui::widgets::Widget::render(ratatui::widgets::Clear, area, buf);
+    if !area.is_empty() {
+        CONTENT_REGIONS.with(|r| r.borrow_mut().push(ContentRegion { pane: area, content: None }));
     }
 }
 
@@ -66,13 +79,16 @@ fn selection_bounds(
     anchor: Position,
     regions: &[ContentRegion],
 ) -> Option<(Rect, Position)> {
+    // Regions register in draw order, so the last match is the topmost.
     match regions.iter().rev().find(|r| r.pane.contains(anchor)) {
-        Some(ContentRegion { content, .. }) => {
+        Some(ContentRegion { content: Some(content), .. }) => {
             let row_inside = anchor.y >= content.top() && anchor.y < content.bottom();
             (row_inside && anchor.x < content.right())
                 .then(|| (*content, Position::new(anchor.x.max(content.x), anchor.y)))
         }
-        None => find_bounds(frame, anchor).map(|bounds| (bounds, anchor)),
+        Some(ContentRegion { content: None, .. }) | None => {
+            find_bounds(frame, anchor).map(|bounds| (bounds, anchor))
+        }
     }
 }
 
@@ -137,13 +153,17 @@ pub enum MouseOutcome {
     Consumed,
     /// A drag ended: copy this text. The event is consumed.
     Copy(String),
+    /// A press released without a drag: deliver this held press, then the
+    /// release, as an ordinary click.
+    Click(MouseEvent),
 }
 
 /// Tracks the press → drag → release gesture across mouse events.
 #[derive(Debug, Default)]
 pub struct MouseSelector {
-    /// Where the left button went down, while it is held.
-    press: Option<Position>,
+    /// The left-button press, held back from the layout until it is known
+    /// to be a click rather than the start of a drag.
+    press: Option<MouseEvent>,
     /// Whether the current press has turned into a drag.
     dragging: bool,
     /// The current (or last finished) selection, painted until cleared.
@@ -160,12 +180,47 @@ impl MouseSelector {
         self.selection
     }
 
-    /// Drop the painted selection (a key press or resize makes it stale).
-    /// Returns whether there was one.
+    /// Drop the painted selection (a key press or resize makes it stale),
+    /// unless a drag is in progress. Returns whether one was dropped.
     pub fn clear(&mut self) -> bool {
-        self.press = None;
-        self.dragging = false;
-        self.selection.take().is_some()
+        !self.dragging && self.selection.take().is_some()
+    }
+
+    /// Run a batch of events through the selector, returning the ones the
+    /// layout should see: drags are swallowed (their release calls `copy`),
+    /// a held press is released as a click, and keys or resizes clear the
+    /// painted selection.
+    ///
+    /// A press is held because delivering it at once could change the
+    /// layout (focusing a collapsed pane expands it) under a drag that is
+    /// about to read the screen.
+    pub fn route(
+        &mut self,
+        events: Vec<crate::event::Event>,
+        frame: &Buffer,
+        mut copy: impl FnMut(&str),
+    ) -> Vec<crate::event::Event> {
+        use crate::event::Event;
+        let mut routed = Vec::with_capacity(events.len());
+        for event in events {
+            match &event {
+                Event::Mouse(mouse) => match self.handle(mouse, frame) {
+                    MouseOutcome::PassThrough => routed.push(event),
+                    MouseOutcome::Consumed => {}
+                    MouseOutcome::Copy(text) => copy(&text),
+                    MouseOutcome::Click(press) => {
+                        routed.push(Event::Mouse(press));
+                        routed.push(event);
+                    }
+                },
+                Event::Key(_) | Event::Resize(..) => {
+                    self.clear();
+                    routed.push(event);
+                }
+                _ => routed.push(event),
+            }
+        }
+        routed
     }
 
     /// Feed a mouse event. `frame` is the last rendered frame (without the
@@ -174,21 +229,27 @@ impl MouseSelector {
         let pos = Position::new(mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                // A new press replaces any painted selection; the click itself
-                // still reaches the layout (row selection, focus, tabs).
+                // A new press replaces any painted selection. It is held until
+                // release shows whether it was a click or a drag.
                 self.selection = None;
                 self.dragging = false;
-                self.press = Some(pos);
-                MouseOutcome::PassThrough
+                self.press = Some(*mouse);
+                MouseOutcome::Consumed
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                let Some(anchor) = self.press else { return MouseOutcome::PassThrough };
+                let Some(press) = self.press else { return MouseOutcome::PassThrough };
+                let anchor = Position::new(press.column, press.row);
                 if !self.dragging {
+                    if pos == anchor {
+                        // Jitter within the pressed cell is still a click.
+                        return MouseOutcome::Consumed;
+                    }
+                    // From here on it is a drag, even where nothing can be
+                    // selected (a border): the release is not a click.
+                    self.dragging = true;
                     let Some((bounds, anchor)) =
                         selection_bounds(frame, anchor, &content_regions())
                     else {
-                        // Pressed on a border, outside the frame or on chrome
-                        // past the content: nothing to select.
                         return MouseOutcome::Consumed;
                     };
                     tracing::debug!(
@@ -197,7 +258,6 @@ impl MouseSelector {
                         ?bounds,
                         "mouse selection started"
                     );
-                    self.dragging = true;
                     self.selection = Some(Selection { anchor, head: anchor, bounds });
                 }
                 if let Some(sel) = self.selection.as_mut() {
@@ -206,18 +266,27 @@ impl MouseSelector {
                 MouseOutcome::Consumed
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                self.press = None;
+                let press = self.press.take();
                 if !std::mem::take(&mut self.dragging) {
-                    return MouseOutcome::PassThrough;
+                    return press.map_or(MouseOutcome::PassThrough, MouseOutcome::Click);
                 }
-                let Some(sel) = self.selection else { return MouseOutcome::Consumed };
-                let text = extract_text(frame, &sel);
+                let Some(sel) = self.selection.as_mut() else { return MouseOutcome::Consumed };
+                // The pointer may have moved since the last motion report.
+                sel.head = clamp_to(sel.bounds, pos);
+                let text = extract_text(frame, sel);
                 tracing::debug!(
                     target: "codemark::clipboard",
                     chars = text.chars().count(),
                     "mouse selection finished"
                 );
                 if text.is_empty() { MouseOutcome::Consumed } else { MouseOutcome::Copy(text) }
+            }
+            // Scrolling moves the text under a painted selection.
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                if !self.dragging {
+                    self.selection = None;
+                }
+                MouseOutcome::PassThrough
             }
             _ => MouseOutcome::PassThrough,
         }
@@ -245,8 +314,12 @@ pub fn find_bounds(buf: &Buffer, pos: Position) -> Option<Rect> {
     }
     let (x, y) = (pos.x, pos.y);
 
-    let left_border = (area.left()..x).rev().find(|&cx| is_vertical(symbol_at(buf, cx, y)));
-    let right_border = (x + 1..area.right()).find(|&cx| is_vertical(symbol_at(buf, cx, y)));
+    // A vertical bar is a pane edge only when it runs into a horizontal edge
+    // (a corner or junction) both above and below: table separators, quote
+    // bars and box-drawing glyphs in code don't.
+    let edge = |cx: u16| is_vertical(symbol_at(buf, cx, y)) && is_frame_edge(buf, cx, y);
+    let left_border = (area.left()..x).rev().find(|&cx| edge(cx));
+    let right_border = (x + 1..area.right()).find(|&cx| edge(cx));
     let left = left_border.map_or(area.left(), |b| b + 1);
     let right = right_border.unwrap_or(area.right()); // exclusive
 
@@ -277,6 +350,17 @@ pub fn find_bounds(buf: &Buffer, pos: Position) -> Option<Rect> {
     };
     let rect = Rect::new(left, top, right.saturating_sub(left), bottom.saturating_sub(top));
     (!rect.is_empty()).then_some(rect)
+}
+
+/// Whether the vertical bar at `(col, y)` belongs to a frame: followed up and
+/// down, it ends in a horizontal edge (corner, junction or line) both ways.
+fn is_frame_edge(buf: &Buffer, col: u16, y: u16) -> bool {
+    let area = buf.area;
+    let ends_in_edge =
+        |cy: Option<u16>| cy.is_some_and(|cy| is_horizontal(symbol_at(buf, col, cy)));
+    let up = (area.top()..y).rev().find(|&cy| !is_vertical(symbol_at(buf, col, cy)));
+    let down = (y + 1..area.bottom()).find(|&cy| !is_vertical(symbol_at(buf, col, cy)));
+    ends_in_edge(up) && ends_in_edge(down)
 }
 
 /// The selected text, cleaned up for pasting:
@@ -447,14 +531,94 @@ mod tests {
     }
 
     #[test]
-    fn click_without_drag_passes_through() {
+    fn a_click_is_held_until_release() {
+        let buf = frame();
+        let mut selector = MouseSelector::new();
+        let down = mouse(MouseEventKind::Down(MouseButton::Left), 3, 1);
+        let jitter = mouse(MouseEventKind::Drag(MouseButton::Left), 3, 1);
+        let up = mouse(MouseEventKind::Up(MouseButton::Left), 3, 1);
+        assert_eq!(selector.handle(&down, &buf), MouseOutcome::Consumed);
+        assert_eq!(selector.handle(&jitter, &buf), MouseOutcome::Consumed);
+        assert_eq!(selector.handle(&up, &buf), MouseOutcome::Click(down));
+        assert!(selector.selection().is_none());
+    }
+
+    #[test]
+    fn route_releases_clicks_and_swallows_drags() {
+        use crate::event::Event;
         let buf = frame();
         let mut selector = MouseSelector::new();
         let down = mouse(MouseEventKind::Down(MouseButton::Left), 3, 1);
         let up = mouse(MouseEventKind::Up(MouseButton::Left), 3, 1);
-        assert_eq!(selector.handle(&down, &buf), MouseOutcome::PassThrough);
-        assert_eq!(selector.handle(&up, &buf), MouseOutcome::PassThrough);
+        let click = selector.route(vec![Event::Mouse(down), Event::Mouse(up)], &buf, |_| {});
+        assert_eq!(click, vec![Event::Mouse(down), Event::Mouse(up)]);
+
+        let mut copied = Vec::new();
+        let drag = vec![
+            Event::Mouse(down),
+            Event::Mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 5, 2)),
+            Event::Mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, 2)),
+        ];
+        let routed = selector.route(drag, &buf, |t| copied.push(t.to_string()));
+        assert!(routed.is_empty(), "a drag never reaches the layout");
+        assert_eq!(copied, vec!["alpha\nbeta".to_string()]);
+    }
+
+    #[test]
+    fn release_position_extends_the_selection() {
+        let buf = frame();
+        let mut selector = MouseSelector::new();
+        selector.handle(&mouse(MouseEventKind::Down(MouseButton::Left), 3, 1), &buf);
+        selector.handle(&mouse(MouseEventKind::Drag(MouseButton::Left), 4, 1), &buf);
+        // No motion report for the last move before the release.
+        let up = mouse(MouseEventKind::Up(MouseButton::Left), 10, 3);
+        assert_eq!(selector.handle(&up, &buf), MouseOutcome::Copy("alpha\nbeta\n  gamma".into()));
+    }
+
+    #[test]
+    fn scrolling_clears_a_finished_selection() {
+        let buf = frame();
+        let mut selector = MouseSelector::new();
+        selector.handle(&mouse(MouseEventKind::Down(MouseButton::Left), 3, 1), &buf);
+        selector.handle(&mouse(MouseEventKind::Drag(MouseButton::Left), 6, 2), &buf);
+        selector.handle(&mouse(MouseEventKind::Up(MouseButton::Left), 6, 2), &buf);
+        assert!(selector.selection().is_some());
+        let wheel = mouse(MouseEventKind::ScrollDown, 3, 1);
+        assert_eq!(selector.handle(&wheel, &buf), MouseOutcome::PassThrough);
         assert!(selector.selection().is_none());
+    }
+
+    #[test]
+    fn content_bars_are_not_pane_edges() {
+        // A table separator, a quote bar and a tree glyph inside one pane.
+        let buf = Buffer::with_lines([
+            "╭────────────────╮",
+            "│ key │ value    │",
+            "│ id  │ 42       │",
+            "│ ┃ quoted       │",
+            "│ ├── node       │",
+            "╰────────────────╯",
+        ]);
+        let pane = Some(Rect::new(1, 1, 16, 4));
+        assert_eq!(find_bounds(&buf, Position::new(8, 1)), pane, "table column");
+        assert_eq!(find_bounds(&buf, Position::new(5, 3)), pane, "quote bar");
+        assert_eq!(find_bounds(&buf, Position::new(8, 4)), pane, "tree glyph");
+    }
+
+    #[test]
+    fn a_popup_shadows_registered_content_beneath_it() {
+        let (buf, region) = code_pane();
+        let popup = ContentRegion { pane: Rect::new(4, 1, 8, 3), content: None };
+        // On the popup the topmost registration wins: back to the border scan.
+        assert_eq!(
+            selection_bounds(&buf, Position::new(7, 2), &[region, popup]),
+            find_bounds(&buf, Position::new(7, 2)).map(|b| (b, Position::new(7, 2)))
+        );
+        // Beside the popup, the code pane's content still applies.
+        assert_eq!(
+            selection_bounds(&buf, Position::new(13, 4), &[region, popup]),
+            Some((region.content.unwrap(), Position::new(13, 4)))
+        );
     }
 
     #[test]
@@ -483,23 +647,24 @@ mod tests {
             "╰──────────────╯",
         ]);
         let region =
-            ContentRegion { pane: Rect::new(1, 1, 14, 4), content: Rect::new(5, 1, 10, 4) };
+            ContentRegion { pane: Rect::new(1, 1, 14, 4), content: Some(Rect::new(5, 1, 10, 4)) };
         (buf, region)
     }
 
     #[test]
     fn a_content_region_replaces_the_border_scan() {
         let (buf, region) = code_pane();
-        // On a range-marked row the border scan alone would stop at the `┃`.
-        assert_eq!(find_bounds(&buf, Position::new(7, 2)), Some(Rect::new(2, 2, 13, 2)));
+        let content = region.content.unwrap();
+        // The `┃` range sign doesn't end in a corner, so it isn't an edge.
+        assert_eq!(find_bounds(&buf, Position::new(7, 2)), Some(Rect::new(1, 1, 14, 4)));
         assert_eq!(
             selection_bounds(&buf, Position::new(7, 2), &[region]),
-            Some((region.content, Position::new(7, 2)))
+            Some((content, Position::new(7, 2)))
         );
         // On the gutter: snaps to the content's first column.
         assert_eq!(
             selection_bounds(&buf, Position::new(3, 3), &[region]),
-            Some((region.content, Position::new(5, 3)))
+            Some((content, Position::new(5, 3)))
         );
         // Outside the pane, the border scan applies as before.
         let elsewhere = ContentRegion { pane: Rect::new(40, 1, 5, 3), ..region };
@@ -513,7 +678,7 @@ mod tests {
     fn the_selector_copies_code_without_the_gutter() {
         let (buf, region) = code_pane();
         begin_frame();
-        register_content_region(region.pane, region.content);
+        register_content_region(region.pane, region.content.unwrap());
         let mut selector = MouseSelector::new();
         // From the range sign on row 2 to past the right edge of row 4.
         selector.handle(&mouse(MouseEventKind::Down(MouseButton::Left), 1, 2), &buf);
@@ -530,7 +695,7 @@ mod tests {
         selector.handle(&mouse(MouseEventKind::Down(MouseButton::Left), 0, 1), &buf);
         selector.handle(&mouse(MouseEventKind::Drag(MouseButton::Left), 5, 2), &buf);
         let up = mouse(MouseEventKind::Up(MouseButton::Left), 5, 2);
-        assert_eq!(selector.handle(&up, &buf), MouseOutcome::PassThrough);
+        assert_eq!(selector.handle(&up, &buf), MouseOutcome::Consumed, "a drag is not a click");
         assert!(selector.selection().is_none());
     }
 }

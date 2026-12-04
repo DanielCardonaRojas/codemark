@@ -343,31 +343,25 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
             // the last one supersedes the others.
             coalesce_focus_events(&mut events);
 
+            // Drag selection sees mouse input first: a press is held until it
+            // proves to be a click, a drag is swallowed and its release copies,
+            // and keys or resizes clear the painted selection.
+            let events = mouse_selector.route(events, &last_frame, |text| {
+                layout.copy_and_notify(text, None);
+            });
+            if let Some(copied) = layout.take_pending_notification() {
+                notification = Some((
+                    copied.message,
+                    if copied.success { NotificationType::Info } else { NotificationType::Error },
+                    Instant::now(),
+                ));
+            }
+
             for event in events {
                 let mut handled = false;
                 let mode_before = state.mode();
 
-                // Drag selection sees mouse input first: a drag is swallowed and
-                // its release copies; plain clicks and the wheel pass through.
-                // Any key or resize makes a painted selection stale.
                 match &event {
-                    Event::Mouse(mouse) => match mouse_selector.handle(mouse, &last_frame) {
-                        crate::selection::MouseOutcome::PassThrough => {}
-                        crate::selection::MouseOutcome::Consumed => handled = true,
-                        crate::selection::MouseOutcome::Copy(text) => {
-                            layout.copy_and_notify(&text, None);
-                            handled = true;
-                        }
-                    },
-                    Event::Key(_) | Event::Resize(..) => {
-                        mouse_selector.clear();
-                    }
-                    _ => {}
-                }
-
-                match &event {
-                    // Already consumed by the drag selection above.
-                    Event::Mouse(_) if handled => {}
                     Event::Key(key) => {
                         // Ctrl+C quits from any mode or overlay, mirroring lazygit:
                         // it's the universal "get me out" escape hatch. Raw mode

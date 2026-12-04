@@ -10,7 +10,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Margin, Rect},
     style::{Style, Stylize},
     text::{Line, Span, Text},
-    widgets::{Block, Clear, Paragraph, Widget, Wrap},
+    widgets::{Block, Paragraph, Widget, Wrap},
 };
 
 use crate::state::{AppMode, AppState};
@@ -270,7 +270,7 @@ pub fn render_command_line(
 /// Displays a table of key bindings and their actions.
 pub fn render_help_panel(area: Rect, buf: &mut Buffer, bindings: &[(&str, &str)]) {
     // Clear the background to avoid overlap with border
-    Widget::render(Clear, area, buf);
+    crate::selection::clear_popup(area, buf);
 
     let mut text = Text::default();
 
@@ -391,7 +391,7 @@ pub fn render_confirmation(
     };
 
     // Clear the background to avoid overlap
-    Widget::render(Clear, dialog_area, buf);
+    crate::selection::clear_popup(dialog_area, buf);
 
     let block = Block::bordered()
         .border_type(crate::browser::tabs::popup_border_type())
@@ -439,7 +439,7 @@ pub fn render_popup(area: Rect, buf: &mut Buffer, title: &str, content: &Text) {
     };
 
     // Clear the background to avoid overlap
-    Widget::render(Clear, popup_area, buf);
+    crate::selection::clear_popup(popup_area, buf);
 
     let paragraph = Paragraph::new(content.clone())
         .block(
@@ -478,7 +478,7 @@ pub fn render_notification(
     let notification_area =
         Rect { x: area.x, y: area.bottom().saturating_sub(1), width: area.width, height: 1 };
 
-    Widget::render(Clear, notification_area, buf);
+    crate::selection::clear_popup(notification_area, buf);
     paragraph.render(notification_area, buf);
 }
 
