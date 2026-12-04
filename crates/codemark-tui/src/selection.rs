@@ -10,12 +10,56 @@
 //! press point out to the nearest box-drawing borders. Like a terminal, the
 //! selection is linear — the first row from the anchor, whole rows in between,
 //! the last row up to the cursor.
+//!
+//! A pane whose box holds chrome beside its content (the code preview's line
+//! number gutter) registers its content area while rendering with
+//! [`register_content_region`]; a drag that starts there is clipped to it, and
+//! one that starts on the chrome snaps to the content's first column.
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Modifier;
 use unicode_width::UnicodeWidthStr;
+
+thread_local! {
+    /// Content areas registered by the frame being drawn (see
+    /// [`register_content_region`]). Rendering and event handling share the
+    /// UI thread, so the last frame's regions are what the selector sees.
+    static CONTENT_REGIONS: std::cell::RefCell<Vec<Rect>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Forget the previous frame's content regions. Call before drawing a frame.
+pub fn begin_frame() {
+    CONTENT_REGIONS.with(|r| r.borrow_mut().clear());
+}
+
+/// Mark `rect` as the selectable content inside a pane, excluding chrome the
+/// pane draws within its borders (e.g. a line number gutter). Call from
+/// `render`.
+pub fn register_content_region(rect: Rect) {
+    if !rect.is_empty() {
+        CONTENT_REGIONS.with(|r| r.borrow_mut().push(rect));
+    }
+}
+
+fn content_regions() -> Vec<Rect> {
+    CONTENT_REGIONS.with(|r| r.borrow().clone())
+}
+
+/// Narrow box `bounds` to the registered content region on the press row,
+/// if any. A press on the chrome left of the content (the gutter) snaps to
+/// the content's first column; a press right of it selects nothing.
+fn clip_to_content(bounds: Rect, anchor: Position, regions: &[Rect]) -> Option<(Rect, Position)> {
+    let region = regions
+        .iter()
+        .find(|r| anchor.y >= r.top() && anchor.y < r.bottom() && bounds.intersection(**r) == **r);
+    let Some(region) = region else { return Some((bounds, anchor)) };
+    if anchor.x >= region.right() {
+        return None;
+    }
+    Some((*region, Position::new(anchor.x.max(region.x), anchor.y)))
+}
 
 /// Characters that draw a vertical box edge (light, heavy, double, dashed,
 /// and the side junctions a split divider uses).
@@ -125,8 +169,11 @@ impl MouseSelector {
             MouseEventKind::Drag(MouseButton::Left) => {
                 let Some(anchor) = self.press else { return MouseOutcome::PassThrough };
                 if !self.dragging {
-                    let Some(bounds) = find_bounds(frame, anchor) else {
-                        // Pressed on a border or outside the frame: nothing to select.
+                    let Some((bounds, anchor)) = find_bounds(frame, anchor)
+                        .and_then(|b| clip_to_content(b, anchor, &content_regions()))
+                    else {
+                        // Pressed on a border, outside the frame or on chrome
+                        // past the content: nothing to select.
                         return MouseOutcome::Consumed;
                     };
                     tracing::debug!(
@@ -407,6 +454,56 @@ mod tests {
         assert!(selector.selection().is_some());
         assert!(selector.clear());
         assert!(selector.selection().is_none());
+    }
+
+    #[test]
+    fn content_regions_exclude_a_gutter() {
+        // A box whose rows start with a line-number gutter (3 columns).
+        let buf = Buffer::with_lines([
+            "╭────────────╮",
+            "│ 1 fn a() { │",
+            "│ 2   x();   │",
+            "│ 3 }        │",
+            "╰────────────╯",
+        ]);
+        let content = Rect::new(4, 1, 9, 3);
+        let bounds = find_bounds(&buf, Position::new(5, 1)).expect("bounds");
+
+        // Inside the content: clipped to it.
+        let (clipped, anchor) = clip_to_content(bounds, Position::new(5, 1), &[content]).unwrap();
+        assert_eq!((clipped, anchor), (content, Position::new(5, 1)));
+        // On the gutter: snaps to the content's first column.
+        let (_, anchor) = clip_to_content(bounds, Position::new(2, 2), &[content]).unwrap();
+        assert_eq!(anchor, Position::new(4, 2));
+        // A region elsewhere (another pane) leaves the bounds alone.
+        let other = Rect::new(40, 1, 5, 3);
+        assert_eq!(
+            clip_to_content(bounds, Position::new(5, 1), &[other]),
+            Some((bounds, Position::new(5, 1)))
+        );
+
+        let sel = Selection { anchor: Position::new(2, 1), head: Position::new(12, 3), bounds };
+        let (clipped, anchor) = clip_to_content(bounds, sel.anchor, &[content]).unwrap();
+        let sel = Selection { anchor, head: clamp_to(clipped, sel.head), bounds: clipped };
+        assert_eq!(extract_text(&buf, &sel), "fn a() {\n  x();\n}");
+    }
+
+    #[test]
+    fn the_selector_uses_registered_regions() {
+        let buf = Buffer::with_lines([
+            "╭────────────╮",
+            "│ 1 fn a() { │",
+            "│ 2   x();   │",
+            "╰────────────╯",
+        ]);
+        begin_frame();
+        register_content_region(Rect::new(4, 1, 9, 2));
+        let mut selector = MouseSelector::new();
+        selector.handle(&mouse(MouseEventKind::Down(MouseButton::Left), 1, 1), &buf);
+        selector.handle(&mouse(MouseEventKind::Drag(MouseButton::Left), 12, 2), &buf);
+        let up = mouse(MouseEventKind::Up(MouseButton::Left), 12, 2);
+        assert_eq!(selector.handle(&up, &buf), MouseOutcome::Copy("fn a() {\n  x();".into()));
+        begin_frame();
     }
 
     #[test]

@@ -1071,6 +1071,7 @@ async fn remote_tour_overview_survives_a_panel_refresh() {
 /// Render the layout into a `TestBackend` and return the raw buffer.
 fn render_to_buffer(layout: &BrowserLayout, width: u16, height: u16) -> ratatui::buffer::Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+    codemark_tui::selection::begin_frame();
     terminal.draw(|f| layout.render(f.area(), f.buffer_mut())).expect("draw");
     terminal.backend().buffer().clone()
 }
@@ -1129,4 +1130,13 @@ async fn mouse_drag_selects_text_within_one_pane() {
     // A single word in the code preview comes back bare.
     let (x, y) = find_on_screen(&buf, "println");
     assert_eq!(drag_select(&buf, (x, y), (x + 6, y)).as_deref(), Some("println"));
+
+    // Whole rows of code, dragged from the pane's left edge (over the line
+    // number gutter) to its right edge, copy only the code.
+    let (_, first) = find_on_screen(&buf, "fn main() {");
+    let left = (0..buf.area.width).find(|&x| buf[(x, first)].symbol() == "│").unwrap() + 1;
+    assert_eq!(
+        drag_select(&buf, (left, first), (99, first + 2)).as_deref(),
+        Some("fn main() {\n    println!(\"hi\");\n}")
+    );
 }

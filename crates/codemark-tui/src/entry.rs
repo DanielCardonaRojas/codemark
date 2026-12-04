@@ -254,6 +254,8 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
         // Draw the UI
         terminal.draw(|f| {
             let size = f.area();
+            // Panes re-register their selectable content as they draw.
+            crate::selection::begin_frame();
 
             // The main layout + status bar are always drawn; an overlay (when
             // visible) is painted on top as a modal popup.
