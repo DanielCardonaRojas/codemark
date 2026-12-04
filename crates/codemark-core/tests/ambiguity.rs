@@ -1,6 +1,7 @@
 //! How well generated queries tell look-alike code apart (#350).
 //!
-//! Two layers share one classifier ([`codemark_core::query::classify`]):
+//! Two layers share one classifier ([`codemark_core::query::classify`]), and a
+//! third records what the generator writes:
 //!
 //! 1. **Fixture tests** check the kinds of ambiguity we know about. Each
 //!    directory under `tests/fixtures/ambiguity/` is one category: where in
@@ -20,6 +21,11 @@
 //!    commit, and a changed query for a node that was already unique is churn
 //!    that would orphan users' existing bookmarks. Regenerate the baseline
 //!    with `UPDATE_SWEEP=1` and review the diff.
+//!
+//! 3. **Snapshots** of every fixture case's query (or error), one per
+//!    category under `tests/snapshots/`. Outcomes say whether look-alikes
+//!    were told apart; the snapshots show how. Review changes with
+//!    `cargo insta review`.
 //!
 //! Set `CODEMARK_SWEEP_PATHS` (colon-separated directories) to sweep real
 //! repositories too. That run reports counts and failure samples only.
@@ -150,6 +156,9 @@ struct Ran {
 fn fixture_cases_get_their_recorded_outcome() {
     let mut failures = Vec::new();
     let mut ran = Vec::new();
+    // Per category, what the generator writes for each case: the query, or
+    // the error. Compared with insta snapshots once outcomes are checked.
+    let mut snapshots = BTreeMap::<String, String>::new();
 
     let mut categories: Vec<_> = std::fs::read_dir(fixtures_dir())
         .expect("fixtures dir")
@@ -195,6 +204,15 @@ fn fixture_cases_get_their_recorded_outcome() {
                 failures.push(format!("{id}: `today` equals `expect`; remove it"));
             }
             ran.push(Ran { category: category.clone(), expect, got: result.outcome });
+            let _ = writeln!(
+                snapshots.entry(category.clone()).or_default(),
+                "== {}:{} {}{}\n{}\n",
+                case.file,
+                case.lines,
+                result.outcome,
+                if case.note.is_empty() { String::new() } else { format!(" -- {}", case.note) },
+                result.query.as_deref().unwrap_or(&result.detail).trim_end()
+            );
 
             if result.outcome != recorded {
                 let hint = if result.outcome == expect {
@@ -250,6 +268,14 @@ fn fixture_cases_get_their_recorded_outcome() {
     eprintln!("{}", summary(&ran));
     assert!(!ran.is_empty(), "no fixture cases ran; run scripts/fetch-test-grammars.sh");
     assert!(failures.is_empty(), "{} case(s) failed:\n\n{}", failures.len(), failures.join("\n\n"));
+
+    // The queries themselves. Outcomes say whether a look-alike was told
+    // apart; the snapshot shows *how*, so a brittle discriminator (a local
+    // variable's name where a type would do) or any change to a stored query
+    // shows up in review. Update with `cargo insta review`.
+    for (category, text) in snapshots {
+        insta::assert_snapshot!(category, text);
+    }
 }
 
 fn describe(result: &Classification, note: &str) -> String {

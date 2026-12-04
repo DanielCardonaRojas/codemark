@@ -8,9 +8,9 @@ csharp/AuthService.cs:18:5 interface_declaration unique 36119a33305e91f2
 csharp/AuthService.cs:20:9 method_declaration unique cd8134d7b3699955
 csharp/AuthService.cs:21:9 method_declaration unique e469680e64425ddc
 csharp/AuthService.cs:25:5 class_declaration unique 52c074ba08480f4d
-csharp/AuthService.cs:27:9 field_declaration unique 205bffef135c0e77
-csharp/AuthService.cs:28:9 field_declaration unique 01bf998ca69a2ed2
-csharp/AuthService.cs:29:9 field_declaration unique 101b40246b49e0a2
+csharp/AuthService.cs:27:9 field_declaration unique f19787474e42d484
+csharp/AuthService.cs:28:9 field_declaration unique 398165425970be8d
+csharp/AuthService.cs:29:9 field_declaration unique f8a172ab2f29e9a8
 csharp/AuthService.cs:31:9 constructor_declaration unique 41cd4c4be1996d27
 csharp/AuthService.cs:38:9 method_declaration unique ff90c13e6ce57506
 csharp/AuthService.cs:4:1 namespace_declaration unique d852962a04502a29
@@ -238,10 +238,10 @@ swift/complex_scenarios.swift:54:5 enum_entry unique d345ab1902fc6fbd
 swift/complex_scenarios.swift:56:5 property_declaration unique 4d3e30814a6c6046
 swift/complex_scenarios.swift:5:5 property_declaration unique 3ad839fc370c28bd
 swift/complex_scenarios.swift:6:5 property_declaration unique 9e509f0bb082d6d2
-swift/data_models.swift:102:1 function_declaration unique 28aad029ce1df426
-swift/data_models.swift:106:1 function_declaration unique ee68706b60a5c09a
-swift/data_models.swift:110:1 function_declaration unique 488d2427254093a4
-swift/data_models.swift:114:1 function_declaration unique ca8b0568d8a0a306
+swift/data_models.swift:102:1 function_declaration unique fe36f3c388bf34d1
+swift/data_models.swift:106:1 function_declaration unique fe703aa7df72329e
+swift/data_models.swift:110:1 function_declaration unique bf13f707dd2d7b13
+swift/data_models.swift:114:1 function_declaration unique 78b49f5400372e41
 swift/data_models.swift:115:5 property_declaration unique cb7619bbeaf2c3fb
 swift/data_models.swift:11:5 class_declaration unique bb856b3e48cd68f8
 swift/data_models.swift:12:9 property_declaration unique 92d77ca07343fa5d

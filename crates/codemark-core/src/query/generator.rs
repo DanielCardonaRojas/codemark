@@ -1010,6 +1010,10 @@ fn disambiguate_query_in(
     )))
 }
 
+/// Stands in for a discriminator's capture name until [`discriminate`] keeps
+/// it and numbers it.
+const CAPTURE_PLACEHOLDER: &str = "__discriminator__";
+
 /// How many candidate constraints [`discriminate`] may try per target. Each
 /// try runs a query over the whole file.
 const MAX_DISCRIMINATOR_TRIES: usize = 64;
@@ -1114,8 +1118,11 @@ fn counterpart<'t>(node: Node<'t>, steps: usize, kind: &str) -> Option<Node<'t>>
 /// only if running the query shows it helps. That keeps the code grammar-blind
 /// and the query as short as the difference allows.
 ///
-/// Entries are tried from the target upward, so a difference on the target
-/// itself wins over one on an enclosing block.
+/// Landmark entries (declarations) are tried first, from the target upward,
+/// then the rest. A difference in a declaration's signature (a parameter
+/// type, a trait) survives edits; one in a statement's contents (a literal)
+/// breaks when that statement is edited, so a statement inside one of two
+/// overloads is told apart by the overload, not by its own text.
 fn discriminate(
     path: &mut [PathEntry],
     names: &[Option<NameInfo>],
@@ -1125,7 +1132,9 @@ fn discriminate(
     try_query: &dyn Fn(&str) -> Result<Disambiguated>,
 ) -> Disambiguated {
     let mut tries = 0;
-    let mut captures = 0;
+    // Captures are numbered only as constraints are kept, so the query does
+    // not depend on how many candidates were tried before them.
+    let mut kept = 0;
     let Some(last) = path.last() else { return best };
     let Some(target) = node_at(ctx.root, last.byte_range, &last.node_type) else { return best };
     // The other nodes the query matches. A candidate is worth trying only if
@@ -1138,7 +1147,12 @@ fn discriminate(
         .filter_map(|m| node_at(ctx.root, m.byte_range, &last.node_type))
         .collect();
 
-    for i in (0..path.len()).rev() {
+    let order: Vec<usize> = (0..path.len())
+        .rev()
+        .filter(|&i| path[i].is_landmark)
+        .chain((0..path.len()).rev().filter(|&i| !path[i].is_landmark))
+        .collect();
+    for i in order {
         if is_body_node(&path[i].node_type) {
             continue;
         }
@@ -1173,10 +1187,9 @@ fn discriminate(
 
         let lookalike_fields: Vec<&'static str> =
             counterparts.iter().flat_map(|sig| sig.fields.iter().copied()).collect();
-        let candidates =
-            discriminators_for(node, &skip, &lookalike_fields, ctx.source, probe, &mut captures)
-                .into_iter()
-                .filter(|c| counterparts.iter().any(|sig| !sig.has(c)));
+        let candidates = discriminators_for(node, &skip, &lookalike_fields, ctx.source, probe)
+            .into_iter()
+            .filter(|c| counterparts.iter().any(|sig| !sig.has(c)));
         for candidate in candidates {
             if tries == MAX_DISCRIMINATOR_TRIES {
                 return best;
@@ -1191,7 +1204,17 @@ fn discriminate(
                 )
             });
             match candidate {
-                Discriminator::Extra(extra, _) => entry.extras.push(extra),
+                Discriminator::Extra(mut extra, _) => {
+                    let name = format!("d{kept}");
+                    for text in [Some(&mut extra.pattern), extra.positional.as_mut()]
+                        .into_iter()
+                        .chain([extra.predicate.as_mut()])
+                        .flatten()
+                    {
+                        *text = text.replace(CAPTURE_PLACEHOLDER, &name);
+                    }
+                    entry.extras.push(extra);
+                }
                 Discriminator::Negated(field) => entry.negated.push(field),
             }
             let query = build_tier1_query(&trial);
@@ -1226,6 +1249,7 @@ fn discriminate(
                     "discriminator narrows the query"
                 );
                 path.clone_from_slice(&trial);
+                kept += 1;
                 best = found;
                 if best.is_unique() {
                     return best;
@@ -1250,7 +1274,6 @@ fn discriminators_for(
     lookalike_fields: &[&'static str],
     source: &[u8],
     probe: &FieldProbe<'_>,
-    captures: &mut usize,
 ) -> Vec<Discriminator> {
     const MAX_LEAVES_PER_CHILD: usize = 6;
     const MAX_CHILD_BYTES: usize = 160;
@@ -1306,8 +1329,7 @@ fn discriminators_for(
             {
                 continue;
             }
-            let capture = format!("d{}", *captures);
-            *captures += 1;
+            let capture = CAPTURE_PLACEHOLDER;
             // Nest from the leaf back up to the child, each hop with the
             // field it fills in its own parent.
             let mut pattern = format!("({}) @{capture}", leaf.kind());

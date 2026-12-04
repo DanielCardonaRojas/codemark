@@ -35,7 +35,7 @@ swap = { lines = "5-8", find = "return 1", replace = "return 10" }
 [[case]]
 file = "swift.swift"
 lines = "5-7"
-note = "different node kinds, so never ambiguous; but `computed_getter` is treated as a body and the query lands on the `get` keyword"
+note = "different node kinds, so never ambiguous; main treated `computed_getter` as a body and landed on the `get` keyword"
 expect = "unique"
 
 [[case]]

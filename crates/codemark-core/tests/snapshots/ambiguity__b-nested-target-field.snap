@@ -1,0 +1,83 @@
+---
+source: crates/codemark-core/tests/ambiguity.rs
+expression: text
+---
+== go.go:7-9 unique -- receiver `(a A)`
+(method_declaration
+  receiver: (parameter_list (parameter_declaration type: (type_identifier) @d0))
+  name: (field_identifier) @fn_name @sticky.method
+  (#eq? @fn_name "Close")
+  (#eq? @d0 "A")) @target
+
+== go.go:11-13 unique -- receiver `(b B)`
+(method_declaration
+  receiver: (parameter_list (parameter_declaration type: (type_identifier) @d0))
+  name: (field_identifier) @fn_name @sticky.method
+  (#eq? @fn_name "Close")
+  (#eq? @d0 "B")) @target
+
+== java.java:2-4 unique -- overload on `int`
+(class_declaration
+  name: (identifier) @name0 @sticky.class
+  (#eq? @name0 "Store")
+  (class_body
+    (method_declaration
+      name: (identifier) @fn_name @sticky.method
+      parameters: (formal_parameters (formal_parameter type: (integral_type) @d0))
+      (#eq? @fn_name "put")
+      (#eq? @d0 "int")) @target))
+
+== java.java:6-8 unique -- overload on `String`
+(class_declaration
+  name: (identifier) @name0 @sticky.class
+  (#eq? @name0 "Store")
+  (class_body
+    (method_declaration
+      name: (identifier) @fn_name @sticky.method
+      parameters: (formal_parameters (formal_parameter type: (type_identifier) @d0))
+      (#eq? @fn_name "put")
+      (#eq? @d0 "String")) @target))
+
+== csharp.cs:3-6 unique
+(class_declaration
+  name: (identifier) @name0 @sticky.class
+  (#eq? @name0 "Store")
+  (declaration_list
+    (method_declaration
+      name: (identifier) @fn_name @sticky.method
+      parameters: (parameter_list (parameter type: (predefined_type) @d0))
+      (#eq? @fn_name "Put")
+      (#eq? @d0 "int")) @target))
+
+== csharp.cs:8-11 unique
+(class_declaration
+  name: (identifier) @name0 @sticky.class
+  (#eq? @name0 "Store")
+  (declaration_list
+    (method_declaration
+      name: (identifier) @fn_name @sticky.method
+      parameters: (parameter_list (parameter type: (predefined_type) @d0))
+      (#eq? @fn_name "Put")
+      (#eq? @d0 "string")) @target))
+
+== swift.swift:2-4 unique -- argument label `to`; the parameter is a fieldless child
+(class_declaration
+  name: (type_identifier) @name0 @sticky.class
+  (#eq? @name0 "Cursor")
+  (class_body
+    (function_declaration
+      name: (simple_identifier) @fn_name @sticky.function
+      (parameter external_name: (simple_identifier) @d0)
+      (#eq? @fn_name "move")
+      (#eq? @d0 "to")) @target))
+
+== swift.swift:6-8 unique -- argument label `by`
+(class_declaration
+  name: (type_identifier) @name0 @sticky.class
+  (#eq? @name0 "Cursor")
+  (class_body
+    (function_declaration
+      name: (simple_identifier) @fn_name @sticky.function
+      (parameter external_name: (simple_identifier) @d0)
+      (#eq? @fn_name "move")
+      (#eq? @d0 "by")) @target))

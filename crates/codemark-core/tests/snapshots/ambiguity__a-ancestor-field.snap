@@ -1,0 +1,88 @@
+---
+source: crates/codemark-core/tests/ambiguity.rs
+expression: text
+---
+== rust.rs:12-14 unique -- inherent impl: needs `!trait` on the impl
+(impl_item
+  !trait
+  type: (type_identifier) @name0 @sticky.impl
+  (declaration_list
+    (function_item
+      name: (identifier) @fn_name @sticky.function
+      (#eq? @fn_name "render")) @target)
+  (#eq? @name0 "Widget"))
+
+== rust.rs:18-20 unique -- trait impl: needs `trait: Render`
+(impl_item
+  trait: (type_identifier) @d0
+  type: (type_identifier) @name0 @sticky.impl
+  (declaration_list
+    (function_item
+      name: (identifier) @fn_name @sticky.function
+      (#eq? @fn_name "render")) @target)
+  (#eq? @name0 "Widget")
+  (#eq? @d0 "Render"))
+
+== rust.rs:24-26 unique -- second trait impl for the same type
+(impl_item
+  trait: (type_identifier) @d0
+  type: (type_identifier) @name0 @sticky.impl
+  (declaration_list
+    (function_item
+      name: (identifier) @fn_name @sticky.function
+      (#eq? @fn_name "render")) @target)
+  (#eq? @name0 "Widget")
+  (#eq? @d0 "Paint"))
+
+== rust.rs:4 unique -- trait method signatures are already told apart by the trait's name
+(trait_item
+  name: (type_identifier) @name0 @sticky.impl
+  (#eq? @name0 "Render")
+  (declaration_list
+    (function_signature_item
+      name: (identifier) @fn_name
+      (#eq? @fn_name "render")) @target))
+
+== java.java:4-6 unique -- anonymous class: differs only in the `type` of `new Foo() { ... }`
+(class_declaration
+  name: (identifier) @name0 @sticky.class
+  (#eq? @name0 "Host")
+  (class_body
+    (method_declaration
+      name: (identifier) @name1 @sticky.method
+      (#eq? @name1 "wire")
+      (block
+        (expression_statement
+          (method_invocation
+            name: (identifier) @name2
+            (#eq? @name2 "register")
+            (argument_list
+              (object_creation_expression
+                type: (type_identifier) @d0
+                (class_body
+                  (method_declaration
+                    name: (identifier) @fn_name @sticky.method
+                    (#eq? @fn_name "run")) @target)
+                (#eq? @d0 "Foo")))))))))
+
+== java.java:9-11 unique
+(class_declaration
+  name: (identifier) @name0 @sticky.class
+  (#eq? @name0 "Host")
+  (class_body
+    (method_declaration
+      name: (identifier) @name1 @sticky.method
+      (#eq? @name1 "wire")
+      (block
+        (expression_statement
+          (method_invocation
+            name: (identifier) @name2
+            (#eq? @name2 "register")
+            (argument_list
+              (object_creation_expression
+                type: (type_identifier) @d0
+                (class_body
+                  (method_declaration
+                    name: (identifier) @fn_name @sticky.method
+                    (#eq? @fn_name "run")) @target)
+                (#eq? @d0 "Bar")))))))))
