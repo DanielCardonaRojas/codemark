@@ -12,7 +12,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Widget};
+use ratatui::widgets::{Block, Widget};
 use unicode_width::UnicodeWidthStr;
 
 use super::{BrowserLayout, ContentTab, FocusArea};
@@ -82,7 +82,7 @@ impl YankMenu {
             width,
             height,
         };
-        Widget::render(Clear, popup, buf);
+        crate::selection::clear_popup(popup, buf);
         let block = Block::bordered()
             .border_type(crate::browser::tabs::popup_border_type())
             .title(format!(" {} ", self.title))
@@ -94,7 +94,12 @@ impl YankMenu {
             return;
         }
 
-        for (i, entry) in self.entries.iter().enumerate().take(inner.height as usize - 1) {
+        // Rows for entries (the last row holds the hint), scrolled so the
+        // selected entry stays visible when the area is short.
+        let rows = inner.height as usize - 1;
+        let offset = (self.selected + 1).saturating_sub(rows);
+        for (row, (i, entry)) in self.entries.iter().enumerate().skip(offset).take(rows).enumerate()
+        {
             let selected = i == self.selected;
             let mut line = Line::from(vec![
                 Span::raw(format!(" {:label_width$}  ", entry.label)),
@@ -103,7 +108,7 @@ impl YankMenu {
             if selected {
                 line = line.reversed();
             }
-            buf.set_line(inner.x, inner.y + i as u16, &line, inner.width);
+            buf.set_line(inner.x, inner.y + row as u16, &line, inner.width);
         }
         let hint = Line::from(Span::styled(
             " j/k select · Enter copy · Esc cancel",
@@ -121,21 +126,43 @@ fn preview(value: &str) -> String {
     if lines.next().is_some() { format!("{first} …") } else { first.to_string() }
 }
 
-/// Entries for a bookmark. `lines` is its 0-indexed `(start, end)` range when
+/// Where a bookmark currently resolves: its (possibly moved) file and its
+/// 0-indexed, inclusive line range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Location {
+    pub path: String,
+    pub lines: (usize, usize),
+}
+
+impl Location {
+    /// The previewed step's location, only when it actually resolved: a
+    /// failed lookup keeps stale line numbers that must not be copied.
+    fn of_step(step: &crate::browser::StepData) -> Option<Self> {
+        step.resolved.then(|| Self {
+            path: step
+                .resolution
+                .as_ref()
+                .and_then(|r| r.file_path.clone())
+                .unwrap_or_else(|| step.bookmark.file_path.clone()),
+            lines: (step.line_number, step.line_end.unwrap_or(step.line_number)),
+        })
+    }
+}
+
+/// Entries for a bookmark. `location` is where it currently resolves, when
 /// known (from the preview), for `path:line`. The query is offered only where
 /// it isn't already on screen to select (`include_query`: the list row, not
 /// the preview, which has a Query tab).
 pub fn bookmark_entries(
     bookmark: &Bookmark,
-    lines: Option<(usize, usize)>,
+    location: Option<&Location>,
     include_query: bool,
 ) -> Vec<YankEntry> {
-    let location = match lines {
-        Some((start, end)) if end > start => {
-            format!("{}:{}-{}", bookmark.file_path, start + 1, end + 1)
-        }
-        Some((start, _)) => format!("{}:{}", bookmark.file_path, start + 1),
-        None => bookmark.file_path.clone(),
+    let path = location.map_or(bookmark.file_path.as_str(), |l| l.path.as_str());
+    let location = match location.map(|l| l.lines) {
+        Some((start, end)) if end > start => format!("{path}:{}-{}", start + 1, end + 1),
+        Some((start, _)) => format!("{path}:{}", start + 1),
+        None => path.to_string(),
     };
     let notes = bookmark
         .annotations
@@ -146,7 +173,7 @@ pub fn bookmark_entries(
         .join("\n\n");
     [
         YankEntry::new("Location", location),
-        YankEntry::new("File path", bookmark.file_path.clone()),
+        YankEntry::new("File path", path),
         YankEntry::new("Notes", notes),
         include_query.then(|| YankEntry::new("Query", bookmark.query.clone())).flatten(),
         YankEntry::new("Tags", bookmark.tags.join(", ")),
@@ -173,7 +200,7 @@ pub fn collection_entries(collection: &Collection) -> Vec<YankEntry> {
 /// text as shown, and the raw markdown.
 pub fn markdown_entries(md: &MarkdownPanel) -> Vec<YankEntry> {
     let urls = md.link_urls();
-    let all_links = if urls.len() > 1 { urls.join("\n") } else { String::new() };
+    let all_links = urls.join("\n");
     [
         md.focused_link_url().and_then(|url| YankEntry::new("Link URL", url)),
         YankEntry::new("All link URLs", all_links),
@@ -208,16 +235,17 @@ fn visual_text(code: &str, (start, end): ((usize, usize), (usize, usize))) -> Op
     Some(code[from..to].to_string())
 }
 
+/// Leading ASCII spaces and tabs, in bytes (always a char boundary). Other
+/// whitespace, like a non-breaking space, counts as content.
+fn ascii_indent(line: &str) -> usize {
+    line.len() - line.trim_start_matches([' ', '\t']).len()
+}
+
 /// Lines `start..=end` of `code` with their common indentation removed.
 fn dedent(code: &str, start: usize, end: usize) -> String {
     let lines: Vec<&str> =
         code.lines().skip(start).take(end.saturating_sub(start) + 1).map(str::trim_end).collect();
-    let indent = lines
-        .iter()
-        .filter(|l| !l.is_empty())
-        .map(|l| l.len() - l.trim_start().len())
-        .min()
-        .unwrap_or(0);
+    let indent = lines.iter().filter(|l| !l.is_empty()).map(|l| ascii_indent(l)).min().unwrap_or(0);
     lines.iter().map(|l| l.get(indent..).unwrap_or("")).collect::<Vec<_>>().join("\n")
 }
 
@@ -263,18 +291,16 @@ impl BrowserLayout {
 
     /// The menu title and entries for the focused pane.
     fn yank_context(&self) -> (String, Vec<YankEntry>) {
-        let db = self.workspace.focus_db();
         match self.focus {
             FocusArea::ContentPanel => {
-                let Some(id) = self
-                    .left_pane
-                    .content_panel
-                    .active_panel()
-                    .and_then(|p| p.selected())
-                    .and_then(|item| item.user_data.clone())
+                let Some(item) =
+                    self.left_pane.content_panel.active_panel().and_then(|p| p.selected())
                 else {
                     return (String::new(), Vec::new());
                 };
+                let Some(id) = item.user_data.clone() else { return (String::new(), Vec::new()) };
+                // Merged multi-repo lists tag each row with its repo.
+                let db = self.workspace.db_for(item.repo_root());
                 match self.active_content_tab() {
                     Some(ContentTab::Bookmarks) => {
                         let Some(bookmark) = db.get_bookmark(&id).ok().flatten() else {
@@ -282,12 +308,15 @@ impl BrowserLayout {
                         };
                         // The preview shows the selected bookmark, so its
                         // resolved lines are the bookmark's current location.
-                        let lines = self
+                        let location = self
                             .right_pane
                             .current_step()
                             .filter(|s| s.bookmark.id == bookmark.id)
-                            .map(|s| (s.line_number, s.line_end.unwrap_or(s.line_number)));
-                        ("Copy from bookmark".into(), bookmark_entries(&bookmark, lines, true))
+                            .and_then(Location::of_step);
+                        (
+                            "Copy from bookmark".into(),
+                            bookmark_entries(&bookmark, location.as_ref(), true),
+                        )
                     }
                     Some(ContentTab::Collections) => {
                         match db.get_collection_by_id(&id).ok().flatten() {
@@ -318,6 +347,7 @@ impl BrowserLayout {
                     entries.extend(markdown_entries(md));
                 }
                 if self.right_pane.overview_active {
+                    let db = self.workspace.db_for(self.right_pane.active_repo_root.as_deref());
                     if let Some(c) = self
                         .right_pane
                         .active_collection_id
@@ -327,9 +357,9 @@ impl BrowserLayout {
                         entries.extend(collection_entries(&c));
                     }
                 } else if let Some(step) = self.right_pane.current_step() {
-                    let lines = (step.line_number, step.line_end.unwrap_or(step.line_number));
                     // The preview has a Query tab to select it from.
-                    entries.extend(bookmark_entries(&step.bookmark, Some(lines), false));
+                    let location = Location::of_step(step);
+                    entries.extend(bookmark_entries(&step.bookmark, location.as_ref(), false));
                 }
                 ("Copy".into(), entries)
             }
@@ -410,13 +440,48 @@ mod tests {
         }
     }
 
+    fn at(path: &str, lines: (usize, usize)) -> Location {
+        Location { path: path.into(), lines }
+    }
+
+    #[test]
+    fn a_single_link_is_offered() {
+        let mut md = MarkdownPanel::new();
+        md.set_markdown("Only [one](https://one.test).");
+        md.render(Rect::new(0, 0, 60, 2), &mut Buffer::empty(Rect::new(0, 0, 60, 2)));
+        assert_eq!(value(&markdown_entries(&md), "All link URLs"), Some("https://one.test"));
+    }
+
+    #[test]
+    fn dedent_keeps_lines_starting_with_other_whitespace() {
+        // A non-breaking space is content, not indentation to strip.
+        assert_eq!(dedent(" x\n\u{00a0}y", 0, 1), " x\n\u{00a0}y");
+        assert_eq!(dedent("    a\n      b", 0, 1), "a\n  b");
+    }
+
+    #[test]
+    fn a_short_menu_scrolls_to_the_selection() {
+        let entries = bookmark_entries(&bookmark(), Some(&at("src/flags.rs", (0, 0))), true);
+        let last = entries.last().unwrap().label;
+        let mut menu = YankMenu::new("Copy", entries.clone()).unwrap();
+        // Borders + hint leave 3 entry rows out of 6 entries.
+        let area = Rect::new(0, 0, 60, 6);
+        menu.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)); // wrap to the last
+        let mut buf = Buffer::empty(area);
+        menu.render(area, &mut buf);
+        let screen: String = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
+            .collect();
+        assert!(screen.contains(last), "selected {last:?} not drawn:\n{screen}");
+    }
+
     fn value<'a>(entries: &'a [YankEntry], label: &str) -> Option<&'a str> {
         entries.iter().find(|e| e.label == label).map(|e| e.value.as_str())
     }
 
     #[test]
     fn bookmark_entries_cover_location_notes_and_query() {
-        let entries = bookmark_entries(&bookmark(), Some((11, 17)), true);
+        let entries = bookmark_entries(&bookmark(), Some(&at("src/flags.rs", (11, 17))), true);
         assert_eq!(value(&entries, "Location"), Some("src/flags.rs:12-18"));
         assert_eq!(value(&entries, "File path"), Some("src/flags.rs"));
         assert_eq!(
@@ -430,16 +495,24 @@ mod tests {
 
     #[test]
     fn the_preview_leaves_the_query_out() {
-        let entries = bookmark_entries(&bookmark(), Some((0, 0)), false);
+        let entries = bookmark_entries(&bookmark(), Some(&at("src/flags.rs", (0, 0))), false);
         assert_eq!(value(&entries, "Query"), None);
         assert!(value(&entries, "Location").is_some());
     }
 
     #[test]
     fn single_line_and_unknown_locations() {
-        let loc = |lines| bookmark_entries(&bookmark(), lines, true);
-        assert_eq!(value(&loc(Some((4, 4))), "Location"), Some("src/flags.rs:5"));
+        let loc =
+            |location: Option<Location>| bookmark_entries(&bookmark(), location.as_ref(), true);
+        assert_eq!(
+            value(&loc(Some(at("src/flags.rs", (4, 4)))), "Location"),
+            Some("src/flags.rs:5")
+        );
         assert_eq!(value(&loc(None), "Location"), Some("src/flags.rs"));
+        // A bookmark that moved: the resolved path, not the saved one.
+        let moved = loc(Some(at("src/features/flags.rs", (2, 3))));
+        assert_eq!(value(&moved, "Location"), Some("src/features/flags.rs:3-4"));
+        assert_eq!(value(&moved, "File path"), Some("src/features/flags.rs"));
     }
 
     #[test]
@@ -499,7 +572,7 @@ mod tests {
 
     #[test]
     fn menu_keys_navigate_copy_and_cancel() {
-        let entries = bookmark_entries(&bookmark(), Some((0, 0)), true);
+        let entries = bookmark_entries(&bookmark(), Some(&at("src/flags.rs", (0, 0))), true);
         let mut menu = YankMenu::new("Copy", entries.clone()).expect("entries");
         let press = |c| KeyEvent::new(c, KeyModifiers::NONE);
 
