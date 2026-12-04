@@ -144,18 +144,20 @@ fn tmux_load_buffer(text: &str) -> Result<(), String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to run tmux: {e}"))?;
-    child
-        .stdin
-        .take()
-        .ok_or("tmux stdin unavailable")?
-        .write_all(text.as_bytes())
-        .map_err(|e| format!("failed to write to tmux: {e}"))?;
+    // Write, then always reap the child (even when the write failed, e.g.
+    // tmux exited early rejecting `-w`) so no zombie is left behind. The
+    // stdin handle drops at the end of the statement, closing the pipe.
+    let written = match child.stdin.take() {
+        Some(mut stdin) => {
+            stdin.write_all(text.as_bytes()).map_err(|e| format!("failed to write to tmux: {e}"))
+        }
+        None => Err("tmux stdin unavailable".to_string()),
+    };
     let output = child.wait_with_output().map_err(|e| format!("tmux failed: {e}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
+    written
 }
 
 /// A global tmux option's value (`tmux show -gv <name>`), if readable.
