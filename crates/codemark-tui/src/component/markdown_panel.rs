@@ -5,8 +5,8 @@ use crate::event::Event;
 use pulldown_cmark::{Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::{
     buffer::Buffer,
-    layout::Rect,
-    style::{Modifier, Style},
+    layout::{Position, Rect},
+    style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{
         Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget, Widget, Wrap,
@@ -161,6 +161,73 @@ impl MarkdownPanel {
     #[cfg(test)]
     pub(crate) fn focused_link(&self) -> Option<usize> {
         self.focused_link_index
+    }
+
+    /// The URL of the focused link, if any — shown in the status bar so the
+    /// destination of a link's text is visible, and offered by the yank menu.
+    pub fn focused_link_url(&self) -> Option<String> {
+        let idx = self.focused_link_index?;
+        self.links.borrow().get(idx).map(|l| l.url.clone())
+    }
+
+    /// The link drawn at screen position `pos`, if any.
+    ///
+    /// Wrapping makes a link's on-screen position hard to derive from the line
+    /// and span it sits on, so this re-renders the viewport into a scratch
+    /// buffer with every link's text tagged by a color encoding its index and
+    /// reads the tag back from the clicked cell. Same text, wrap and scroll as
+    /// [`Component::render`], so the mapping is exact. Runs only on a click.
+    fn link_at(&self, pos: Position) -> Option<usize> {
+        let area = self.last_area.get();
+        if !area.contains(pos) {
+            return None;
+        }
+        self.refresh_cache();
+        let links = self.links.borrow();
+        if links.is_empty() {
+            return None;
+        }
+        let mut text = self.cached_text.borrow().clone();
+        text.style = Style::default();
+        for line in &mut text.lines {
+            line.style = Style::default();
+            for span in &mut line.spans {
+                span.style = Style::default();
+            }
+        }
+        for (idx, link) in links.iter().enumerate() {
+            let [_, r, g, b] = (idx as u32).to_be_bytes();
+            let tag = Style::default().fg(Color::Rgb(r, g, b)).bg(Color::Black);
+            if let Some(line) = text.lines.get_mut(link.line_idx) {
+                for span in line.spans.get_mut(link.span_range.clone()).into_iter().flatten() {
+                    span.style = tag;
+                }
+            }
+        }
+        let mut scratch = Buffer::empty(area);
+        Paragraph::new(text)
+            .wrap(Wrap { trim: false })
+            .scroll((self.scroll_offset, 0))
+            .render(area, &mut scratch);
+        // Untagged cells keep the default (reset) colors; the black background
+        // tells a tagged cell apart from text that happens to be `Rgb(0,0,0)`.
+        let cell = scratch.cell(pos)?;
+        match (cell.fg, cell.bg) {
+            (Color::Rgb(r, g, b), Color::Black) => {
+                let idx = u32::from_be_bytes([0, r, g, b]) as usize;
+                (idx < links.len()).then_some(idx)
+            }
+            _ => None,
+        }
+    }
+
+    /// Focus the link under a click, so its URL shows in the status bar.
+    fn click_link(&mut self, pos: Position) -> bool {
+        let Some(idx) = self.link_at(pos) else { return false };
+        tracing::debug!(target: "codemark::ui", link = idx, "link clicked");
+        let changed = self.focused_link_index != Some(idx);
+        self.focused_link_index = Some(idx);
+        changed
     }
 
     /// Open the currently focused link in the system browser. Returns whether a
@@ -739,6 +806,9 @@ impl Component for MarkdownPanel {
                     area.contains(ratatui::layout::Position::from((mouse.column, mouse.row)));
 
                 match mouse.kind {
+                    ratatui::crossterm::event::MouseEventKind::Down(
+                        ratatui::crossterm::event::MouseButton::Left,
+                    ) if is_hovered => self.click_link(Position::new(mouse.column, mouse.row)),
                     ratatui::crossterm::event::MouseEventKind::ScrollDown if is_hovered => {
                         let height = area.height as usize;
                         let line_count = self.line_count();
@@ -1177,6 +1247,60 @@ mod tests {
         press(&mut panel, KeyCode::Char('n')); // focus the link
         assert!(press(&mut panel, KeyCode::Enter));
         OPENED.with(|o| assert_eq!(o.borrow().as_slice(), ["https://home.test".to_string()]));
+    }
+
+    fn click(panel: &mut MarkdownPanel, x: u16, y: u16) -> bool {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        panel.handle_event(&Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }))
+    }
+
+    #[test]
+    fn focused_link_url_follows_navigation() {
+        let mut panel = link_panel("[a](https://a.test) [b](https://b.test)");
+        assert_eq!(panel.focused_link_url(), None);
+        press(&mut panel, KeyCode::Char('n'));
+        press(&mut panel, KeyCode::Char('n'));
+        assert_eq!(panel.focused_link_url().as_deref(), Some("https://b.test"));
+    }
+
+    #[test]
+    fn clicking_a_link_focuses_it_even_after_wrapping() {
+        // At width 12 the second link wraps onto the next row; the click maps
+        // through the real wrap, not the source line.
+        let mut panel = link_panel("see [docs](https://docs.test) and [flags](https://flags.test)");
+        let area = Rect::new(2, 1, 12, 4);
+        let screen = {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 20, 6));
+            panel.render(area, &mut buf);
+            buf
+        };
+        let find = |needle: &str| {
+            (0..6u16)
+                .find_map(|y| {
+                    let row: String = (0..20u16).map(|x| screen[(x, y)].symbol()).collect();
+                    row.find(needle).map(|b| (row[..b].chars().count() as u16, y))
+                })
+                .expect("on screen")
+        };
+        let (fx, fy) = find("flags");
+        assert!(fy > area.y, "the second link should have wrapped");
+
+        assert!(click(&mut panel, fx + 2, fy));
+        assert_eq!(panel.focused_link_url().as_deref(), Some("https://flags.test"));
+
+        let (dx, dy) = find("docs");
+        assert!(click(&mut panel, dx, dy));
+        assert_eq!(panel.focused_link_url().as_deref(), Some("https://docs.test"));
+
+        // Plain text is not a link: the focus stays put.
+        let (sx, sy) = find("see");
+        assert!(!click(&mut panel, sx, sy));
+        assert_eq!(panel.focused_link_url().as_deref(), Some("https://docs.test"));
     }
 
     #[test]

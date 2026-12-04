@@ -2559,8 +2559,25 @@ impl BrowserLayout {
         targets
     }
 
-    /// Get current filters/metadata for the status bar.
-    pub fn get_status_metadata(&self) -> Line<'_> {
+    /// Get current filters/metadata for the status bar. `max_width` is the
+    /// room the status bar gives it (see [`crate::ui::status_metadata_budget`]);
+    /// a focused link's URL is shortened to fit.
+    pub fn get_status_metadata(&self, max_width: usize) -> Line<'_> {
+        // A focused link's destination replaces the usual metadata: rendered
+        // markdown shows only the link text, so this is where its URL shows.
+        if self.focus == FocusArea::Main
+            && let Some(url) = self.right_pane.focused_link_url()
+        {
+            const LABEL: &str = "Link: ";
+            return Line::from(vec![
+                Span::styled(LABEL, Style::default().fg(crate::theme::palette().dim)),
+                Span::styled(
+                    truncate_middle(&url, max_width.saturating_sub(LABEL.len())),
+                    Style::default().fg(crate::theme::palette().accent).underlined(),
+                ),
+            ]);
+        }
+
         // List every checked repo's display name, so a multi-repo selection
         // shows all of them instead of just the focused one.
         let repo_label = self
@@ -3504,6 +3521,21 @@ impl BrowserLayout {
     }
 }
 
+/// Shorten `text` to at most `max` characters by replacing its middle with
+/// `…`, keeping both the host (start) and the specific page (end) readable.
+fn truncate_middle(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max || max < 3 {
+        return text.to_string();
+    }
+    let keep = max - 1;
+    let head = keep.div_ceil(2);
+    let tail = keep - head;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(count - tail).collect();
+    format!("{start}…{end}")
+}
+
 /// Render mode for the browser layout.
 enum RenderMode {
     /// Both left and right panes are visible
@@ -3628,6 +3660,16 @@ impl Component for BrowserLayout {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn truncate_middle_keeps_both_ends() {
+        use super::truncate_middle;
+        assert_eq!(truncate_middle("https://a.test", 48), "https://a.test");
+        assert_eq!(truncate_middle("https://a.test", usize::MAX), "https://a.test");
+        assert_eq!(truncate_middle("abcdefghij", 7), "abc…hij");
+        assert_eq!(truncate_middle("abcdefghij", 6), "abc…ij");
+        assert_eq!(truncate_middle("abcdefghij", 6).chars().count(), 6);
+    }
+
     use super::*;
     use crate::event::{EventHandler, EventHandlerConfig};
     use codemark_core::storage::db::Database;
@@ -4724,7 +4766,7 @@ mod tests {
 
         // Single repo: prefix is "Repo:" and the name comes from the matching
         // metadata row — not the decoy — proving root-keyed resolution.
-        let single = layout.get_status_metadata();
+        let single = layout.get_status_metadata(usize::MAX);
         assert_eq!(single.spans[0].content.as_ref(), "Repo: ");
         assert_eq!(single.spans[1].content.as_ref(), "repo-a");
 
@@ -4733,7 +4775,7 @@ mod tests {
         assert!(layout.workspace.is_multi());
 
         let name_b = tabbed_panel::repo_display_name(&root_b);
-        let multi = layout.get_status_metadata();
+        let multi = layout.get_status_metadata(usize::MAX);
         assert_eq!(multi.spans[0].content.as_ref(), "Repos: ");
         assert_eq!(
             multi.spans[1].content.as_ref(),
