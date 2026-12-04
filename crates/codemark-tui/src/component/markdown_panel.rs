@@ -661,14 +661,24 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
                     // link. If the link emitted no spans (empty text), skip it.
                     if let Some((url, start, start_line)) = pending_link.take() {
                         // Lines the link text was split across before this one.
+                        // A continuation line opens with block decoration (a
+                        // quote bar, list indentation): not part of the link.
+                        let past_prefix = |spans: &[Span<'_>]| {
+                            spans.iter().take_while(|sp| is_block_prefix(&sp.content)).count()
+                        };
                         let earlier: Vec<_> = (start_line..lines.len())
                             .map(|l| {
-                                let from = if l == start_line { start } else { 0 };
-                                (l, from..lines[l].spans.len())
+                                let spans = &lines[l].spans;
+                                let from = if l == start_line { start } else { past_prefix(spans) };
+                                (l, from..spans.len())
                             })
                             .filter(|(_, range)| !range.is_empty())
                             .collect();
-                        let start = if start_line == lines.len() { start } else { 0 };
+                        let start = if start_line == lines.len() {
+                            start
+                        } else {
+                            past_prefix(&current_spans)
+                        };
                         let end = current_spans.len();
                         if end > start {
                             links.push(LinkSpan {
@@ -1370,6 +1380,23 @@ mod tests {
         assert_eq!(panel.focused_link_url().as_deref(), Some("https://wrapped.test"));
         panel.focused_link_index = None;
         assert!(click(&mut panel, 1, 1), "last line of the link");
+    }
+
+    #[test]
+    fn quote_bars_are_not_part_of_a_split_link() {
+        let panel = link_panel("> [one\n> two\n> three](https://example.test)");
+        panel.refresh_cache();
+        let text = panel.cached_text.borrow();
+        let links = panel.links.borrow();
+        assert_eq!(links.len(), 1);
+        for (line_idx, range) in links[0].segments() {
+            let spans = &text.lines[line_idx].spans[range];
+            assert!(
+                spans.iter().all(|sp| !is_block_prefix(&sp.content)),
+                "line {line_idx} tags a prefix: {spans:?}"
+            );
+        }
+        assert_eq!(links[0].segments().count(), 3, "every line of the link is tracked");
     }
 
     #[test]
