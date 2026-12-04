@@ -1,0 +1,13 @@
+---
+source: crates/codemark-core/tests/ambiguity.rs
+expression: text
+---
+== rust.rs:1-4 fallback -- `#[cfg(unix)]`, attribute included: the selection lands on the fn
+(function_item
+  name: (identifier) @fn_name @sticky.function
+  (#eq? @fn_name "home_dir")) @target
+
+== rust.rs:7-9 fallback -- `#[cfg(windows)]`, the fn alone
+(function_item
+  name: (identifier) @fn_name @sticky.function
+  (#eq? @fn_name "home_dir")) @target

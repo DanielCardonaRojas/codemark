@@ -1,0 +1,15 @@
+# H: identical statements in one body, told apart only by position.
+#
+# The test plan expected a content-hash fallback here, but identical text
+# has identical hashes: a fallback would resolve the second statement to the
+# first. Until position is part of the query, refusing is the honest result.
+
+[[case]]
+file = "rust.rs"
+lines = "5"
+expect = "ambiguous"
+
+[[case]]
+file = "python.py"
+lines = "6"
+expect = "ambiguous"

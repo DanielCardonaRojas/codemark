@@ -1,0 +1,9 @@
+---
+source: crates/codemark-core/tests/ambiguity.rs
+expression: text
+---
+== rust.rs:5 ambiguous
+the selected `expression_statement` at line 5 is identical to the code at line 3, so no query can tell them apart (the best query matches 2 nodes, at lines 3, 5). Select a larger range that includes something unique, or write the query yourself (`--query`).
+
+== python.py:6 ambiguous
+the selected `augmented_assignment` at line 6 is identical to the code at line 3, so no query can tell them apart (the best query matches 2 nodes, at lines 3, 6). Select a larger range that includes something unique, or write the query yourself (`--query`).

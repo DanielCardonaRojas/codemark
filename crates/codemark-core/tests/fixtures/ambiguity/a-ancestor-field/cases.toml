@@ -1,0 +1,47 @@
+# A: the look-alikes differ only in a field of an ancestor, e.g. the `trait`
+# of an `impl` block. Fixed by naming that field, or `!field` for its absence.
+
+[[case]]
+file = "rust.rs"
+lines = "12-14"
+note = "inherent impl: needs `!trait` on the impl"
+expect = "unique"
+edit = { find = "inherent = 1", replace = "inherent = 10" }
+swap = { lines = "18-20", find = "via_render = 2", replace = "via_render = 20" }
+
+[[case]]
+file = "rust.rs"
+lines = "18-20"
+note = "trait impl: needs `trait: Render`"
+expect = "unique"
+edit = { find = "via_render = 2", replace = "via_render = 20" }
+swap = { lines = "24-26", find = "via_paint = 3", replace = "via_paint = 30" }
+
+[[case]]
+file = "rust.rs"
+lines = "24-26"
+note = "second trait impl for the same type"
+expect = "unique"
+edit = { find = "via_paint = 3", replace = "via_paint = 30" }
+swap = { lines = "18-20", find = "via_render = 2", replace = "via_render = 20" }
+
+[[case]]
+file = "rust.rs"
+lines = "4"
+note = "trait method signatures are already told apart by the trait's name"
+expect = "unique"
+
+[[case]]
+file = "java.java"
+lines = "4-6"
+note = "anonymous class: differs only in the `type` of `new Foo() { ... }`"
+expect = "unique"
+edit = { find = "foo = 1", replace = "foo = 10" }
+swap = { lines = "9-11", find = "bar = 2", replace = "bar = 20" }
+
+[[case]]
+file = "java.java"
+lines = "9-11"
+expect = "unique"
+edit = { find = "bar = 2", replace = "bar = 20" }
+swap = { lines = "4-6", find = "foo = 1", replace = "foo = 10" }

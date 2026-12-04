@@ -1,0 +1,109 @@
+---
+source: crates/codemark-core/tests/ambiguity.rs
+expression: text
+---
+== ../a-ancestor-field/rust.rs:13 unique
+(impl_item
+  !trait
+  type: (type_identifier) @name0 @sticky.impl
+  (declaration_list
+    (function_item
+      name: (identifier) @name1 @sticky.function
+      (#eq? @name1 "render")
+      (block
+        (let_declaration) @target)))
+  (#eq? @name0 "Widget"))
+
+== ../a-ancestor-field/rust.rs:19 unique
+(impl_item
+  trait: (type_identifier) @d0
+  type: (type_identifier) @name0 @sticky.impl
+  (declaration_list
+    (function_item
+      name: (identifier) @name1 @sticky.function
+      (#eq? @name1 "render")
+      (block
+        (let_declaration) @target)))
+  (#eq? @name0 "Widget")
+  (#eq? @d0 "Render"))
+
+== ../b-nested-target-field/go.go:8 unique -- `return nil` is identical in both methods
+(method_declaration
+  receiver: (parameter_list (parameter_declaration type: (type_identifier) @d0))
+  name: (field_identifier) @name0 @sticky.method
+  (block
+    (statement_list
+      (return_statement) @target))
+  (#eq? @name0 "Close")
+  (#eq? @d0 "A"))
+
+== ../b-nested-target-field/csharp.cs:10 unique
+(class_declaration
+  name: (identifier) @name0 @sticky.class
+  (#eq? @name0 "Store")
+  (declaration_list
+    (method_declaration
+      name: (identifier) @name1 @sticky.method
+      parameters: (parameter_list (parameter type: (predefined_type) @d0))
+      (block
+        (local_declaration_statement) @target)
+      (#eq? @name1 "Put")
+      (#eq? @d0 "string"))))
+
+== ../e-wrapper/python.py:7 unique
+(class_definition
+  (block
+    (decorated_definition
+      (function_definition
+        name: (identifier) @name0 @sticky.function
+        (#eq? @name0 "celsius")
+        (block
+          (return_statement) @target)))))
+
+== java.java:7 unique -- `flush();` in both overloads
+(class_declaration
+  name: (identifier) @name0 @sticky.class
+  (#eq? @name0 "Store")
+  (class_body
+    (method_declaration
+      name: (identifier) @name1 @sticky.method
+      parameters: (formal_parameters (formal_parameter type: (type_identifier) @d0))
+      (block
+        (expression_statement
+          (method_invocation name: (identifier) @fn_name)
+          (#eq? @fn_name "flush")) @target)
+      (#eq? @name1 "put")
+      (#eq? @d0 "String"))))
+
+== typescript.ts:8 unique -- `this.touch();` in both the getter and the setter
+(class_declaration
+  name: (type_identifier) @name0 @sticky.class
+  (#eq? @name0 "Box")
+  (class_body
+    (method_definition
+      "set"
+      name: (property_identifier) @name1 @sticky.method
+      (statement_block
+        (expression_statement
+          (call_expression function: (member_expression object: (this) @d0))
+          (#eq? @d0 "this")) @target)
+      (#eq? @name1 "value"))))
+
+== swift.swift:13 unique -- `render()` in `extension Foo: Drawable`
+(class_declaration
+  name: (user_type (type_identifier) @name0 @sticky.class)
+  (inheritance_specifier inherits_from: (user_type (type_identifier) @d0))
+  (class_body
+    (function_declaration
+      name: (simple_identifier) @name1 @sticky.function
+      (#eq? @name1 "draw")
+      (function_body
+        (statements
+          (call_expression
+            (_) @func
+            (#eq? @func "render")) @target))))
+  (#eq? @name0 "Foo")
+  (#eq? @d0 "Drawable"))
+
+== swift.swift:7 ambiguous -- `render()` in plain `extension Foo`: its method can only fall back, and the statement's text is identical to its twin's, so the hash can't help
+the selected `call_expression` at line 7 is identical to the code at line 13, so no query can tell them apart (the best query matches 2 nodes, at lines 7, 13). Select a larger range that includes something unique, or write the query yourself (`--query`).

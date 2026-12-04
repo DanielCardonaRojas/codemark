@@ -23,7 +23,7 @@ REGISTRY_REV="${CODEMARK_TEST_REGISTRY_REV:-334e54f0a307f16587cd17b462f6bb6d9de7
 REGISTRY_URL="https://raw.githubusercontent.com/DanielCardonaRojas/codemark-grammars/${REGISTRY_REV}"
 
 # Languages the test suite parses. Dart is still compiled in and needs nothing.
-LANGUAGES=(rust swift typescript tsx python go java c_sharp)
+LANGUAGES=(rust swift typescript tsx python go java c_sharp ruby)
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="${ROOT}/tests/grammars"

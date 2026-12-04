@@ -71,6 +71,42 @@ struct PathEntry {
     /// an "Impossible pattern" while the reverse order compiles. Emitting the
     /// name first unconditionally made every such bookmark unreachable.
     name_after_child: bool,
+    /// The node's byte range, to find it again in the tree.
+    byte_range: (usize, usize),
+    /// Constraints beyond the name that tell this node apart from look-alikes;
+    /// see [`discriminate`]. Empty for almost every query.
+    extras: Vec<Extra>,
+    /// Fields this node lacks and its look-alikes have, written `!field`.
+    negated: Vec<String>,
+    /// Child indices of the name node and of the child the path descends
+    /// into, so [`Extra`]s can be placed among them in grammar order. Only
+    /// set alongside `extras`.
+    layout: Option<(Option<usize>, Option<usize>)>,
+}
+
+/// A pattern for one child of a path entry, added to tell it apart from
+/// look-alikes: a field's leaf (`trait: (type_identifier) @d0`), a fieldless
+/// child's leaf, or a keyword token (`"get"`).
+#[derive(Debug, Clone)]
+struct Extra {
+    /// The child's index among its parent's children. Sibling patterns are an
+    /// ordered sequence, so this decides where the pattern goes.
+    index: usize,
+    /// Child pattern. Holds only grammar kinds and fields, and a numbered
+    /// placeholder (see [`placeholder`]) where each capture goes, never source
+    /// text, so naming the captures cannot rewrite what they compare against.
+    pattern: String,
+    /// `pattern` without field labels, to retry when the grammar rejects one.
+    positional: Option<String>,
+    /// The source text each capture must equal, in placeholder order.
+    texts: Vec<String>,
+    /// The capture names, one per text, assigned when the extra is kept.
+    captures: Vec<String>,
+}
+
+/// The stand-in for an [`Extra`]'s `k`th capture until it is named.
+fn placeholder(k: usize) -> String {
+    format!("{CAPTURE_PLACEHOLDER}{k}_")
 }
 
 /// One nesting level on the way down to a name, with the field it occupies.
@@ -141,19 +177,32 @@ pub fn generate_query(
     let ctx = QueryContext { source, language, profile, byte_range, root: tree.root_node(), tree };
 
     // 1. Select the tightest meaningful target node
-    let tightest = find_tightest_node(&ctx.root, ctx.source, ctx.byte_range)?;
+    let mut tightest = find_tightest_node(&ctx.root, ctx.source, ctx.byte_range)?;
+    if let Some(landmark) = attached_landmark(tightest.node, ctx.source, ctx.byte_range, profile) {
+        tightest = Tightest { node: landmark, member: None };
+    }
 
     // 2. Disambiguate and anchor. A comma-trimmed member is tried first; when
     //    it repeats a sibling, the wider node the selection covers is kept.
-    let wide = descend_into_bodies(tightest.node, ctx.source, ctx.byte_range);
-    let (node, query) = match tightest.member {
+    // A selection covering a whole body-like node (`get { ... }`) is that
+    // node: step down only into a child holding all of it. A selection inside
+    // a body still targets the statement it starts in.
+    let whole = trimmed_range(ctx.source, ctx.byte_range)
+        == (tightest.node.start_byte(), tightest.node.end_byte());
+    let wide = if whole {
+        descend_into_bodies_covering(tightest.node, ctx.source, ctx.byte_range)
+    } else {
+        descend_into_bodies(tightest.node, ctx.source, ctx.byte_range)
+    };
+    let (node, best) = match tightest.member {
         Some(member) => match disambiguate_query(member, &ctx) {
-            Ok(query) => (member, query),
-            Err(Error::AmbiguousQuery(_)) => (wide, disambiguate_query(wide, &ctx)?),
+            Ok(best) if best.is_unique() => (member, best),
+            Ok(_) | Err(Error::AmbiguousQuery(_)) => (wide, disambiguate_query(wide, &ctx)?),
             Err(e) => return Err(e),
         },
         None => (wide, disambiguate_query(wide, &ctx)?),
     };
+    let query = accept_or_explain(node, best, &ctx)?;
 
     // The query may capture an ancestor of the selection: a selected name
     // lifts to the node it names (a key to its pair). Report the node it
@@ -350,10 +399,11 @@ fn verified_scoped_query(
     let structural = || build_structural_path(target, ctx.source, ctx.profile, None, Some(scope));
     let mut candidates = Vec::new();
     match disambiguate_query_in(target, ctx, Some(scope)) {
-        Ok(query) => candidates.push(query),
-        // Several nodes in the scope look alike (`helper(1); helper(2);`
-        // when the pattern checks the callee only). Keep the selected node:
-        // resolution tells the matches apart by content hash.
+        // Possibly not unique: several nodes in the scope can look alike
+        // (`helper(1); helper(2);` when the pattern checks the callee only).
+        // Keep the selected node: resolution tells the matches apart by
+        // content hash.
+        Ok(best) => candidates.push(best.query),
         Err(Error::AmbiguousQuery(_)) => candidates.push(build_tier1_query(&structural())),
         // A query that fails to compile surfaces here as a tree-sitter error;
         // the simpler candidates below may still work.
@@ -404,6 +454,58 @@ fn scoped_result(target: Node, query: String, source: &[u8]) -> GeneratedQuery {
             .or_else(|| extract_identifier_from_node(target, source)),
         byte_range: (target.start_byte(), target.end_byte()),
     }
+}
+
+/// The declaration a selection is about when it spans that declaration and
+/// the lines attached before it: `#[cfg(unix)]` and the `fn` below it are
+/// sibling nodes in Rust, so the smallest node covering both is the enclosing
+/// file or block, and a bookmark on it would point at far more than was
+/// selected.
+///
+/// Applies when the selection ends exactly where a landmark ends and every
+/// other child it covers comes before that landmark and is an attached line
+/// ([`is_attachment`]). Any other preceding code, like a statement, keeps the
+/// selection on the enclosing node, so nothing selected is dropped.
+fn attached_landmark<'t>(
+    node: Node<'t>,
+    source: &[u8],
+    byte_range: (usize, usize),
+    profile: &Profile,
+) -> Option<Node<'t>> {
+    let (start, end) = trimmed_range(source, byte_range);
+    let mut cursor = node.walk();
+    let covered: Vec<Node> = node
+        .named_children(&mut cursor)
+        .filter(|c| c.start_byte() < end && c.end_byte() > start)
+        .collect();
+    let (last, attached) = covered.split_last()?;
+    (!attached.is_empty()
+        && last.end_byte() == end
+        && is_scope_landmark(*last, profile)
+        && attached.iter().all(|c| is_attachment(*c) && !is_landmark_kind(c.kind(), profile)))
+    .then_some(*last)
+}
+
+/// A node that annotates the declaration after it rather than doing anything
+/// itself: a comment (a tree-sitter extra), or an attribute, decorator or
+/// annotation, matched by the naming convention grammars share, as
+/// `contains("identifier")` is for names.
+fn is_attachment(node: Node) -> bool {
+    node.is_extra()
+        || ["attribute", "decorator", "annotation", "comment"]
+            .iter()
+            .any(|word| node.kind().contains(word))
+}
+
+/// `range` without surrounding whitespace.
+fn trimmed_range(source: &[u8], (mut start, mut end): (usize, usize)) -> (usize, usize) {
+    while start < end && source[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && source[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    (start, end)
 }
 
 /// Find the tightest meaningful node for a given byte range.
@@ -676,14 +778,103 @@ fn build_base_query(
         sticky_tag: get_sticky_tag(node.kind()).map(|s| s.to_string()),
         // A single-entry path nests no child, so nothing can be mis-ordered.
         name_after_child: false,
+        byte_range: (node.start_byte(), node.end_byte()),
+        extras: Vec::new(),
+        negated: Vec::new(),
+        layout: None,
     };
 
     let path = vec![entry];
     Ok(build_tier1_query(&path))
 }
 
+/// The best query [`disambiguate_query_in`] found for a target, with what it
+/// matches.
+#[derive(Debug)]
+struct Disambiguated {
+    query: String,
+    /// Every match of `query`.
+    matches: Vec<matcher::MatchResult>,
+    /// The range of the match that is the target, when one is.
+    captured: Option<(usize, usize)>,
+}
+
+impl Disambiguated {
+    fn is_unique(&self) -> bool {
+        self.matches.len() == 1 && self.captured.is_some()
+    }
+}
+
+/// Accept a disambiguated query for `target`, or explain why there is none.
+///
+/// A unique query is accepted as is. Several matches are accepted too when the
+/// target's content hash differs from every other match's: resolution picks
+/// among matches by content hash, so the bookmark still lands on the right
+/// node, though an edit to the target can lose it. Callers see this from the
+/// match count and should warn about it.
+///
+/// When the look-alikes' text is identical, nothing can tell them apart, and
+/// the error names their lines.
+fn accept_or_explain(target: Node, best: Disambiguated, ctx: &QueryContext<'_>) -> Result<String> {
+    if best.is_unique() {
+        return Ok(best.query);
+    }
+    let captured = best.captured;
+    let line = |m: &matcher::MatchResult| m.start_point.0 + 1;
+    let Some(captured) = captured else {
+        return Err(Error::AmbiguousQuery(format!(
+            "no generated query finds the selected `{}` at {} (best attempt matched {} other \
+             node{}). Try selecting a more specific range, or write the query yourself \
+             (`--query`).",
+            target.kind(),
+            lines_of(target),
+            best.matches.len(),
+            if best.matches.len() == 1 { "" } else { "s" }
+        )));
+    };
+    let hash = |text: &str| crate::engine::hash::content_hash(text);
+    let target_hash = hash(&node_text_range(captured, ctx.source));
+    let twins: Vec<_> = best
+        .matches
+        .iter()
+        .filter(|m| m.byte_range != captured && hash(&m.node_text) == target_hash)
+        .collect();
+    if twins.is_empty() {
+        tracing::debug!(
+            target: "codemark::query",
+            matches = best.matches.len(),
+            query = %best.query,
+            "no unique query; falling back on the content hash"
+        );
+        return Ok(best.query);
+    }
+    let lines: Vec<String> = twins.iter().map(|m| line(m).to_string()).collect();
+    let all: Vec<String> = best.matches.iter().map(|m| line(m).to_string()).collect();
+    Err(Error::AmbiguousQuery(format!(
+        "the selected `{}` at line {} is identical to the code at line{} {}, so no query can \
+         tell them apart (the best query matches {} nodes, at lines {}). Select a larger range \
+         that includes something unique, or write the query yourself (`--query`).",
+        target.kind(),
+        crate::query::classify::line_of(ctx.source, captured.0),
+        if lines.len() == 1 { "" } else { "s" },
+        lines.join(", "),
+        best.matches.len(),
+        all.join(", ")
+    )))
+}
+
+/// `line N` or `lines N-M` for `node`, 1-based.
+fn lines_of(node: Node) -> String {
+    let (first, last) = (node.start_position().row + 1, node.end_position().row + 1);
+    if first == last { format!("line {first}") } else { format!("lines {first}-{last}") }
+}
+
+fn node_text_range(range: (usize, usize), source: &[u8]) -> String {
+    String::from_utf8_lossy(&source[range.0..range.1]).into_owned()
+}
+
 /// Helper to ensure a query is unique and anchored by walking up parents.
-fn disambiguate_query(target_node: Node, ctx: &QueryContext<'_>) -> Result<String> {
+fn disambiguate_query(target_node: Node, ctx: &QueryContext<'_>) -> Result<Disambiguated> {
     disambiguate_query_in(target_node, ctx, None)
 }
 
@@ -692,18 +883,32 @@ fn disambiguate_query(target_node: Node, ctx: &QueryContext<'_>) -> Result<Strin
 /// With a scope the path stops below it and uniqueness is measured inside it
 /// only. The named-landmark requirement is dropped too: the scope node is
 /// the anchor, so the query needs no landmark of its own.
+///
+/// Returns the most specific query that finds the target, unique or not; the
+/// caller decides whether several matches are acceptable. A query that is
+/// unique but finds some *other* node is never returned: that would be a
+/// bookmark silently pointing at the wrong code. Errors with
+/// [`Error::AmbiguousQuery`] when no query finds the target at all.
 fn disambiguate_query_in(
     target_node: Node,
     ctx: &QueryContext<'_>,
     scope: Option<Node>,
-) -> Result<String> {
+) -> Result<Disambiguated> {
     // Scoped to this call so the memoized answers cannot outlive the grammar
     // they were measured against. See [`FieldProbe`].
     let probe = FieldProbe::new(ctx.language);
     let mut path = build_structural_path(target_node, ctx.source, ctx.profile, Some(&probe), scope);
     let search_root = scope.unwrap_or(ctx.root);
-    let count = |q: &str| -> Result<usize> {
-        Ok(matcher::run_query_in(q, search_root, ctx.source, ctx.language)?.len())
+    let run = |q: &str| -> Result<Vec<matcher::MatchResult>> {
+        matcher::run_query_in(q, search_root, ctx.source, ctx.language)
+    };
+    // The path may start at the target's parent: a selected name lifts to the
+    // node it names. That parent is the one other node that counts as found.
+    let start = path_start(target_node, ctx.source, Some(&probe));
+    let target_ranges = [target_node, start].map(|n| (n.start_byte(), n.end_byte()));
+    let attempt = |query: String, matches: Vec<matcher::MatchResult>| {
+        let captured = matches.iter().map(|m| m.byte_range).find(|r| target_ranges.contains(r));
+        Disambiguated { query, matches, captured }
     };
 
     if path.is_empty() {
@@ -712,13 +917,10 @@ fn disambiguate_query_in(
             .map(|info| info.text)
             .or_else(|| extract_identifier_from_node(target_node, ctx.source));
         let semantic_info = extract_semantic_info(target_node, ctx.source);
-        return build_base_query(
-            target_node,
-            name.as_deref(),
-            semantic_info,
-            ctx.source,
-            ctx.profile,
-        );
+        let query =
+            build_base_query(target_node, name.as_deref(), semantic_info, ctx.source, ctx.profile)?;
+        let matches = run(&query)?;
+        return Ok(attempt(query, matches));
     }
 
     // First, clear all names in the path to start with a pure structural query
@@ -753,8 +955,9 @@ fn disambiguate_query_in(
     };
 
     let query = build_tier1_query(&current_path);
-    if count(&query)? == 1 && (scope.is_some() || has_named_landmark(&current_path) || depth == 1) {
-        return Ok(query);
+    let first = attempt(query.clone(), run(&query)?);
+    if first.is_unique() && (scope.is_some() || has_named_landmark(&current_path) || depth == 1) {
+        return Ok(first);
     }
 
     // 2. Progressively add names to landmarks from target upwards
@@ -762,41 +965,514 @@ fn disambiguate_query_in(
         if path[i].is_landmark {
             current_path[i].name_info = names[i].clone();
             let query = build_tier1_query(&current_path);
-            if count(&query)? == 1 {
-                return Ok(query);
+            let found = attempt(query.clone(), run(&query)?);
+            if found.is_unique() {
+                return Ok(found);
             }
         }
     }
 
-    // 3. If still not unique, add all names
+    // 3. If still not unique, add all names. Names only ever narrow a
+    //    pattern, so this is the most specific candidate yet.
     for i in (0..depth - 1).rev() {
         current_path[i].name_info = names[i].clone();
     }
     let query = build_tier1_query(&current_path);
-    let match_count = count(&query)?;
-    if match_count == 1 {
-        return Ok(query);
+    let mut named = attempt(query.clone(), run(&query)?);
+    if named.is_unique() {
+        return Ok(named);
     }
 
-    // 4. Final resort: try unnamed path (only if naming the target didn't work and we reach the root)
+    // 3b. Names are not enough: look for what else tells the target apart.
+    if named.captured.is_some() {
+        named = discriminate(&mut current_path, &names, named, ctx, &probe, &|q| {
+            Ok(attempt(q.to_string(), run(q)?))
+        });
+        if named.is_unique() {
+            return Ok(named);
+        }
+    }
+
+    // 4. The unnamed path. It can only match more than the named one, so it
+    //    is tried for the case where a name stops the target matching at all.
     let query = build_tier1_query(&path);
-    if count(&query)? == 1 {
-        return Ok(query);
+    let unnamed = attempt(query.clone(), run(&query)?);
+    if unnamed.is_unique() {
+        return Ok(unnamed);
     }
 
-    // If still not unique, use the base_query if it was unique,
-    // otherwise return the best we could do (which might still be ambiguous)
-    let final_query = build_tier1_query(&path);
-    let final_count = count(&final_query)?;
+    // Keep the best attempt: the fewest matches that still include the
+    // target. The caller decides whether several matches are acceptable.
+    if named.captured.is_some() {
+        return Ok(named);
+    }
+    if unnamed.captured.is_some() {
+        return Ok(unnamed);
+    }
+    Err(Error::AmbiguousQuery(format!(
+        "no generated query finds the selected `{}` at {} (the most specific query \
+             matched {} other node{}). Try selecting a more specific range, or write the query \
+             yourself (`--query`).",
+        target_node.kind(),
+        lines_of(target_node),
+        named.matches.len(),
+        if named.matches.len() == 1 { "" } else { "s" }
+    )))
+}
 
-    if final_count != 1 {
-        return Err(Error::AmbiguousQuery(format!(
-            "Generated query matched {} nodes, expected 1. Try selecting a more specific range.",
-            final_count
-        )));
+/// Stands in for a discriminator's capture name until [`discriminate`] keeps
+/// it and numbers it.
+const CAPTURE_PLACEHOLDER: &str = "__discriminator__";
+
+/// How many candidate constraints [`discriminate`] may try per target. Each
+/// try runs a query over the whole file.
+const MAX_DISCRIMINATOR_TRIES: usize = 64;
+
+/// A candidate constraint for one path entry.
+enum Discriminator {
+    /// A child pattern, with the `(child key, text)` pairs it asserts (see
+    /// [`child_key`]).
+    Extra(Extra, Vec<(String, String)>),
+    Negated(String),
+}
+
+/// What a look-alike has that a [`Discriminator`] could test for: the fields
+/// it fills and the token texts of its signature (children other than
+/// bodies, like [`discriminators_for`] reads them).
+struct Signature {
+    fields: Vec<&'static str>,
+    /// `(child key, token text)` pairs.
+    texts: std::collections::HashSet<(String, String)>,
+}
+
+impl Signature {
+    fn of(node: Node, source: &[u8]) -> Self {
+        let mut fields = Vec::new();
+        let mut texts = std::collections::HashSet::new();
+        let mut cursor = node.walk();
+        for (index, child) in node.children(&mut cursor).enumerate() {
+            let field = u32::try_from(index).ok().and_then(|i| node.field_name_for_child(i));
+            fields.extend(field);
+            let key = child_key(child, field);
+            if !child.is_named() {
+                texts.insert((key, node_text(child, source)));
+            } else if !is_body_node(child.kind()) && field != Some("body") {
+                texts.extend(
+                    named_leaves(child, 64)
+                        .into_iter()
+                        .map(|l| (key.clone(), node_text(l, source))),
+                );
+            }
+        }
+        Signature { fields, texts }
     }
 
-    Ok(final_query)
+    /// Whether this look-alike satisfies `candidate` too, so it can't be what
+    /// tells the target apart from it.
+    fn has(&self, candidate: &Discriminator) -> bool {
+        match candidate {
+            Discriminator::Extra(_, texts) => texts.iter().all(|t| self.texts.contains(t)),
+            Discriminator::Negated(field) => !self.fields.contains(&field.as_str()),
+        }
+    }
+}
+
+/// Which child a discriminator tests: its field, else its kind. A parameter
+/// typed `String` must not be mistaken for a return type `String`.
+fn child_key(child: Node, field: Option<&str>) -> String {
+    match field {
+        Some(field) => format!("{field}:"),
+        None if child.is_named() => child.kind().to_string(),
+        None => String::new(),
+    }
+}
+
+/// How many parent steps lead from `node` up to `ancestor`.
+fn ancestor_distance(node: Node, ancestor: Node) -> usize {
+    let mut steps = 0;
+    let mut n = node;
+    while n.id() != ancestor.id() {
+        match n.parent() {
+            Some(parent) => n = parent,
+            None => break,
+        }
+        steps += 1;
+    }
+    steps
+}
+
+/// The ancestor of look-alike `node` that corresponds to a path entry of
+/// `kind` `steps` above the target. Wrappers can shift it by a level or two.
+fn counterpart<'t>(node: Node<'t>, steps: usize, kind: &str) -> Option<Node<'t>> {
+    let mut n = node;
+    for _ in 0..steps {
+        n = n.parent()?;
+    }
+    for _ in 0..3 {
+        if n.kind() == kind {
+            return Some(n);
+        }
+        n = n.parent()?;
+    }
+    None
+}
+
+/// Narrow `path` with constraints beyond names until it matches only the
+/// target, keeping each constraint that removes look-alikes.
+///
+/// Names leave look-alikes when the difference lives elsewhere: the `trait` of
+/// an `impl` block, a Go receiver's type, an overload's parameter types, a
+/// `get` keyword, a Swift extension's conformance. None of that is special-
+/// cased here. The candidates come from the actual nodes on the path, read
+/// through the grammar's own fields ([`discriminators_for`]), and each is kept
+/// only if running the query shows it helps. That keeps the code grammar-blind
+/// and the query as short as the difference allows.
+///
+/// Landmark entries (declarations) are tried first, from the target upward,
+/// then the rest. A difference in a declaration's signature (a parameter
+/// type, a trait) survives edits; one in a statement's contents (a literal)
+/// breaks when that statement is edited, so a statement inside one of two
+/// overloads is told apart by the overload, not by its own text.
+fn discriminate(
+    path: &mut [PathEntry],
+    names: &[Option<NameInfo>],
+    mut best: Disambiguated,
+    ctx: &QueryContext<'_>,
+    probe: &FieldProbe<'_>,
+    try_query: &dyn Fn(&str) -> Result<Disambiguated>,
+) -> Disambiguated {
+    let mut tries = 0;
+    // Captures are numbered only as constraints are kept, so the query does
+    // not depend on how many candidates were tried before them.
+    let mut kept = 0;
+    let Some(last) = path.last() else { return best };
+    let Some(target) = node_at(ctx.root, last.byte_range, &last.node_type) else { return best };
+    // The other nodes the query matches. A candidate is worth trying only if
+    // it is absent from at least one of them, which is checked against the
+    // tree before paying for a query compile.
+    let lookalikes: Vec<Node> = best
+        .matches
+        .iter()
+        .filter(|m| Some(m.byte_range) != best.captured)
+        .filter_map(|m| node_at(ctx.root, m.byte_range, &last.node_type))
+        .collect();
+
+    let order: Vec<usize> = (0..path.len())
+        .rev()
+        .filter(|&i| path[i].is_landmark)
+        .chain((0..path.len()).rev().filter(|&i| !path[i].is_landmark))
+        .collect();
+    for i in order {
+        if is_body_node(&path[i].node_type) {
+            continue;
+        }
+        let Some(node) = node_at(ctx.root, path[i].byte_range, &path[i].node_type) else {
+            continue;
+        };
+        // Each look-alike's node at this level: as far above it as `node` is
+        // above the target.
+        let steps = ancestor_distance(target, node);
+        let counterparts: Vec<Signature> = lookalikes
+            .iter()
+            .filter_map(|l| counterpart(*l, steps, node.kind()))
+            .map(|c| Signature::of(c, ctx.source))
+            .collect();
+        if counterparts.is_empty() {
+            continue;
+        }
+        // The direct child of `node` the path descends through.
+        let child_on_path = path.get(i + 1).and_then(|next| {
+            let mut n = node_at(ctx.root, next.byte_range, &next.node_type)?;
+            while n.parent()?.id() != node.id() {
+                n = n.parent()?;
+            }
+            Some(n)
+        });
+        let name_node = names[i]
+            .as_ref()
+            .filter(|_| path[i].name_info.is_some())
+            .and_then(|info| locate_name_node(node, info, Some(probe)));
+        let skip: Vec<usize> =
+            [child_on_path, name_node].into_iter().flatten().map(|n| n.id()).collect();
+
+        let lookalike_fields: Vec<&'static str> =
+            counterparts.iter().flat_map(|sig| sig.fields.iter().copied()).collect();
+        let candidates = discriminators_for(node, &skip, &lookalike_fields, ctx.source, probe)
+            .into_iter()
+            .filter(|c| {
+                // A combined candidate is ordered and the signature check is
+                // not (`Trait<u8, u16>` and `Trait<u16, u8>` hold the same
+                // texts), so only running it can tell.
+                matches!(c, Discriminator::Extra(_, texts) if texts.len() > 1)
+                    || counterparts.iter().any(|sig| !sig.has(c))
+            });
+        for candidate in candidates {
+            if tries == MAX_DISCRIMINATOR_TRIES {
+                return best;
+            }
+            tries += 1;
+            let mut trial = path.to_vec();
+            let entry = &mut trial[i];
+            entry.layout.get_or_insert_with(|| {
+                (
+                    name_node.map(|n| child_index(node, n)),
+                    child_on_path.map(|n| child_index(node, n)),
+                )
+            });
+            match candidate {
+                Discriminator::Extra(mut extra, _) => {
+                    extra.captures =
+                        (0..extra.texts.len()).map(|k| format!("d{}", kept + k)).collect();
+                    for (k, name) in extra.captures.iter().enumerate() {
+                        let at = format!("@{}", placeholder(k));
+                        let named = format!("@{name}");
+                        extra.pattern = extra.pattern.replace(&at, &named);
+                        extra.positional =
+                            extra.positional.as_deref().map(|p| p.replace(&at, &named));
+                    }
+                    // A child is one pattern: a combined candidate replaces
+                    // a single-leaf one kept on the same child, since two
+                    // patterns would ask for two such children.
+                    entry.extras.retain(|e| e.index != extra.index);
+                    entry.extras.push(extra);
+                }
+                Discriminator::Negated(field) => entry.negated.push(field),
+            }
+            let query = build_tier1_query(&trial);
+            // A candidate the grammar rejects is simply not used.
+            let found = match try_query(&query) {
+                Ok(found) => found,
+                // The compiler can reject a field for one child kind while
+                // accepting it for another (Swift's `parameter` names its type
+                // `name:`, yet `(parameter name: (user_type))` is impossible).
+                // Retry without field labels; a candidate still rejected is
+                // simply not used.
+                Err(_) => {
+                    // The retry is a query run too, so it spends a try.
+                    if tries == MAX_DISCRIMINATOR_TRIES {
+                        return best;
+                    }
+                    tries += 1;
+                    let Some(extra) = trial[i].extras.last_mut() else { continue };
+                    let Some(positional) = extra.positional.take() else { continue };
+                    extra.pattern = positional;
+                    match try_query(&build_tier1_query(&trial)) {
+                        Ok(found) => found,
+                        Err(_) => continue,
+                    }
+                }
+            };
+            if found.captured.is_some() && found.matches.len() < best.matches.len() {
+                tracing::debug!(
+                    target: "codemark::query",
+                    entry = %trial[i].node_type,
+                    matches = found.matches.len(),
+                    "discriminator narrows the query"
+                );
+                kept += trial[i].extras.last().map_or(0, |e| e.captures.len());
+                path.clone_from_slice(&trial);
+                best = found;
+                if best.is_unique() {
+                    return best;
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Constraints that could tell `node` apart from nodes shaped like it, in
+/// child order: a leaf of each small child (through its field when it has
+/// one), each keyword token, then each field a look-alike fills but this
+/// node lacks.
+///
+/// `skip` holds children already constrained: the name, and the child the
+/// path descends through. Bodies are skipped too: a discriminator should come
+/// from a declaration's signature, which edits to its body leave alone.
+fn discriminators_for(
+    node: Node,
+    skip: &[usize],
+    lookalike_fields: &[&'static str],
+    source: &[u8],
+    probe: &FieldProbe<'_>,
+) -> Vec<Discriminator> {
+    const MAX_LEAVES_PER_CHILD: usize = 6;
+    const MAX_CHILD_BYTES: usize = 160;
+    const MAX_LEAF_BYTES: usize = 80;
+
+    let mut out = Vec::new();
+    let mut cursor = node.walk();
+    let children: Vec<Node> = node.children(&mut cursor).collect();
+    let mut present_fields = Vec::new();
+    for (index, child) in children.iter().enumerate() {
+        let field = u32::try_from(index).ok().and_then(|i| node.field_name_for_child(i));
+        if let Some(field) = field {
+            present_fields.push(field);
+        }
+        if skip.contains(&child.id()) {
+            continue;
+        }
+        let text = node_text(*child, source);
+        if !child.is_named() {
+            // A keyword (`get`, `static`), not punctuation.
+            if text.len() >= 2 && text.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_') {
+                out.push(Discriminator::Extra(
+                    Extra {
+                        index,
+                        pattern: format!("\"{}\"", escape_query_text(&text)),
+                        positional: None,
+                        texts: Vec::new(),
+                        captures: Vec::new(),
+                    },
+                    vec![(String::new(), text)],
+                ));
+            }
+            continue;
+        }
+        if is_body_node(child.kind())
+            || field == Some("body")
+            || (text.contains('\n') && text.len() > MAX_CHILD_BYTES)
+        {
+            continue;
+        }
+        let raw_field = field;
+        let field = field.filter(|f| probe.field_is_queryable(node.kind(), f));
+        // A leaf under a `name` field is usually a local (a parameter's or
+        // receiver's variable name), so it goes last: types and argument
+        // labels are the signature and survive a rename.
+        let mut leaves = named_leaves(*child, MAX_LEAVES_PER_CHILD);
+        leaves.sort_by_key(|leaf| {
+            leaf.parent().and_then(|p| own_field(p, *leaf)) == Some("name")
+                && leaf.id() != child.id()
+        });
+        let leaves: Vec<Node> = leaves
+            .into_iter()
+            .filter(|leaf| {
+                let text = node_text(*leaf, source);
+                !text.is_empty() && !text.contains('\n') && text.len() <= MAX_LEAF_BYTES
+            })
+            .collect();
+        let key = child_key(*child, raw_field);
+        let candidate = |chosen: &[Node]| {
+            let render = |positional: bool| {
+                let subtree = leaf_subtree(*child, chosen, probe, positional);
+                match field {
+                    Some(f) if !positional => format!("{f}: {subtree}"),
+                    _ => subtree,
+                }
+            };
+            let (pattern, positional) = (render(false), render(true));
+            let texts: Vec<String> = chosen.iter().map(|l| node_text(*l, source)).collect();
+            Discriminator::Extra(
+                Extra {
+                    index,
+                    positional: (positional != pattern).then_some(positional),
+                    pattern,
+                    captures: Vec::new(),
+                    texts: texts.clone(),
+                },
+                texts.into_iter().map(|t| (key.clone(), t)).collect(),
+            )
+        };
+        for leaf in &leaves {
+            out.push(candidate(std::slice::from_ref(leaf)));
+        }
+        // All of them at once, for look-alikes that differ in two places of
+        // one child (`Trait<u8, u16>` vs `Trait<u8, u32>` vs `Trait<u64, u16>`):
+        // each single leaf leaves a look-alike, and two single-leaf patterns
+        // would ask for two such children.
+        if leaves.len() > 1 {
+            let mut in_order = leaves.clone();
+            in_order.sort_by_key(|l| l.start_byte());
+            out.push(candidate(&in_order));
+        }
+    }
+
+    // Fields a look-alike fills and this node lacks: `!trait` tells an
+    // inherent `impl` from the trait impls of the same type.
+    for field in lookalike_fields {
+        if !present_fields.contains(field)
+            && !out.iter().any(|d| matches!(d, Discriminator::Negated(f) if f == field))
+            && probe.field_is_queryable(node.kind(), field)
+        {
+            out.push(Discriminator::Negated((*field).to_string()));
+        }
+    }
+    out
+}
+
+/// `node`'s pattern constrained down to each of `leaves` (its descendants,
+/// or itself), each leaf captured as [`placeholder`] `k` in `leaves` order.
+/// Branches are kept in child order and, unless `positional`, labelled with
+/// the field each hop fills.
+fn leaf_subtree(node: Node, leaves: &[Node], probe: &FieldProbe<'_>, positional: bool) -> String {
+    if let Some(k) = leaves.iter().position(|l| l.id() == node.id()) {
+        return format!("({}) @{}", node.kind(), placeholder(k));
+    }
+    let contains = |n: Node| {
+        leaves.iter().any(|l| l.start_byte() >= n.start_byte() && l.end_byte() <= n.end_byte())
+    };
+    let mut cursor = node.walk();
+    let parts: Vec<String> = node
+        .named_children(&mut cursor)
+        .filter(|c| contains(*c))
+        .map(|c| {
+            let inner = leaf_subtree(c, leaves, probe, positional);
+            match own_field(node, c)
+                .filter(|f| !positional && probe.field_is_queryable(node.kind(), f))
+            {
+                Some(f) => format!("{f}: {inner}"),
+                None => inner,
+            }
+        })
+        .collect();
+    format!("({} {})", node.kind(), parts.join(" "))
+}
+
+/// Up to `limit` named nodes without named children under `node` (itself,
+/// when it has none), in document order.
+fn named_leaves(node: Node, limit: usize) -> Vec<Node> {
+    let mut out = Vec::new();
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if out.len() == limit {
+            break;
+        }
+        if n.named_child_count() == 0 {
+            out.push(n);
+            continue;
+        }
+        let mut cursor = n.walk();
+        let children: Vec<Node> = n.named_children(&mut cursor).collect();
+        stack.extend(children.into_iter().rev());
+    }
+    out
+}
+
+/// The field `child` fills in `parent`, if any.
+fn own_field<'a>(parent: Node<'a>, child: Node) -> Option<&'static str> {
+    let index = child_index(parent, child);
+    u32::try_from(index).ok().and_then(|i| parent.field_name_for_child(i))
+}
+
+/// `child`'s index among all of `parent`'s children.
+fn child_index(parent: Node, child: Node) -> usize {
+    let mut cursor = parent.walk();
+    parent.children(&mut cursor).position(|c| c.id() == child.id()).unwrap_or(usize::MAX)
+}
+
+/// The node of `kind` spanning exactly `range`.
+fn node_at<'t>(root: Node<'t>, range: (usize, usize), kind: &str) -> Option<Node<'t>> {
+    let mut node = root.descendant_for_byte_range(range.0, range.1)?;
+    loop {
+        if (node.start_byte(), node.end_byte()) != range {
+            return None;
+        }
+        if node.kind() == kind {
+            return Some(node);
+        }
+        node = node.parent()?;
+    }
 }
 
 /// Given a specific AST node, generate a tree-sitter query for it.
@@ -834,46 +1510,30 @@ fn build_structural_path(
         );
     }
     let mut path = Vec::new();
-    let mut current = target;
-
-    // Special case: if the target is a leaf node (like an identifier) and its
-    // parent names it, start the path from the parent to avoid "Impossible
-    // pattern" errors where the query expects two different children for the
-    // same node.
-    //
-    // Asks the extractor which child it would name rather than looking only at
-    // a `name` field: Rust's `impl_item` names itself through `type`, so
-    // bookmarking the `Claims` in `impl Claims` produced
-    // `(impl_item type: (type_identifier) @n ((type_identifier) @target ...))`
-    // — the same single child demanded twice.
-    if let Some(parent) = current.parent()
-        && let Some(info) = extract_name_info(parent, source)
-        // Only a *field-named* child is a true duplicate. A recovered name
-        // (`field: None`) renders as `(intermediate (identifier) @n)`, which
-        // reaches a level deeper than the lifted node would, so lifting there
-        // discards the predicate rather than de-duplicating it.
-        //
-        // A field-named name with inner hops is still that one field child:
-        // a pair's `key: (string (string_fragment) @n)` *is* the key string.
-        // Not lifting there made the path ask for two string children, and
-        // `@target` slid onto the value.
-        && info.field.is_some()
-        && let Some(name_node) = locate_name_node(parent, &info, probe)
-        && name_node.id() == current.id()
-    {
-        current = parent;
-    }
+    let mut current = path_start(target, source, probe);
 
     let mut is_first = true;
     // The node the previous iteration emitted, i.e. the child this entry will
     // nest in the query. `None` for the target itself, which has no child.
     let mut child_on_path: Option<Node> = None;
     loop {
-        // Skip wrapper nodes that don't have structural meaning for queries
-        if !is_wrapper_node(current.kind()) {
+        // A wrapper (`decorated_definition`, `export_statement`) is skipped
+        // when nothing encloses it in the query: the pattern below it then
+        // matches at any depth. Under an enclosing pattern it must stay, or
+        // `(block (function_definition))` asks for a direct child the tree
+        // never has, and a decorated method can't be found at all. It stays
+        // when it is the target too, rather than capturing its parent.
+        let wrapper = is_wrapper_node(current.kind());
+        let enclosed = current.parent().is_some_and(|parent| {
+            !is_root_node(parent.kind()) && !stop_at.is_some_and(|stop| stop.id() == parent.id())
+        }) && !stop_at.is_some_and(|stop| stop.id() == current.id());
+        if !wrapper || is_first || enclosed {
             let is_target_node = is_first;
             is_first = false;
-            let mut name_info = if is_body_node(current.kind()) {
+            // A wrapper on the way to the target is named by that target's
+            // own entry; naming it here too would demand its one inner
+            // declaration twice.
+            let mut name_info = if is_body_node(current.kind()) || (wrapper && !is_target_node) {
                 None
             } else {
                 // The target is on the path below `current`, so any
@@ -916,6 +1576,10 @@ fn build_structural_path(
                 is_landmark: is_landmark_kind(current.kind(), profile)
                     && !is_local_declaration(current),
                 sticky_tag: get_sticky_tag(current.kind()).map(|s| s.to_string()),
+                byte_range: (current.start_byte(), current.end_byte()),
+                extras: Vec::new(),
+                negated: Vec::new(),
+                layout: None,
             };
             child_on_path = Some(current);
             if std::env::var("CODEMARK_DEBUG_QUERY").is_ok() {
@@ -945,6 +1609,38 @@ fn build_structural_path(
 
     path.reverse(); // outermost first
     path
+}
+
+/// The node a structural path for `target` captures: `target`, or its parent
+/// when `target` is the name that parent is known by.
+///
+/// Starting from the parent avoids "Impossible pattern" errors where the query
+/// expects two different children for the same node.
+///
+/// Asks the extractor which child it would name rather than looking only at
+/// a `name` field: Rust's `impl_item` names itself through `type`, so
+/// bookmarking the `Claims` in `impl Claims` produced
+/// `(impl_item type: (type_identifier) @n ((type_identifier) @target ...))`
+/// — the same single child demanded twice.
+fn path_start<'t>(target: Node<'t>, source: &[u8], probe: Option<&FieldProbe<'_>>) -> Node<'t> {
+    if let Some(parent) = target.parent()
+        && let Some(info) = extract_name_info(parent, source)
+        // Only a *field-named* child is a true duplicate. A recovered name
+        // (`field: None`) renders as `(intermediate (identifier) @n)`, which
+        // reaches a level deeper than the lifted node would, so lifting there
+        // discards the predicate rather than de-duplicating it.
+        //
+        // A field-named name with inner hops is still that one field child:
+        // a pair's `key: (string (string_fragment) @n)` *is* the key string.
+        // Not lifting there made the path ask for two string children, and
+        // `@target` slid onto the value.
+        && info.field.is_some()
+        && let Some(name_node) = locate_name_node(parent, &info, probe)
+        && name_node.id() == target.id()
+    {
+        return parent;
+    }
+    target
 }
 
 /// Does `node`'s name node come after the child the path descends into?
@@ -1693,12 +2389,18 @@ fn build_tier1_query(path: &[PathEntry]) -> String {
             }
         }
 
+        let has_extras = !entry.extras.is_empty() || !entry.negated.is_empty();
         if is_target {
-            // No nested child, so there is nothing for the name to be ordered
-            // against.
-            s.push_str(&name_pattern);
-            // Add inner predicate and close inner node
-            s.push_str(&inner_predicate);
+            if has_extras {
+                s.push_str(&ordered_children(entry, &pad, &name_pattern, None));
+                s.push_str(&inner_predicate);
+                s.push_str(&extra_predicates(entry, &pad));
+            } else {
+                // No nested child, so there is nothing for the name to be
+                // ordered against.
+                s.push_str(&name_pattern);
+                s.push_str(&inner_predicate);
+            }
             s.push(')');
 
             // Add name capture if it was on the node itself. Reuses the
@@ -1730,7 +2432,11 @@ fn build_tier1_query(path: &[PathEntry]) -> String {
             // Predicates are position-independent, so they stay where they were
             // to avoid churning the text of every already-stored query.
             let child_str = build_node(path, idx + 1, depth, indent + 1, counter);
-            if entry.name_after_child {
+            if has_extras {
+                s.push_str(&ordered_children(entry, &pad, &name_pattern, Some(&child_str)));
+                s.push_str(&inner_predicate);
+                s.push_str(&extra_predicates(entry, &pad));
+            } else if entry.name_after_child {
                 s.push('\n');
                 s.push_str(&child_str);
                 s.push_str(&name_pattern);
@@ -1770,6 +2476,45 @@ fn build_tier1_query(path: &[PathEntry]) -> String {
     }
 
     build_node(path, 0, depth, 0, &mut capture_counter)
+}
+
+/// The child patterns of an entry with [`Extra`]s, in the order the grammar
+/// emits the children: sibling patterns are an ordered sequence, so the name,
+/// the extras and the nested path child must follow child order. Negated
+/// fields are not children and go first.
+fn ordered_children(
+    entry: &PathEntry,
+    pad: &str,
+    name_pattern: &str,
+    child: Option<&str>,
+) -> String {
+    let (name_index, child_index) = entry.layout.unwrap_or((None, None));
+    let mut parts: Vec<(usize, String)> = Vec::new();
+    if !name_pattern.is_empty() {
+        let fallback = if entry.name_after_child { usize::MAX } else { 0 };
+        parts.push((name_index.unwrap_or(fallback), name_pattern.to_string()));
+    }
+    if let Some(child) = child {
+        parts.push((child_index.unwrap_or(usize::MAX), format!("\n{child}")));
+    }
+    for extra in &entry.extras {
+        parts.push((extra.index, format!("\n{pad}  {}", extra.pattern)));
+    }
+    parts.sort_by_key(|(index, _)| *index);
+    let mut s: String = entry.negated.iter().map(|f| format!("\n{pad}  !{f}")).collect();
+    s.extend(parts.into_iter().map(|(_, part)| part));
+    s
+}
+
+fn extra_predicates(entry: &PathEntry, pad: &str) -> String {
+    entry
+        .extras
+        .iter()
+        .flat_map(|e| e.captures.iter().zip(&e.texts))
+        .map(|(capture, text)| {
+            format!("\n{pad}  (#eq? @{capture} \"{}\")", escape_query_text(text))
+        })
+        .collect()
 }
 
 fn escape_query_text(text: &str) -> String {
@@ -2125,6 +2870,113 @@ mod tests {
         let matches = matcher::run_query(&result.query, &tree, source.as_bytes(), &lang).unwrap();
         // Should match at least 1 (may match trait decl too if query isn't precise enough)
         assert!(!matches.is_empty(), "query:\n{}", result.query);
+    }
+
+    /// A selection spanning a statement and the function after it keeps
+    /// both: only attached lines (attributes, comments) fold into the
+    /// declaration they precede.
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn statement_before_a_declaration_is_not_dropped() {
+        let cm_lang = crate::testing::grammar("python");
+        let mut parser = Parser::new(cm_lang.clone()).unwrap();
+        let profile = cm_lang.profile();
+
+        let source = "print(\"setup\")\ndef hello():\n    pass\n";
+        let tree = parser.parse(source.as_bytes()).unwrap();
+        let range = (0, source.trim_end().len());
+        assert!(attached_landmark(tree.root_node(), source.as_bytes(), range, profile).is_none());
+
+        let source = "# greets\ndef hello():\n    pass\n";
+        let tree = parser.parse(source.as_bytes()).unwrap();
+        let range = (0, source.trim_end().len());
+        let landmark = attached_landmark(tree.root_node(), source.as_bytes(), range, profile)
+            .expect("a comment is an attached line");
+        assert_eq!(landmark.kind(), "function_definition");
+    }
+
+    /// Each occurrence of `needle` in `source` gets a Rust query
+    /// that matches it and nothing else.
+    fn assert_each_unique(source: &str, needle: &str) -> Vec<String> {
+        let cm_lang = crate::testing::grammar("rust");
+        let mut parser = Parser::new(cm_lang.clone()).unwrap();
+        let tree = parser.parse(source.as_bytes()).unwrap();
+        let lang = cm_lang.tree_sitter_language();
+        let mut queries = Vec::new();
+        for (nth, (start, _)) in source.match_indices(needle).enumerate() {
+            let range = (start, start + needle.len());
+            let result = generate_query(&tree, source.as_bytes(), range, &lang, cm_lang.profile())
+                .unwrap_or_else(|e| panic!("occurrence #{nth}: {e}"));
+            let matches =
+                matcher::run_query(&result.query, &tree, source.as_bytes(), &lang).unwrap();
+            assert_eq!(matches.len(), 1, "occurrence #{nth} is not unique:\n{}", result.query);
+            assert_eq!(matches[0].byte_range, range, "occurrence #{nth} found elsewhere");
+            queries.push(result.query);
+        }
+        queries
+    }
+
+    /// Naming a capture must not touch the source text it compares against,
+    /// even when that text looks like the capture placeholder.
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn a_discriminator_text_is_never_rewritten() {
+        let source = "struct W;\n\
+                      impl __discriminator__0_ for W {\n    fn render(&self) {}\n}\n\
+                      impl Other for W {\n    fn render(&self) {}\n}\n";
+        let queries = assert_each_unique(source, "fn render(&self) {}");
+        assert!(queries[0].contains("\"__discriminator__0_\""), "{}", queries[0]);
+    }
+
+    /// Look-alikes that differ in two places of one child need both in one
+    /// pattern: two patterns would ask for two `trait` children.
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn two_differences_in_one_child_are_combined() {
+        let source = "struct Foo;\n\
+                      impl Trait<u8, u16> for Foo {\n    fn run(&self) {}\n}\n\
+                      impl Trait<u8, u32> for Foo {\n    fn run(&self) {}\n}\n\
+                      impl Trait<u64, u16> for Foo {\n    fn run(&self) {}\n}\n";
+        assert_each_unique(source, "fn run(&self) {}");
+    }
+
+    /// The same texts in another order are still a difference: the combined
+    /// pattern is ordered, even though look-alike filtering is not.
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn reordered_differences_in_one_child_are_told_apart() {
+        let source = "struct Foo;\n\
+                      impl Trait<u8, u16> for Foo {\n    fn run(&self) {}\n}\n\
+                      impl Trait<u16, u8> for Foo {\n    fn run(&self) {}\n}\n";
+        assert_each_unique(source, "fn run(&self) {}");
+    }
+
+    /// #350: the same method in `impl T`, `impl A for T` and `impl B for T`
+    /// differs only in the impl's `trait` field. Each gets a query unique to
+    /// it: `!trait` for the inherent impl, `trait: ...` for the others.
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn rust_same_method_in_inherent_and_trait_impls() {
+        let source = "struct W;\n\
+                      impl W {\n    fn render(&self) {}\n}\n\
+                      impl A for W {\n    fn render(&self) {}\n}\n\
+                      impl B for W {\n    fn render(&self) {}\n}\n";
+        let cm_lang = crate::testing::grammar("rust");
+        let mut parser = Parser::new(cm_lang.clone()).unwrap();
+        let tree = parser.parse(source.as_bytes()).unwrap();
+        let lang = cm_lang.tree_sitter_language();
+
+        for (nth, (start, _)) in source.match_indices("fn render(&self) {}").enumerate() {
+            let range = (start, start + "fn render(&self) {}".len());
+            let result =
+                generate_query(&tree, source.as_bytes(), range, &lang, cm_lang.profile()).unwrap();
+            let matches =
+                matcher::run_query(&result.query, &tree, source.as_bytes(), &lang).unwrap();
+            assert_eq!(matches.len(), 1, "render #{nth} is not unique:\n{}", result.query);
+            assert_eq!(matches[0].byte_range, range, "render #{nth} found elsewhere");
+            let expected = ["!trait", "\"A\"", "\"B\""][nth];
+            assert!(result.query.contains(expected), "render #{nth}:\n{}", result.query);
+        }
     }
 
     #[tokio::test]

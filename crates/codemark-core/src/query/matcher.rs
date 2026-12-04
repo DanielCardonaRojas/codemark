@@ -53,6 +53,11 @@ pub fn run_query_in(
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&query, scope, source);
     let mut results = Vec::new();
+    // One result per target node. A pattern can match the same node several
+    // ways (a constraint on a child that occurs twice, like either `var_spec`
+    // of a Go `var ( ... )` block), and counting each way as a match made a
+    // unique query look ambiguous and two matches of one node look like twins.
+    let mut seen = std::collections::HashSet::new();
 
     while let Some(m) = matches.next() {
         let mut target_node = None;
@@ -74,6 +79,9 @@ pub fn run_query_in(
             // A pattern rooted inside `scope` can still capture outside it
             // only through anchors; keep the contract strict regardless.
             if node.start_byte() < scope.start_byte() || node.end_byte() > scope.end_byte() {
+                continue;
+            }
+            if !seen.insert(node.id()) {
                 continue;
             }
             let text = std::str::from_utf8(&source[node.byte_range()]).unwrap_or("").to_string();
@@ -115,6 +123,20 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(results[0].node_text.contains("hello"));
         assert!(results[1].node_text.contains("world"));
+    }
+
+    /// A node a pattern matches in two ways is one result: `(_ (x))` matches
+    /// a parent once per `x` child.
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn a_node_matched_two_ways_is_one_result() {
+        let lang = crate::testing::grammar("go");
+        let mut parser = Parser::new(lang.clone()).unwrap();
+        let source = b"package p\n\nvar (\n\ta = 1\n\tb = 2\n)\n";
+        let tree = parser.parse(source).unwrap();
+        let query = "(var_declaration (var_spec_list (var_spec))) @target";
+        let results = run_query(query, &tree, source, &lang.tree_sitter_language()).unwrap();
+        assert_eq!(results.len(), 1);
     }
 
     #[test]

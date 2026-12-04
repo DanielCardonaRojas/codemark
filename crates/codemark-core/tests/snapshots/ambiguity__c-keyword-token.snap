@@ -1,0 +1,65 @@
+---
+source: crates/codemark-core/tests/ambiguity.rs
+expression: text
+---
+== typescript.ts:2-4 unique -- `get value()`
+(class_declaration
+  name: (type_identifier) @name0 @sticky.class
+  (#eq? @name0 "Box")
+  (class_body
+    (method_definition
+      "get"
+      name: (property_identifier) @fn_name @sticky.method
+      (#eq? @fn_name "value")) @target))
+
+== typescript.ts:6-8 unique -- `set value(v)`
+(class_declaration
+  name: (type_identifier) @name0 @sticky.class
+  (#eq? @name0 "Box")
+  (class_body
+    (method_definition
+      "set"
+      name: (property_identifier) @fn_name @sticky.method
+      (#eq? @fn_name "value")) @target))
+
+== csharp.cs:5-8 unique -- accessor named by the anonymous `get` token in its `name` field
+(class_declaration
+  name: (identifier) @name0 @sticky.class
+  (#eq? @name0 "Box")
+  (declaration_list
+    (property_declaration
+      name: (identifier) @name1
+      (#eq? @name1 "Value")
+      (accessor_list
+        (accessor_declaration
+          "get") @target))))
+
+== csharp.cs:9-12 unique
+(class_declaration
+  name: (identifier) @name0 @sticky.class
+  (#eq? @name0 "Box")
+  (declaration_list
+    (property_declaration
+      name: (identifier) @name1
+      (#eq? @name1 "Value")
+      (accessor_list
+        (accessor_declaration
+          "set") @target))))
+
+== swift.swift:5-7 unique -- different node kinds, so never ambiguous; main treated `computed_getter` as a body and landed on the `get` keyword
+(class_declaration
+  (class_body
+    (property_declaration
+      name: (pattern) @name0
+      (#eq? @name0 "value")
+      (computed_property
+        (computed_getter) @target))))
+
+== swift.swift:8-10 unique
+(class_declaration
+  (class_body
+    (property_declaration
+      name: (pattern) @name0
+      (#eq? @name0 "value")
+      (computed_property
+        (computed_setter) @target))))

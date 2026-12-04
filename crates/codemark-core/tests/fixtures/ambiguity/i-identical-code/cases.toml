@@ -1,0 +1,18 @@
+# I: the code really is identical, so nothing can tell the look-alikes
+# apart. Generation must refuse with a clear error.
+
+[[case]]
+file = "ruby.rb"
+lines = "2-4"
+note = "a method in a reopened class"
+expect = "ambiguous"
+
+[[case]]
+file = "python.py"
+lines = "5-6"
+expect = "ambiguous"
+
+[[case]]
+file = "rust.rs"
+lines = "10-12"
+expect = "ambiguous"

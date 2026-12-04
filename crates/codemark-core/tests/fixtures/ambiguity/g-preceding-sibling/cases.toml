@@ -1,0 +1,18 @@
+# G: the look-alikes differ in a preceding sibling, like a Rust attribute.
+# Expressible with the `.` anchor between siblings, which the generator does
+# not emit yet: the sweep over real code found no case where it mattered, and
+# the bodies usually differ, so the content hash tells them apart.
+
+[[case]]
+file = "rust.rs"
+lines = "1-4"
+note = "`#[cfg(unix)]`, attribute included: the selection lands on the fn"
+expect = "unique"
+today = "fallback"
+
+[[case]]
+file = "rust.rs"
+lines = "7-9"
+note = "`#[cfg(windows)]`, the fn alone"
+expect = "unique"
+today = "fallback"

@@ -1,0 +1,55 @@
+# F: the target is unique in its method, but the method is one of the
+# look-alikes in A-E, and the statement itself is identical in each. Only
+# fixing the enclosing method can fix the statement. Most cases reuse the
+# other categories' files; java, typescript and swift have their own, where
+# both look-alikes run the same statement.
+
+[[case]]
+file = "../a-ancestor-field/rust.rs"
+lines = "13"
+expect = "unique"
+
+[[case]]
+file = "../a-ancestor-field/rust.rs"
+lines = "19"
+expect = "unique"
+
+[[case]]
+file = "../b-nested-target-field/go.go"
+lines = "8"
+note = "`return nil` is identical in both methods"
+expect = "unique"
+
+[[case]]
+file = "../b-nested-target-field/csharp.cs"
+lines = "10"
+expect = "unique"
+
+[[case]]
+file = "../e-wrapper/python.py"
+lines = "7"
+expect = "unique"
+
+[[case]]
+file = "java.java"
+lines = "7"
+note = "`flush();` in both overloads"
+expect = "unique"
+
+[[case]]
+file = "typescript.ts"
+lines = "8"
+note = "`this.touch();` in both the getter and the setter"
+expect = "unique"
+
+[[case]]
+file = "swift.swift"
+lines = "13"
+note = "`render()` in `extension Foo: Drawable`"
+expect = "unique"
+
+[[case]]
+file = "swift.swift"
+lines = "7"
+note = "`render()` in plain `extension Foo`: its method can only fall back, and the statement's text is identical to its twin's, so the hash can't help"
+expect = "ambiguous"
