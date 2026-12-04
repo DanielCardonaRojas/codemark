@@ -84,9 +84,10 @@ pub struct Classification {
 /// Generate a query for `byte_range`, run it, and classify the result.
 ///
 /// The selection counts as found when the resolved node lies within the
-/// selected lines and ends on the same line as the selection. That accepts a
-/// declaration found without its decorator or attribute line, and rejects an
-/// enclosing body or a look-alike elsewhere in the file.
+/// selected bytes and ends where the selection ends (both without
+/// surrounding whitespace). That accepts a declaration found without the
+/// attribute line selected above it, and rejects an enclosing body or a
+/// look-alike elsewhere, even on the same line.
 pub fn classify(
     tree: &Tree,
     source: &[u8],
@@ -160,15 +161,12 @@ pub fn classify(
     }
 }
 
-/// Whether `range` lies within the lines of `selection` and ends on its last
-/// line.
+/// Whether `range` lies within `selection` and ends where it ends, both
+/// trimmed of surrounding whitespace.
 pub fn lands_on(source: &[u8], range: (usize, usize), selection: (usize, usize)) -> bool {
     let range = trim(source, range);
-    let first = line_of(source, selection.0);
-    let last = line_of(source, selection.1.saturating_sub(1));
-    line_of(source, range.0) >= first
-        && line_of(source, range.1.saturating_sub(1)) == last
-        && range.0 < range.1
+    let selection = trim(source, selection);
+    range.0 < range.1 && range.0 >= selection.0 && range.1 == selection.1
 }
 
 /// 1-based line of `byte`.

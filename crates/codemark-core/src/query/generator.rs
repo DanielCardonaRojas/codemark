@@ -839,14 +839,17 @@ fn accept_or_explain(target: Node, best: Disambiguated, ctx: &QueryContext<'_>) 
         return Ok(best.query);
     }
     let lines: Vec<String> = twins.iter().map(|m| line(m).to_string()).collect();
+    let all: Vec<String> = best.matches.iter().map(|m| line(m).to_string()).collect();
     Err(Error::AmbiguousQuery(format!(
         "the selected `{}` at line {} is identical to the code at line{} {}, so no query can \
-         tell them apart. Select a larger range that includes something unique, or write the \
-         query yourself (`--query`).",
+         tell them apart (the best query matches {} nodes, at lines {}). Select a larger range \
+         that includes something unique, or write the query yourself (`--query`).",
         target.kind(),
         crate::query::classify::line_of(ctx.source, captured.0),
         if lines.len() == 1 { "" } else { "s" },
-        lines.join(", ")
+        lines.join(", "),
+        best.matches.len(),
+        all.join(", ")
     )))
 }
 
@@ -990,16 +993,21 @@ fn disambiguate_query_in(
 
     // Keep the best attempt: the fewest matches that still include the
     // target. The caller decides whether several matches are acceptable.
-    match (named, unnamed) {
-        (named, _) if named.captured.is_some() => Ok(named),
-        (_, unnamed) if unnamed.captured.is_some() => Ok(unnamed),
-        _ => Err(Error::AmbiguousQuery(format!(
-            "no generated query finds the selected `{}` at {}. Try selecting a more specific \
-             range, or write the query yourself (`--query`).",
-            target_node.kind(),
-            lines_of(target_node)
-        ))),
+    if named.captured.is_some() {
+        return Ok(named);
     }
+    if unnamed.captured.is_some() {
+        return Ok(unnamed);
+    }
+    Err(Error::AmbiguousQuery(format!(
+        "no generated query finds the selected `{}` at {} (the most specific query \
+             matched {} other node{}). Try selecting a more specific range, or write the query \
+             yourself (`--query`).",
+        target_node.kind(),
+        lines_of(target_node),
+        named.matches.len(),
+        if named.matches.len() == 1 { "" } else { "s" }
+    )))
 }
 
 /// How many candidate constraints [`discriminate`] may try per target. Each
@@ -1196,6 +1204,11 @@ fn discriminate(
                 // Retry without field labels; a candidate still rejected is
                 // simply not used.
                 Err(_) => {
+                    // The retry is a query run too, so it spends a try.
+                    if tries == MAX_DISCRIMINATOR_TRIES {
+                        return best;
+                    }
+                    tries += 1;
                     let Some(extra) = trial[i].extras.last_mut() else { continue };
                     let Some(positional) = extra.positional.take() else { continue };
                     extra.pattern = positional;
