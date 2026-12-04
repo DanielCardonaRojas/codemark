@@ -1,7 +1,10 @@
 //! The `y` yank menu: a small popup listing what can be copied in the current
 //! context — a bookmark's ID, location, notes or query; a collection's name;
-//! a markdown panel's links and text; the code under the cursor — each with a
-//! one-key mnemonic (lazygit-style), so `y` `p` copies `path:line`.
+//! a markdown panel's links and text; the code under the cursor. Navigated
+//! like a list (`j`/`k`, `Enter`, `Esc`): no per-entry shortcuts to memorize.
+//!
+//! In the code preview, `y` with an active `v` selection copies the selection
+//! straight away (vim's visual-mode yank) instead of opening the menu.
 
 use codemark_core::engine::bookmark::{Bookmark, Collection};
 use ratatui::buffer::Buffer;
@@ -18,16 +21,14 @@ use crate::component::MarkdownPanel;
 /// One copyable value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct YankEntry {
-    /// Mnemonic that copies this entry directly.
-    pub key: char,
     pub label: &'static str,
     pub value: String,
 }
 
 impl YankEntry {
-    fn new(key: char, label: &'static str, value: impl Into<String>) -> Option<Self> {
+    fn new(label: &'static str, value: impl Into<String>) -> Option<Self> {
         let value = value.into();
-        (!value.trim().is_empty()).then_some(Self { key, label, value })
+        (!value.trim().is_empty()).then_some(Self { label, value })
     }
 }
 
@@ -56,23 +57,16 @@ impl YankMenu {
     pub fn handle_key(&mut self, key: &KeyEvent) -> YankOutcome {
         let last = self.entries.len() - 1;
         match key.code {
-            KeyCode::Esc => YankOutcome::Cancel,
-            KeyCode::Down => {
+            KeyCode::Esc | KeyCode::Char('q') => YankOutcome::Cancel,
+            KeyCode::Down | KeyCode::Char('j') => {
                 self.selected = if self.selected == last { 0 } else { self.selected + 1 };
                 YankOutcome::Continue
             }
-            KeyCode::Up => {
+            KeyCode::Up | KeyCode::Char('k') => {
                 self.selected = if self.selected == 0 { last } else { self.selected - 1 };
                 YankOutcome::Continue
             }
             KeyCode::Enter => YankOutcome::Copy(self.entries[self.selected].clone()),
-            KeyCode::Char(c) => match self.entries.iter().find(|e| e.key == c) {
-                Some(entry) => YankOutcome::Copy(entry.clone()),
-                // `j`/`k` navigate unless an entry claims them.
-                None if c == 'j' => self.handle_key(&KeyEvent::from(KeyCode::Down)),
-                None if c == 'k' => self.handle_key(&KeyEvent::from(KeyCode::Up)),
-                None => YankOutcome::Continue,
-            },
             _ => YankOutcome::Continue,
         }
     }
@@ -103,10 +97,6 @@ impl YankMenu {
         for (i, entry) in self.entries.iter().enumerate().take(inner.height as usize - 1) {
             let selected = i == self.selected;
             let mut line = Line::from(vec![
-                Span::styled(
-                    format!(" {} ", entry.key),
-                    Style::default().fg(palette.accent).bold(),
-                ),
                 Span::raw(format!(" {:label_width$}  ", entry.label)),
                 Span::styled(preview(&entry.value), Style::default().fg(palette.dim)),
             ]);
@@ -116,7 +106,7 @@ impl YankMenu {
             buf.set_line(inner.x, inner.y + i as u16, &line, inner.width);
         }
         let hint = Line::from(Span::styled(
-            " key or Enter: copy · ↑/↓ select · Esc cancel",
+            " j/k select · Enter copy · Esc cancel",
             Style::default().fg(palette.dim),
         ));
         buf.set_line(inner.x, inner.bottom() - 1, &hint, inner.width);
@@ -132,8 +122,14 @@ fn preview(value: &str) -> String {
 }
 
 /// Entries for a bookmark. `lines` is its 0-indexed `(start, end)` range when
-/// known (from the preview), for `path:line`.
-pub fn bookmark_entries(bookmark: &Bookmark, lines: Option<(usize, usize)>) -> Vec<YankEntry> {
+/// known (from the preview), for `path:line`. The query is offered only where
+/// it isn't already on screen to select (`include_query`: the list row, not
+/// the preview, which has a Query tab).
+pub fn bookmark_entries(
+    bookmark: &Bookmark,
+    lines: Option<(usize, usize)>,
+    include_query: bool,
+) -> Vec<YankEntry> {
     let location = match lines {
         Some((start, end)) if end > start => {
             format!("{}:{}-{}", bookmark.file_path, start + 1, end + 1)
@@ -149,12 +145,12 @@ pub fn bookmark_entries(bookmark: &Bookmark, lines: Option<(usize, usize)>) -> V
         .collect::<Vec<_>>()
         .join("\n\n");
     [
-        YankEntry::new('p', "Location", location),
-        YankEntry::new('f', "File path", bookmark.file_path.clone()),
-        YankEntry::new('n', "Notes", notes),
-        YankEntry::new('q', "Query", bookmark.query.clone()),
-        YankEntry::new('t', "Tags", bookmark.tags.join(", ")),
-        YankEntry::new('i', "Bookmark ID", bookmark.id.clone()),
+        YankEntry::new("Location", location),
+        YankEntry::new("File path", bookmark.file_path.clone()),
+        YankEntry::new("Notes", notes),
+        include_query.then(|| YankEntry::new("Query", bookmark.query.clone())).flatten(),
+        YankEntry::new("Tags", bookmark.tags.join(", ")),
+        YankEntry::new("Bookmark ID", bookmark.id.clone()),
     ]
     .into_iter()
     .flatten()
@@ -164,9 +160,9 @@ pub fn bookmark_entries(bookmark: &Bookmark, lines: Option<(usize, usize)>) -> V
 /// Entries for a collection.
 pub fn collection_entries(collection: &Collection) -> Vec<YankEntry> {
     [
-        YankEntry::new('N', "Collection name", collection.name.clone()),
-        YankEntry::new('d', "Description", collection.description.clone().unwrap_or_default()),
-        YankEntry::new('I', "Collection ID", collection.id.clone()),
+        YankEntry::new("Collection name", collection.name.clone()),
+        YankEntry::new("Description", collection.description.clone().unwrap_or_default()),
+        YankEntry::new("Collection ID", collection.id.clone()),
     ]
     .into_iter()
     .flatten()
@@ -179,39 +175,37 @@ pub fn markdown_entries(md: &MarkdownPanel) -> Vec<YankEntry> {
     let urls = md.link_urls();
     let all_links = if urls.len() > 1 { urls.join("\n") } else { String::new() };
     [
-        md.focused_link_url().and_then(|url| YankEntry::new('u', "Link URL", url)),
-        YankEntry::new('l', "All link URLs", all_links),
-        YankEntry::new('r', "Text as shown", md.rendered_text()),
-        YankEntry::new('m', "Markdown source", md.markdown()),
+        md.focused_link_url().and_then(|url| YankEntry::new("Link URL", url)),
+        YankEntry::new("All link URLs", all_links),
+        YankEntry::new("Text as shown", md.rendered_text()),
+        YankEntry::new("Markdown source", md.markdown()),
     ]
     .into_iter()
     .flatten()
     .collect()
 }
 
-/// Entries for the code preview. `cursor` is the cursor line, `visual` the
-/// `v` selection (ordered, 0-indexed, both ends included, columns in chars),
-/// `bookmark_lines` the bookmarked range (0-indexed, inclusive).
+/// Entries for the code preview. `cursor` is the cursor line and
+/// `bookmark_lines` the bookmarked range (0-indexed, inclusive). A `v`
+/// selection never reaches the menu: `y` copies it directly.
 pub fn code_entries(
     code: &str,
     cursor: Option<usize>,
-    visual: Option<((usize, usize), (usize, usize))>,
     bookmark_lines: Option<(usize, usize)>,
 ) -> Vec<YankEntry> {
-    let selection = visual
-        .and_then(|(start, end)| super::comment_draft::selection_span(code, start, end))
-        .map(|(from, to)| code[from..to].to_string())
-        .unwrap_or_default();
     let line = cursor.and_then(|l| code.lines().nth(l)).map(str::trim).unwrap_or_default();
     let block = bookmark_lines.map(|(start, end)| dedent(code, start, end)).unwrap_or_default();
-    [
-        YankEntry::new('v', "Selection", selection),
-        YankEntry::new('c', "Current line", line),
-        YankEntry::new('b', "Bookmarked code", block),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+    [YankEntry::new("Current line", line), YankEntry::new("Bookmarked code", block)]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// The text of a `v` selection (ordered, 0-indexed, both ends included,
+/// columns in chars).
+fn visual_text(code: &str, (start, end): ((usize, usize), (usize, usize))) -> Option<String> {
+    let (from, to) = super::comment_draft::selection_span(code, start, end)?;
+    Some(code[from..to].to_string())
 }
 
 /// Lines `start..=end` of `code` with their common indentation removed.
@@ -232,6 +226,9 @@ impl BrowserLayout {
     /// was used.
     pub(super) fn open_yank_menu(&mut self) -> bool {
         self.flush_pending_step_preview();
+        if self.yank_visual_selection() {
+            return true;
+        }
         let (title, entries) = self.yank_context();
         tracing::debug!(
             target: "codemark::clipboard",
@@ -243,6 +240,24 @@ impl BrowserLayout {
             Some(menu) => self.yank_menu = Some(menu),
             None => self.notify(false, "Nothing to copy here".into()),
         }
+        true
+    }
+
+    /// In the code preview with a `v` selection, copy it and leave visual
+    /// mode, like vim's visual `y`. Returns whether there was a selection.
+    fn yank_visual_selection(&mut self) -> bool {
+        if !self.code_preview_focused() {
+            return false;
+        }
+        let Some(preview) = self.right_pane.steps.get_step_preview_mut() else { return false };
+        let Some(text) =
+            preview.visual_selection().and_then(|sel| visual_text(preview.code(), sel))
+        else {
+            return false;
+        };
+        preview.exit_visual();
+        tracing::debug!(target: "codemark::clipboard", chars = text.chars().count(), "yank visual selection");
+        self.copy_and_notify(&text, None);
         true
     }
 
@@ -272,7 +287,7 @@ impl BrowserLayout {
                             .current_step()
                             .filter(|s| s.bookmark.id == bookmark.id)
                             .map(|s| (s.line_number, s.line_end.unwrap_or(s.line_number)));
-                        ("Copy from bookmark".into(), bookmark_entries(&bookmark, lines))
+                        ("Copy from bookmark".into(), bookmark_entries(&bookmark, lines, true))
                     }
                     Some(ContentTab::Collections) => {
                         match db.get_collection_by_id(&id).ok().flatten() {
@@ -296,7 +311,6 @@ impl BrowserLayout {
                     entries.extend(code_entries(
                         preview.code(),
                         preview.cursor_position().map(|(line, _)| line),
-                        preview.visual_selection(),
                         lines,
                     ));
                 }
@@ -314,7 +328,8 @@ impl BrowserLayout {
                     }
                 } else if let Some(step) = self.right_pane.current_step() {
                     let lines = (step.line_number, step.line_end.unwrap_or(step.line_number));
-                    entries.extend(bookmark_entries(&step.bookmark, Some(lines)));
+                    // The preview has a Query tab to select it from.
+                    entries.extend(bookmark_entries(&step.bookmark, Some(lines), false));
                 }
                 ("Copy".into(), entries)
             }
@@ -337,7 +352,7 @@ impl BrowserLayout {
     }
 
     pub(super) fn yank_menu_bindings() -> [(&'static str, &'static str); 3] {
-        [("key/Enter", "Copy"), ("↑/↓", "Select"), ("Esc", "Cancel")]
+        [("j/k", "Select"), ("Enter", "Copy"), ("Esc", "Cancel")]
     }
 
     pub(super) fn render_yank_menu(&self, area: Rect, buf: &mut Buffer) {
@@ -395,31 +410,36 @@ mod tests {
         }
     }
 
-    fn value(entries: &[YankEntry], key: char) -> Option<&str> {
-        entries.iter().find(|e| e.key == key).map(|e| e.value.as_str())
+    fn value<'a>(entries: &'a [YankEntry], label: &str) -> Option<&'a str> {
+        entries.iter().find(|e| e.label == label).map(|e| e.value.as_str())
     }
 
     #[test]
     fn bookmark_entries_cover_location_notes_and_query() {
-        let entries = bookmark_entries(&bookmark(), Some((11, 17)));
-        assert_eq!(value(&entries, 'p'), Some("src/flags.rs:12-18"));
-        assert_eq!(value(&entries, 'f'), Some("src/flags.rs"));
+        let entries = bookmark_entries(&bookmark(), Some((11, 17)), true);
+        assert_eq!(value(&entries, "Location"), Some("src/flags.rs:12-18"));
+        assert_eq!(value(&entries, "File path"), Some("src/flags.rs"));
         assert_eq!(
-            value(&entries, 'n'),
+            value(&entries, "Notes"),
             Some("Guarded by `enable_new_checkout`.\n\nRemove after rollout.")
         );
-        assert_eq!(value(&entries, 'q'), Some("(function_item) @f"));
-        assert_eq!(value(&entries, 't'), Some("flags, checkout"));
-        assert_eq!(value(&entries, 'i'), Some("bm-1"));
+        assert_eq!(value(&entries, "Query"), Some("(function_item) @f"));
+        assert_eq!(value(&entries, "Tags"), Some("flags, checkout"));
+        assert_eq!(value(&entries, "Bookmark ID"), Some("bm-1"));
+    }
+
+    #[test]
+    fn the_preview_leaves_the_query_out() {
+        let entries = bookmark_entries(&bookmark(), Some((0, 0)), false);
+        assert_eq!(value(&entries, "Query"), None);
+        assert!(value(&entries, "Location").is_some());
     }
 
     #[test]
     fn single_line_and_unknown_locations() {
-        assert_eq!(
-            value(&bookmark_entries(&bookmark(), Some((4, 4))), 'p'),
-            Some("src/flags.rs:5")
-        );
-        assert_eq!(value(&bookmark_entries(&bookmark(), None), 'p'), Some("src/flags.rs"));
+        let loc = |lines| bookmark_entries(&bookmark(), lines, true);
+        assert_eq!(value(&loc(Some((4, 4))), "Location"), Some("src/flags.rs:5"));
+        assert_eq!(value(&loc(None), "Location"), Some("src/flags.rs"));
     }
 
     #[test]
@@ -427,20 +447,30 @@ mod tests {
         let mut bm = bookmark();
         bm.annotations.clear();
         bm.tags.clear();
-        let entries = bookmark_entries(&bm, None);
-        assert_eq!(value(&entries, 'n'), None);
-        assert_eq!(value(&entries, 't'), None);
+        let entries = bookmark_entries(&bm, None, true);
+        assert_eq!(value(&entries, "Notes"), None);
+        assert_eq!(value(&entries, "Tags"), None);
     }
 
     #[test]
-    fn code_entries_cover_selection_line_and_block() {
+    fn code_entries_cover_line_and_block() {
         let code = "fn main() {\n    let flag = \"new_checkout\";\n    run(flag);\n}\n";
-        let entries = code_entries(code, Some(1), Some(((1, 16), (1, 27))), Some((1, 2)));
-        assert_eq!(value(&entries, 'v'), Some("new_checkout"));
-        assert_eq!(value(&entries, 'c'), Some("let flag = \"new_checkout\";"));
-        assert_eq!(value(&entries, 'b'), Some("let flag = \"new_checkout\";\nrun(flag);"));
-        // Without a visual selection there is no selection entry.
-        assert_eq!(value(&code_entries(code, Some(0), None, None), 'v'), None);
+        let entries = code_entries(code, Some(1), Some((1, 2)));
+        assert_eq!(value(&entries, "Current line"), Some("let flag = \"new_checkout\";"));
+        assert_eq!(
+            value(&entries, "Bookmarked code"),
+            Some("let flag = \"new_checkout\";\nrun(flag);")
+        );
+    }
+
+    #[test]
+    fn visual_text_spans_the_selection() {
+        let code = "fn main() {\n    let flag = \"new_checkout\";\n}\n";
+        assert_eq!(visual_text(code, ((1, 16), (1, 27))).as_deref(), Some("new_checkout"));
+        assert_eq!(
+            visual_text(code, ((1, 4), (2, 0))).as_deref(),
+            Some("let flag = \"new_checkout\";\n}")
+        );
     }
 
     #[test]
@@ -449,10 +479,13 @@ mod tests {
         md.set_markdown("See [a](https://a.test) and [b](https://b.test).");
         md.render(Rect::new(0, 0, 60, 4), &mut Buffer::empty(Rect::new(0, 0, 60, 4)));
         let entries = markdown_entries(&md);
-        assert_eq!(value(&entries, 'u'), None, "no link focused yet");
-        assert_eq!(value(&entries, 'l'), Some("https://a.test\nhttps://b.test"));
-        assert_eq!(value(&entries, 'r'), Some("See a and b."));
-        assert_eq!(value(&entries, 'm'), Some("See [a](https://a.test) and [b](https://b.test)."));
+        assert_eq!(value(&entries, "Link URL"), None, "no link focused yet");
+        assert_eq!(value(&entries, "All link URLs"), Some("https://a.test\nhttps://b.test"));
+        assert_eq!(value(&entries, "Text as shown"), Some("See a and b."));
+        assert_eq!(
+            value(&entries, "Markdown source"),
+            Some("See [a](https://a.test) and [b](https://b.test).")
+        );
 
         md.set_focus(true);
         md.handle_event(&crate::event::Event::Key(KeyEvent::new(
@@ -460,23 +493,21 @@ mod tests {
             KeyModifiers::NONE,
         )));
         let entries = markdown_entries(&md);
-        assert_eq!(entries[0].key, 'u');
+        assert_eq!(entries[0].label, "Link URL");
         assert_eq!(entries[0].value, "https://a.test");
     }
 
     #[test]
-    fn menu_keys_copy_navigate_and_cancel() {
-        let entries = bookmark_entries(&bookmark(), Some((0, 0)));
+    fn menu_keys_navigate_copy_and_cancel() {
+        let entries = bookmark_entries(&bookmark(), Some((0, 0)), true);
         let mut menu = YankMenu::new("Copy", entries.clone()).expect("entries");
         let press = |c| KeyEvent::new(c, KeyModifiers::NONE);
 
-        // A mnemonic copies directly.
-        assert_eq!(
-            menu.handle_key(&press(KeyCode::Char('q'))),
-            YankOutcome::Copy(entries.iter().find(|e| e.key == 'q').unwrap().clone())
-        );
-        // j/k move (no entry claims them); Enter copies the selection; Up wraps.
-        assert_eq!(menu.handle_key(&press(KeyCode::Char('j'))), YankOutcome::Continue);
+        // Other letters do nothing: there are no per-entry shortcuts.
+        assert_eq!(menu.handle_key(&press(KeyCode::Char('p'))), YankOutcome::Continue);
+        assert_eq!(menu.handle_key(&press(KeyCode::Enter)), YankOutcome::Copy(entries[0].clone()));
+        // j/k and the arrows move; Up wraps to the last entry.
+        menu.handle_key(&press(KeyCode::Char('j')));
         assert_eq!(menu.handle_key(&press(KeyCode::Enter)), YankOutcome::Copy(entries[1].clone()));
         menu.handle_key(&press(KeyCode::Char('k')));
         menu.handle_key(&press(KeyCode::Up));
@@ -485,6 +516,7 @@ mod tests {
             YankOutcome::Copy(entries.last().unwrap().clone())
         );
         assert_eq!(menu.handle_key(&press(KeyCode::Esc)), YankOutcome::Cancel);
+        assert_eq!(menu.handle_key(&press(KeyCode::Char('q'))), YankOutcome::Cancel);
     }
 
     #[test]

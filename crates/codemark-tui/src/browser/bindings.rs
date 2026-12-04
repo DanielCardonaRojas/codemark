@@ -153,7 +153,7 @@ impl BrowserLayout {
                 bindings.push(("↑", "Focus steps"));
                 bindings.push(("↓", "Focus details"));
                 bindings.push(("+/-", "Cycle layout"));
-                bindings.push(("y", "Copy… (link, text, code, location)"));
+                bindings.push(("y", "Copy… (copies a v selection directly)"));
                 // Only show Ctrl+O binding when Info tab is selected
                 if self.right_pane.steps.tabs.selected_index() == INFO_TAB_INDEX {
                     bindings.push(("Ctrl+O", "Copy markdown"));
