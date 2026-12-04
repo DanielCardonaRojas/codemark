@@ -180,10 +180,14 @@ impl MouseSelector {
         self.selection
     }
 
-    /// Drop the painted selection (a key press or resize makes it stale),
-    /// unless a drag is in progress. Returns whether one was dropped.
+    /// Drop the painted selection and cancel any gesture in progress: a key,
+    /// a resize or a scroll moves the text under its screen coordinates, so
+    /// finishing it would copy rows the user never selected. Returns whether
+    /// a selection was dropped.
     pub fn clear(&mut self) -> bool {
-        !self.dragging && self.selection.take().is_some()
+        self.press = None;
+        self.dragging = false;
+        self.selection.take().is_some()
     }
 
     /// Run a batch of events through the selector, returning the ones the
@@ -283,9 +287,7 @@ impl MouseSelector {
             }
             // Scrolling moves the text under a painted selection.
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                if !self.dragging {
-                    self.selection = None;
-                }
+                self.clear();
                 MouseOutcome::PassThrough
             }
             _ => MouseOutcome::PassThrough,
@@ -376,12 +378,20 @@ pub fn extract_text(buf: &Buffer, sel: &Selection) -> String {
     let mut rows: Vec<(usize, String)> = Vec::new();
     for y in start.y..=end.y {
         let Some((left, right)) = sel.columns(y) else { continue };
+        // Starting inside a wide glyph (on a cell it covers): include it.
+        let left = (1..=2u16)
+            .filter(|&back| left >= sel.bounds.left() + back)
+            .find(|&back| symbol_at(buf, left - back, y).width() > usize::from(back))
+            .map_or(left, |back| left - back);
+        let scrollbar_column = sel.bounds.right().saturating_sub(1);
         let mut row = String::new();
         let mut x = left;
         while x <= right {
             let symbol = symbol_at(buf, x, y);
-            // The scrollbar thumb is chrome, not content.
-            row.push_str(if symbol == crate::component::SCROLLBAR_THUMB { " " } else { symbol });
+            // The scrollbar thumb sits in the last column; elsewhere the same
+            // glyph is content.
+            let is_thumb = x == scrollbar_column && symbol == crate::component::SCROLLBAR_THUMB;
+            row.push_str(if is_thumb { " " } else { symbol });
             // A wide glyph covers the cells after it; ratatui leaves them blank.
             x += symbol.width().max(1) as u16;
         }
@@ -518,6 +528,41 @@ mod tests {
         let s =
             Selection { anchor: Position::new(0, 0), head: Position::new(7, 0), bounds: buf.area };
         assert_eq!(extract_text(&buf, &s), "a🔗b");
+    }
+
+    #[test]
+    fn a_selection_starting_inside_a_wide_glyph_keeps_it() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 8, 1));
+        buf.set_string(0, 0, "a界b", ratatui::style::Style::default());
+        // 界 covers cells 1 and 2; start on its right half.
+        let s =
+            Selection { anchor: Position::new(2, 0), head: Position::new(3, 0), bounds: buf.area };
+        assert_eq!(extract_text(&buf, &s), "界b");
+    }
+
+    #[test]
+    fn only_the_scrollbar_column_drops_the_thumb_glyph() {
+        let buf = Buffer::with_lines(["a▐b ▐"]);
+        let s =
+            Selection { anchor: Position::new(0, 0), head: Position::new(4, 0), bounds: buf.area };
+        assert_eq!(extract_text(&buf, &s), "a▐b");
+    }
+
+    #[test]
+    fn scrolling_or_a_key_mid_drag_cancels_the_gesture() {
+        let buf = frame();
+        let mut selector = MouseSelector::new();
+        selector.handle(&mouse(MouseEventKind::Down(MouseButton::Left), 3, 1), &buf);
+        selector.handle(&mouse(MouseEventKind::Drag(MouseButton::Left), 6, 2), &buf);
+        selector.handle(&mouse(MouseEventKind::ScrollDown, 6, 2), &buf);
+        let up = mouse(MouseEventKind::Up(MouseButton::Left), 6, 2);
+        assert_eq!(selector.handle(&up, &buf), MouseOutcome::PassThrough, "nothing copied");
+        assert!(selector.selection().is_none());
+
+        selector.handle(&mouse(MouseEventKind::Down(MouseButton::Left), 3, 1), &buf);
+        selector.handle(&mouse(MouseEventKind::Drag(MouseButton::Left), 6, 2), &buf);
+        selector.clear(); // a key or resize
+        assert_eq!(selector.handle(&up, &buf), MouseOutcome::PassThrough, "nothing copied");
     }
 
     #[test]
