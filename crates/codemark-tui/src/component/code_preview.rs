@@ -1566,13 +1566,16 @@ impl Component for CodePreview {
         self.last_area.set(code_area);
         // Only the code is mouse-selectable, not the line number gutter or
         // the scrollbar column.
-        crate::selection::register_content_region(Rect {
-            x: code_area.x + self.gutter_width(),
-            width: code_area
-                .width
-                .saturating_sub(self.gutter_width() + u16::from(self.scrollbar_in_pane())),
-            ..code_area
-        });
+        crate::selection::register_content_region(
+            code_area,
+            Rect {
+                x: code_area.x + self.gutter_width(),
+                width: code_area
+                    .width
+                    .saturating_sub(self.gutter_width() + u16::from(self.scrollbar_in_pane())),
+                ..code_area
+            },
+        );
 
         let cached = self.cached_lines.borrow();
         let selected_range = self.selected_range;
