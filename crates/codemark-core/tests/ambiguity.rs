@@ -150,7 +150,6 @@ struct Ran {
 fn fixture_cases_get_their_recorded_outcome() {
     let mut failures = Vec::new();
     let mut ran = Vec::new();
-    let mut skipped = BTreeMap::<String, usize>::new();
 
     let mut categories: Vec<_> = std::fs::read_dir(fixtures_dir())
         .expect("fixtures dir")
@@ -168,10 +167,14 @@ fn fixture_cases_get_their_recorded_outcome() {
         for case in cases.case {
             let path = dir.join(&case.file);
             let id = format!("{category}/{}:{}", case.file, case.lines);
-            let Some(lang) = language_for(&path) else {
-                *skipped.entry(case.file.clone()).or_default() += 1;
-                continue;
-            };
+            // Every fixture language must be installed: a skipped case would
+            // let CI pass without checking it.
+            let lang = language_for(&path).unwrap_or_else(|| {
+                panic!(
+                    "{id}: no grammar for this file. Run scripts/fetch-test-grammars.sh, and \
+                     add the language there if it is new."
+                )
+            });
             let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{id}: {e}"));
             let lines = parse_lines(&case.lines);
             let (tree, ts_lang) = parse(&lang, &source);
@@ -242,9 +245,6 @@ fn fixture_cases_get_their_recorded_outcome() {
     }
 
     eprintln!("{}", summary(&ran));
-    for (file, n) in &skipped {
-        eprintln!("skipped {n} case(s) in {file}: grammar not installed");
-    }
     assert!(!ran.is_empty(), "no fixture cases ran; run scripts/fetch-test-grammars.sh");
     assert!(failures.is_empty(), "{} case(s) failed:\n\n{}", failures.len(), failures.join("\n\n"));
 }

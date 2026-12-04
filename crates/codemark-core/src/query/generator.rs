@@ -453,8 +453,9 @@ fn scoped_result(target: Node, query: String, source: &[u8]) -> GeneratedQuery {
 /// selected.
 ///
 /// Applies when the selection ends exactly where a landmark ends and every
-/// other child it covers comes before that landmark and is not a landmark
-/// itself (attributes, decorators, comments).
+/// other child it covers comes before that landmark and is an attached line
+/// ([`is_attachment`]). Any other preceding code, like a statement, keeps the
+/// selection on the enclosing node, so nothing selected is dropped.
 fn attached_landmark<'t>(
     node: Node<'t>,
     source: &[u8],
@@ -471,8 +472,19 @@ fn attached_landmark<'t>(
     (!attached.is_empty()
         && last.end_byte() == end
         && is_scope_landmark(*last, profile)
-        && attached.iter().all(|c| !is_landmark_kind(c.kind(), profile)))
+        && attached.iter().all(|c| is_attachment(*c) && !is_landmark_kind(c.kind(), profile)))
     .then_some(*last)
+}
+
+/// A node that annotates the declaration after it rather than doing anything
+/// itself: a comment (a tree-sitter extra), or an attribute, decorator or
+/// annotation, matched by the naming convention grammars share, as
+/// `contains("identifier")` is for names.
+fn is_attachment(node: Node) -> bool {
+    node.is_extra()
+        || ["attribute", "decorator", "annotation", "comment"]
+            .iter()
+            .any(|word| node.kind().contains(word))
 }
 
 /// `range` without surrounding whitespace.
@@ -2770,6 +2782,29 @@ mod tests {
         let matches = matcher::run_query(&result.query, &tree, source.as_bytes(), &lang).unwrap();
         // Should match at least 1 (may match trait decl too if query isn't precise enough)
         assert!(!matches.is_empty(), "query:\n{}", result.query);
+    }
+
+    /// A selection spanning a statement and the function after it keeps
+    /// both: only attached lines (attributes, comments) fold into the
+    /// declaration they precede.
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn statement_before_a_declaration_is_not_dropped() {
+        let cm_lang = crate::testing::grammar("python");
+        let mut parser = Parser::new(cm_lang.clone()).unwrap();
+        let profile = cm_lang.profile();
+
+        let source = "print(\"setup\")\ndef hello():\n    pass\n";
+        let tree = parser.parse(source.as_bytes()).unwrap();
+        let range = (0, source.trim_end().len());
+        assert!(attached_landmark(tree.root_node(), source.as_bytes(), range, profile).is_none());
+
+        let source = "# greets\ndef hello():\n    pass\n";
+        let tree = parser.parse(source.as_bytes()).unwrap();
+        let range = (0, source.trim_end().len());
+        let landmark = attached_landmark(tree.root_node(), source.as_bytes(), range, profile)
+            .expect("a comment is an attached line");
+        assert_eq!(landmark.kind(), "function_definition");
     }
 
     /// #350: the same method in `impl T`, `impl A for T` and `impl B for T`

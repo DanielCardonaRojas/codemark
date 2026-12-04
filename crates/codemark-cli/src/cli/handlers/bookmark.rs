@@ -155,6 +155,9 @@ pub async fn handle_add(cli: &Cli, mode: &OutputMode, args: &AddArgsOriginal) ->
         None => db.insert_bookmark(&bookmark)?,
     };
     let is_new = actual_bookmark_id == bookmark_id;
+    if !is_new {
+        refuse_hash_collision(&db, &actual_bookmark_id, &content_hash, match_count)?;
+    }
 
     // Insert annotations with notes and context if provided
     if !args.note.is_empty() || args.context.is_some() {
@@ -417,6 +420,9 @@ pub async fn handle_add_from_snippet(
         None => db.insert_bookmark(&bookmark)?,
     };
     let is_new = actual_bookmark_id == bookmark_id;
+    if !is_new {
+        refuse_hash_collision(&db, &actual_bookmark_id, &content_hash, match_count)?;
+    }
 
     // Insert annotations with notes and context if provided
     if !args.note.is_empty() || args.context.is_some() {
@@ -816,6 +822,34 @@ pub async fn handle_add_from_query(
         }
     }
     Ok(())
+}
+
+/// Refuse to merge a fallback bookmark into an existing one for other code.
+///
+/// Bookmarks are unique per `(file_path, query)`, so adding code that shares
+/// a query with an existing bookmark returns that bookmark. That is right for
+/// the same code, but a fallback query (several look-alikes match, told apart
+/// by content hash) is shared by every look-alike: the second one would get
+/// the first one's bookmark, and its notes and collection membership would
+/// attach to the wrong code. Nothing has been written yet when this runs.
+fn refuse_hash_collision(
+    db: &codemark_core::storage::db::Database,
+    existing_id: &str,
+    content_hash: &str,
+    match_count: usize,
+) -> Result<()> {
+    if match_count <= 1 {
+        return Ok(());
+    }
+    let Some(existing) = db.get_bookmark(existing_id)? else { return Ok(()) };
+    if existing.content_hash.as_deref().is_none_or(|h| h == content_hash) {
+        return Ok(());
+    }
+    Err(Error::AmbiguousQuery(format!(
+        "bookmark {existing_id} already uses the same query for a look-alike of this code, \
+         told apart only by content. Pass --query with a query unique to this code to \
+         bookmark it separately."
+    )))
 }
 
 /// Warn that a bookmark relies on its content hash to be found.
