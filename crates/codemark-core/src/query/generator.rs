@@ -171,7 +171,16 @@ pub fn generate_query(
 
     // 2. Disambiguate and anchor. A comma-trimmed member is tried first; when
     //    it repeats a sibling, the wider node the selection covers is kept.
-    let wide = descend_into_bodies(tightest.node, ctx.source, ctx.byte_range);
+    // A selection covering a whole body-like node (`get { ... }`) is that
+    // node: step down only into a child holding all of it. A selection inside
+    // a body still targets the statement it starts in.
+    let whole = trimmed_range(ctx.source, ctx.byte_range)
+        == (tightest.node.start_byte(), tightest.node.end_byte());
+    let wide = if whole {
+        descend_into_bodies_covering(tightest.node, ctx.source, ctx.byte_range)
+    } else {
+        descend_into_bodies(tightest.node, ctx.source, ctx.byte_range)
+    };
     let (node, best) = match tightest.member {
         Some(member) => match disambiguate_query(member, &ctx) {
             Ok(best) if best.is_unique() => (member, best),
@@ -432,6 +441,17 @@ fn scoped_result(target: Node, query: String, source: &[u8]) -> GeneratedQuery {
             .or_else(|| extract_identifier_from_node(target, source)),
         byte_range: (target.start_byte(), target.end_byte()),
     }
+}
+
+/// `range` without surrounding whitespace.
+fn trimmed_range(source: &[u8], (mut start, mut end): (usize, usize)) -> (usize, usize) {
+    while start < end && source[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && source[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    (start, end)
 }
 
 /// Find the tightest meaningful node for a given byte range.
@@ -1367,11 +1387,23 @@ fn build_structural_path(
     // nest in the query. `None` for the target itself, which has no child.
     let mut child_on_path: Option<Node> = None;
     loop {
-        // Skip wrapper nodes that don't have structural meaning for queries
-        if !is_wrapper_node(current.kind()) {
+        // A wrapper (`decorated_definition`, `export_statement`) is skipped
+        // when nothing encloses it in the query: the pattern below it then
+        // matches at any depth. Under an enclosing pattern it must stay, or
+        // `(block (function_definition))` asks for a direct child the tree
+        // never has, and a decorated method can't be found at all. It stays
+        // when it is the target too, rather than capturing its parent.
+        let wrapper = is_wrapper_node(current.kind());
+        let enclosed = current.parent().is_some_and(|parent| {
+            !is_root_node(parent.kind()) && !stop_at.is_some_and(|stop| stop.id() == parent.id())
+        }) && !stop_at.is_some_and(|stop| stop.id() == current.id());
+        if !wrapper || is_first || enclosed {
             let is_target_node = is_first;
             is_first = false;
-            let mut name_info = if is_body_node(current.kind()) {
+            // A wrapper on the way to the target is named by that target's
+            // own entry; naming it here too would demand its one inner
+            // declaration twice.
+            let mut name_info = if is_body_node(current.kind()) || (wrapper && !is_target_node) {
                 None
             } else {
                 // The target is on the path below `current`, so any

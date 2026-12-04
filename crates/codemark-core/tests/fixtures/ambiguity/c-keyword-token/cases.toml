@@ -37,7 +37,6 @@ file = "swift.swift"
 lines = "5-7"
 note = "different node kinds, so never ambiguous; but `computed_getter` is treated as a body and the query lands on the `get` keyword"
 expect = "unique"
-today = "wrong-node"
 
 [[case]]
 file = "swift.swift"

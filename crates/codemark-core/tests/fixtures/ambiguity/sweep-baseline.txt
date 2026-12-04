@@ -87,7 +87,7 @@ python/auth_service.py:28 function_definition unique sha256:494a946aa622e7e1
 python/auth_service.py:34 function_definition unique sha256:dfa8de1e96a663e0
 python/auth_service.py:50 function_definition unique sha256:0ebf32b1d59fdc26
 python/auth_service.py:60 function_definition unique sha256:7182a707c1dffe33
-python/auth_service.py:70 function_definition ambiguous -
+python/auth_service.py:70 function_definition unique sha256:2cff6313d8254419
 python/auth_service.py:75 function_definition unique sha256:9c652a2d5824862e
 python/auth_service.py:80 function_definition unique sha256:0746261c3cc8a395
 python/auth_service.py:83 function_definition unique sha256:9e88052bfeddf7c3

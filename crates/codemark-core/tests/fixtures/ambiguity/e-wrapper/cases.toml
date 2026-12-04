@@ -7,7 +7,6 @@ file = "python.py"
 lines = "5-7"
 note = "`@property`, decorator included"
 expect = "unique"
-today = "ambiguous"
 edit = { find = "return self._celsius", replace = "return self._celsius + 0" }
 swap = { lines = "9-11", find = "self._celsius = value", replace = "self._celsius = value + 0" }
 
@@ -16,13 +15,11 @@ file = "python.py"
 lines = "6-7"
 note = "`@property`, the def alone"
 expect = "unique"
-today = "ambiguous"
 
 [[case]]
 file = "python.py"
 lines = "9-11"
 note = "`@celsius.setter`"
 expect = "unique"
-today = "ambiguous"
 edit = { find = "self._celsius = value", replace = "self._celsius = value + 0" }
 swap = { lines = "5-7", find = "return self._celsius", replace = "return self._celsius + 0" }
