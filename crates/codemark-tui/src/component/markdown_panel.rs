@@ -410,6 +410,13 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
     // padding each fragment would inflate the column far past the target.
     let mut key_buf = String::new();
 
+    // How many leading spans of `current_spans` are block decoration (quote
+    // bars, list markers and indents) rather than text, and the same count
+    // for each finished line. Tracked where decoration is inserted, never
+    // guessed from span text: inline code can read `• ` too.
+    let mut decor: usize = 0;
+    let mut decor_by_line: std::collections::HashMap<usize, usize> = Default::default();
+
     // Whether `current_spans` holds anything beyond the blockquote prefix.
     macro_rules! has_content {
         () => {
@@ -424,9 +431,11 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
     // inside a blockquote, seed the new line with the `┃ ` prefix.
     macro_rules! flush_line {
         () => {{
+            decor_by_line.insert(lines.len(), std::mem::take(&mut decor));
             lines.push(Line::from(std::mem::take(&mut current_spans)));
             if blockquote_depth > 0 {
                 current_spans.push(Span::styled(QUOTE_PREFIX, Style::default().fg(palette.dim)));
+                decor += 1;
             }
             continuation = !item_hang.is_empty();
         }};
@@ -439,6 +448,7 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
                 continuation = false;
                 if let Some(&hang) = item_hang.last() {
                     current_spans.push(Span::raw(" ".repeat(hang)));
+                    decor += 1;
                 }
             }
         }};
@@ -505,6 +515,7 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
                         .push(Style::default().fg(palette.gray).add_modifier(Modifier::ITALIC));
                     current_spans
                         .push(Span::styled(QUOTE_PREFIX, Style::default().fg(palette.dim)));
+                    decor += 1;
                 }
                 Tag::CodeBlock(_) => {
                     ensure_blank!();
@@ -539,6 +550,7 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
                     let depth = lists.len().saturating_sub(1);
                     if depth > 0 {
                         current_spans.push(Span::raw(" ".repeat(depth * LIST_INDENT)));
+                        decor += 1;
                     }
                     let marker = match lists.last_mut() {
                         Some(Some(n)) => {
@@ -549,6 +561,7 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
                     };
                     item_hang.push(depth * LIST_INDENT + marker.width());
                     current_spans.push(Span::styled(marker, Style::default().fg(palette.accent)));
+                    decor += 1;
                 }
                 Tag::Strong => {
                     let style = top_style(&style_stack).add_modifier(Modifier::BOLD);
@@ -618,6 +631,7 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
                         flush_line!();
                     } else {
                         current_spans.clear();
+                        decor = 0;
                     }
                 }
                 TagEnd::CodeBlock => {
@@ -663,22 +677,19 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
                         // Lines the link text was split across before this one.
                         // A continuation line opens with block decoration (a
                         // quote bar, list indentation): not part of the link.
-                        let past_prefix = |spans: &[Span<'_>]| {
-                            spans.iter().take_while(|sp| is_block_prefix(&sp.content)).count()
-                        };
                         let earlier: Vec<_> = (start_line..lines.len())
                             .map(|l| {
                                 let spans = &lines[l].spans;
-                                let from = if l == start_line { start } else { past_prefix(spans) };
+                                let from = if l == start_line {
+                                    start
+                                } else {
+                                    decor_by_line.get(&l).copied().unwrap_or(0).min(spans.len())
+                                };
                                 (l, from..spans.len())
                             })
                             .filter(|(_, range)| !range.is_empty())
                             .collect();
-                        let start = if start_line == lines.len() {
-                            start
-                        } else {
-                            past_prefix(&current_spans)
-                        };
+                        let start = if start_line == lines.len() { start } else { decor };
                         let end = current_spans.len();
                         if end > start {
                             links.push(LinkSpan {
@@ -1380,6 +1391,15 @@ mod tests {
         assert_eq!(panel.focused_link_url().as_deref(), Some("https://wrapped.test"));
         panel.focused_link_index = None;
         assert!(click(&mut panel, 1, 1), "last line of the link");
+    }
+
+    #[test]
+    fn link_text_that_reads_like_a_marker_is_kept() {
+        let panel = link_panel("[one\n`• `](https://example.test)");
+        panel.refresh_cache();
+        let links = panel.links.borrow();
+        assert_eq!(links.len(), 1, "the link must not be dropped");
+        assert_eq!(links[0].segments().count(), 2);
     }
 
     #[test]
