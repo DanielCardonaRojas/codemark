@@ -26,6 +26,19 @@ pub(crate) struct LinkSpan {
     pub(crate) line_idx: usize,
     /// Half-open `[start, end)` range of span indices forming the link text.
     pub(crate) span_range: std::ops::Range<usize>,
+    /// Earlier lines of link text that a soft break split off, as
+    /// `(line_idx, span_range)`; empty for the usual single-line link.
+    pub(crate) earlier: Vec<(usize, std::ops::Range<usize>)>,
+}
+
+impl LinkSpan {
+    /// Every `(line_idx, span_range)` holding this link's text.
+    fn segments(&self) -> impl Iterator<Item = (usize, std::ops::Range<usize>)> + '_ {
+        self.earlier
+            .iter()
+            .cloned()
+            .chain(std::iter::once((self.line_idx, self.span_range.clone())))
+    }
 }
 
 /// Open a URL in the system default browser. The default `open_link` action;
@@ -182,6 +195,11 @@ impl MarkdownPanel {
         if !area.contains(pos) {
             return None;
         }
+        // The scrollbar thumb is drawn over the last column when the text
+        // overflows: a click there is on the scrollbar, not on hidden text.
+        if self.line_count() > area.height as usize && pos.x == area.right() - 1 {
+            return None;
+        }
         self.refresh_cache();
         let links = self.links.borrow();
         if links.is_empty() {
@@ -198,8 +216,9 @@ impl MarkdownPanel {
         for (idx, link) in links.iter().enumerate() {
             let [_, r, g, b] = (idx as u32).to_be_bytes();
             let tag = Style::default().fg(Color::Rgb(r, g, b)).bg(Color::Black);
-            if let Some(line) = text.lines.get_mut(link.line_idx) {
-                for span in line.spans.get_mut(link.span_range.clone()).into_iter().flatten() {
+            for (line_idx, range) in link.segments() {
+                let Some(line) = text.lines.get_mut(line_idx) else { continue };
+                for span in line.spans.get_mut(range).into_iter().flatten() {
                     span.style = tag;
                 }
             }
@@ -211,14 +230,21 @@ impl MarkdownPanel {
             .render(area, &mut scratch);
         // Untagged cells keep the default (reset) colors; the black background
         // tells a tagged cell apart from text that happens to be `Rgb(0,0,0)`.
-        let cell = scratch.cell(pos)?;
-        match (cell.fg, cell.bg) {
-            (Color::Rgb(r, g, b), Color::Black) => {
+        let decode = |x: u16| match scratch.cell((x, pos.y)).map(|c| (c.fg, c.bg)) {
+            Some((Color::Rgb(r, g, b), Color::Black)) => {
                 let idx = u32::from_be_bytes([0, r, g, b]) as usize;
                 (idx < links.len()).then_some(idx)
             }
             _ => None,
-        }
+        };
+        // A wide glyph styles only its leading cell: a click on the cell(s) it
+        // covers resolves to that glyph.
+        decode(pos.x).or_else(|| {
+            (1..=2u16).filter(|&back| pos.x >= area.x + back).find_map(|back| {
+                let lead = scratch.cell((pos.x - back, pos.y))?;
+                (lead.symbol().width() > usize::from(back)).then(|| decode(pos.x - back))?
+            })
+        })
     }
 
     /// Focus the link under a click, so its URL shows in the status bar.
@@ -634,6 +660,14 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
                     // final line's spans (`start = 0`) rather than dropping the
                     // link. If the link emitted no spans (empty text), skip it.
                     if let Some((url, start, start_line)) = pending_link.take() {
+                        // Lines the link text was split across before this one.
+                        let earlier: Vec<_> = (start_line..lines.len())
+                            .map(|l| {
+                                let from = if l == start_line { start } else { 0 };
+                                (l, from..lines[l].spans.len())
+                            })
+                            .filter(|(_, range)| !range.is_empty())
+                            .collect();
                         let start = if start_line == lines.len() { start } else { 0 };
                         let end = current_spans.len();
                         if end > start {
@@ -641,6 +675,7 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
                                 url,
                                 line_idx: lines.len(),
                                 span_range: start..end,
+                                earlier,
                             });
                         }
                     }
@@ -734,10 +769,12 @@ impl Component for MarkdownPanel {
         // the same line/span layout `cached_text` holds.
         if let Some(idx) = self.focused_link_index
             && let Some(link) = self.links.borrow().get(idx)
-            && let Some(line) = text.lines.get_mut(link.line_idx)
         {
-            for span in line.spans.get_mut(link.span_range.clone()).into_iter().flatten() {
-                span.style = span.style.add_modifier(Modifier::REVERSED);
+            for (line_idx, range) in link.segments() {
+                let Some(line) = text.lines.get_mut(line_idx) else { continue };
+                for span in line.spans.get_mut(range).into_iter().flatten() {
+                    span.style = span.style.add_modifier(Modifier::REVERSED);
+                }
             }
         }
         let paragraph =
@@ -1321,6 +1358,43 @@ mod tests {
             !a_cell.modifier.contains(Modifier::REVERSED),
             "highlight should not persist on an unfocused panel"
         );
+    }
+
+    #[test]
+    fn every_line_of_a_split_link_is_clickable() {
+        let mut panel = link_panel("[multi\nline link](https://wrapped.test)");
+        let area = Rect::new(0, 0, 30, 4);
+        panel.render(area, &mut Buffer::empty(area));
+        // Row 0 holds "multi", row 1 "line link".
+        assert!(click(&mut panel, 1, 0), "first line of the link");
+        assert_eq!(panel.focused_link_url().as_deref(), Some("https://wrapped.test"));
+        panel.focused_link_index = None;
+        assert!(click(&mut panel, 1, 1), "last line of the link");
+    }
+
+    #[test]
+    fn clicks_on_a_wide_glyph_continuation_hit_the_link() {
+        let mut panel = link_panel("[界](https://a.test) x");
+        let area = Rect::new(0, 0, 20, 2);
+        panel.render(area, &mut Buffer::empty(area));
+        assert!(click(&mut panel, 1, 0), "second cell of 界");
+        assert_eq!(panel.focused_link_url().as_deref(), Some("https://a.test"));
+        panel.focused_link_index = None;
+        assert!(!click(&mut panel, 2, 0), "the space after it is not the link");
+    }
+
+    #[test]
+    fn clicks_on_the_scrollbar_do_not_hit_links() {
+        // Long enough to scroll; a link reaching the last column.
+        let mut md = String::from("[aaaaaaaaaa](https://a.test)\n\n");
+        for i in 0..10 {
+            md.push_str(&format!("line {i}\n\n"));
+        }
+        let mut panel = link_panel(&md);
+        let area = Rect::new(0, 0, 10, 3);
+        panel.render(area, &mut Buffer::empty(area));
+        assert!(!click(&mut panel, 9, 0), "the scrollbar column");
+        assert!(click(&mut panel, 8, 0));
     }
 
     #[test]

@@ -3521,19 +3521,41 @@ impl BrowserLayout {
     }
 }
 
-/// Shorten `text` to at most `max` characters by replacing its middle with
-/// `…`, keeping both the host (start) and the specific page (end) readable.
+/// Shorten `text` to at most `max` terminal columns by replacing its middle
+/// with `…`, keeping both the host (start) and the specific page (end)
+/// readable. Widths are display columns, so wide characters count double.
 fn truncate_middle(text: &str, max: usize) -> String {
-    let count = text.chars().count();
-    if count <= max || max < 3 {
+    use unicode_width::UnicodeWidthChar;
+    let width = |c: char| c.width().unwrap_or(0);
+    if text.chars().map(width).sum::<usize>() <= max {
         return text.to_string();
     }
+    if max == 0 {
+        return String::new();
+    }
+    // One column goes to the ellipsis; the rest splits between both ends.
     let keep = max - 1;
-    let head = keep.div_ceil(2);
-    let tail = keep - head;
-    let start: String = text.chars().take(head).collect();
-    let end: String = text.chars().skip(count - tail).collect();
-    format!("{start}…{end}")
+    let (head_budget, tail_budget) = (keep.div_ceil(2), keep / 2);
+    let mut head = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        if used + width(c) > head_budget {
+            break;
+        }
+        used += width(c);
+        head.push(c);
+    }
+    let mut tail: Vec<char> = Vec::new();
+    let mut used = 0;
+    for c in text.chars().rev() {
+        if used + width(c) > tail_budget {
+            break;
+        }
+        used += width(c);
+        tail.push(c);
+    }
+    tail.reverse();
+    format!("{head}…{}", tail.into_iter().collect::<String>())
 }
 
 /// Render mode for the browser layout.
@@ -3663,11 +3685,20 @@ mod tests {
     #[test]
     fn truncate_middle_keeps_both_ends() {
         use super::truncate_middle;
+        use unicode_width::UnicodeWidthStr;
         assert_eq!(truncate_middle("https://a.test", 48), "https://a.test");
         assert_eq!(truncate_middle("https://a.test", usize::MAX), "https://a.test");
         assert_eq!(truncate_middle("abcdefghij", 7), "abc…hij");
         assert_eq!(truncate_middle("abcdefghij", 6), "abc…ij");
-        assert_eq!(truncate_middle("abcdefghij", 6).chars().count(), 6);
+        // Tiny budgets are honored.
+        assert_eq!(truncate_middle("abcdefghij", 0), "");
+        assert_eq!(truncate_middle("abcdefghij", 1), "…");
+        assert_eq!(truncate_middle("abcdefghij", 2), "a…");
+        // Wide characters count two columns each.
+        let url = "https://a.test/界界界界界界界界界界/page";
+        let short = truncate_middle(url, 32);
+        assert!(short.width() <= 32, "{short} is {} columns", short.width());
+        assert!(short.ends_with("/page"), "{short}");
     }
 
     use super::*;
