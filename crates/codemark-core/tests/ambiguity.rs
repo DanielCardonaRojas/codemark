@@ -457,8 +457,24 @@ fn sweep_extra_paths() {
     for dir in std::env::split_paths(&paths) {
         let mut files = Vec::new();
         files_under(&dir, &mut files);
+        let started = std::time::Instant::now();
         let swept = sweep(&dir, &files);
-        eprintln!("sweep over {}:\n{}", dir.display(), counts(&swept));
+        let elapsed = started.elapsed();
+        eprintln!(
+            "sweep over {} ({} landmarks, {:.1} ms each):\n{}",
+            dir.display(),
+            swept.len(),
+            elapsed.as_secs_f64() * 1000.0 / swept.len().max(1) as f64,
+            counts(&swept)
+        );
+        let mut by_kind = BTreeMap::<(&str, Outcome), usize>::new();
+        for s in swept.iter().filter(|s| s.result.outcome != Outcome::Unique) {
+            let kind = s.key.rsplit(' ').next().unwrap_or("");
+            *by_kind.entry((kind, s.result.outcome)).or_default() += 1;
+        }
+        for ((kind, outcome), n) in &by_kind {
+            eprintln!("  {n:>5} {kind} {outcome}");
+        }
         for s in swept.iter().filter(|s| s.result.outcome != Outcome::Unique).take(40) {
             eprintln!("  {} {}: {}", s.key, s.result.outcome, s.result.detail);
         }
