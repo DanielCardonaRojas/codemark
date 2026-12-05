@@ -302,7 +302,10 @@ impl MouseSelector {
                 if text.is_empty() { MouseOutcome::Consumed } else { MouseOutcome::Copy(text) }
             }
             // Scrolling moves the text under a painted selection.
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => {
                 self.clear();
                 MouseOutcome::PassThrough
             }
