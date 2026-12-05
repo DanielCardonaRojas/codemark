@@ -2352,45 +2352,37 @@ impl RightPane {
         }
     }
 
-    /// Get the markdown content from the currently focused markdown panel.
-    /// Returns the content from the Details panel when focused on Details,
-    /// or from the Info tab's markdown panel when the Info tab is selected.
-    /// Returns None if there's no content or the preview state is cleared.
-    pub fn active_markdown_content(&self) -> Option<&str> {
-        // When showing a live collection overview, the markdown is the overview
-        // itself (there are no per-step bookmarks loaded).
+    /// The markdown panel the user is looking at: the collection overview while
+    /// it is shown, else the Details panel's markdown tab when Details is
+    /// focused, else the Steps panel's Info tab when it is selected. `None`
+    /// when the preview state is cleared.
+    pub fn active_markdown_panel(&self) -> Option<&crate::component::MarkdownPanel> {
         if self.overview_active {
-            return Some(self.overview.markdown()).filter(|m| !m.trim().is_empty());
+            return Some(&self.overview);
         }
-
-        // Return None if there are no steps loaded (preview state is cleared)
         if self.steps_data.is_empty() {
             return None;
         }
-
-        let content = match self.focused {
-            RightPaneFocus::Details => {
-                if let Some(crate::browser::TabContent::Markdown(md)) =
-                    self.details.panels.get(self.details.tabs.selected_index())
-                {
-                    Some(md.markdown())
-                } else {
-                    None
-                }
-            }
+        match self.focused {
+            RightPaneFocus::Details => self.details.get_markdown(),
             RightPaneFocus::Comments => None,
-            RightPaneFocus::Steps => {
-                // Only return markdown if the Info tab is selected
-                if self.steps.tabs.selected_index() == INFO_TAB_INDEX {
-                    self.steps.get_markdown().map(|m| m.markdown())
-                } else {
-                    None
-                }
+            RightPaneFocus::Steps if self.steps.tabs.selected_index() == INFO_TAB_INDEX => {
+                self.steps.get_markdown()
             }
-        };
+            RightPaneFocus::Steps => None,
+        }
+    }
 
-        // Filter out empty or whitespace-only content
-        content.filter(|m| !m.trim().is_empty())
+    /// Get the markdown content from the currently focused markdown panel
+    /// (see [`Self::active_markdown_panel`]). `None` when there is no content.
+    pub fn active_markdown_content(&self) -> Option<&str> {
+        self.active_markdown_panel().map(|md| md.markdown()).filter(|m| !m.trim().is_empty())
+    }
+
+    /// The URL of the link focused (`n`/`N` or a click) in the active markdown
+    /// panel, if any.
+    pub fn focused_link_url(&self) -> Option<String> {
+        self.active_markdown_panel()?.focused_link_url()
     }
 }
 
