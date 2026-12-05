@@ -802,10 +802,7 @@ impl RightPane {
                 }
             }
 
-            if let Ok(abs_path) =
-                codemark_core::git::context::resolve_bookmark_file_path(&file_path, db.path())
-            {
-                let abs_path = self.active_checkout.locate(&abs_path);
+            if let Ok(abs_path) = self.active_checkout.path_of(&file_path, db.path()) {
                 self.steps_data = vec![StepData {
                     file_path: abs_path.to_string_lossy().to_string(),
                     line_number,
@@ -1182,8 +1179,9 @@ impl RightPane {
             }
         }
 
-        let abs = codemark_core::git::context::resolve_bookmark_file_path(&file_path, db.path())
-            .map(|p| checkout.locate(&p).to_string_lossy().to_string())
+        let abs = checkout
+            .path_of(&file_path, db.path())
+            .map(|p| p.to_string_lossy().to_string())
             .unwrap_or(file_path);
         (abs, line_number, line_end, resolution)
     }
@@ -1318,16 +1316,15 @@ impl RightPane {
                 ));
             }
 
-            let abs_path = codemark_core::git::context::resolve_bookmark_file_path(
-                &result.file_path,
-                db.path(),
-            )?;
-            // Parse through the provider with the main-checkout path (it
-            // re-roots); show and open the file where it actually lives.
-            let (_tree, source) = cache.get_or_parse(&abs_path, provider).await?;
+            // Parse through the provider with the unresolved main-checkout
+            // path (it re-roots); show and open the file where it lives.
+            let main_path =
+                codemark_core::git::context::main_checkout_path(&result.file_path, db.path())?;
+            let (_tree, source) = cache.get_or_parse(&main_path, provider).await?;
+            let abs_path = checkout.path_of(&result.file_path, db.path())?;
 
             Ok::<_, codemark_core::error::Error>(LiveLocation {
-                abs_path: checkout.locate(&abs_path).to_string_lossy().to_string(),
+                abs_path: abs_path.to_string_lossy().to_string(),
                 start_line: result.start_line,
                 end_line: result.end_line,
                 byte_range: result.byte_range,
@@ -1565,10 +1562,7 @@ impl RightPane {
                 }
 
                 // Resolve absolute path
-                if let Ok(abs_path) =
-                    codemark_core::git::context::resolve_bookmark_file_path(&file_path, db.path())
-                {
-                    let abs_path = self.active_checkout.locate(&abs_path);
+                if let Ok(abs_path) = self.active_checkout.path_of(&file_path, db.path()) {
                     let health = bookmark_health(&bm, db, self.cached_head_commit.as_deref());
                     new_steps.push(StepData {
                         file_path: abs_path.to_string_lossy().to_string(),

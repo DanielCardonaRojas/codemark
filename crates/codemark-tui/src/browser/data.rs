@@ -33,7 +33,11 @@ pub async fn perform_heal(
         HealTarget::Bookmark(bookmark_id) => {
             let bm_result = db.get_bookmark(&bookmark_id);
             if let Ok(Some(bm)) = bm_result {
-                match heal::heal_bookmark(&db, &bm, &config, &heal_options).await {
+                // Heal against the code the preview shows: the worktree of a
+                // collection holding the bookmark, if any.
+                let checkout =
+                    super::worktree_cache::for_db(&db_path).checkout_for_bookmark(&db, &bm);
+                match heal::heal_bookmark_in(&db, &bm, &config, &heal_options, &checkout).await {
                     Ok(result) => {
                         let status = match result.new_health {
                             BookmarkHealth::Active => "Active",
@@ -61,7 +65,14 @@ pub async fn perform_heal(
             }
         }
         HealTarget::Collection(collection_id) => {
-            match heal::heal_collection(&db, &collection_id, &config, &heal_options).await {
+            // Heal every step in the worktree the collection is read from.
+            let checkout = match db.get_collection_by_id(&collection_id) {
+                Ok(Some(c)) => super::worktree_cache::for_db(&db_path).checkout_for_collection(&c),
+                _ => codemark_core::git::checkout::Checkout::Main,
+            };
+            match heal::heal_collection_in(&db, &collection_id, &config, &heal_options, &checkout)
+                .await
+            {
                 Ok(result) => {
                     let msg = if result.skipped > 0 {
                         format!("Healed {}, skipped {}", result.healed, result.skipped)

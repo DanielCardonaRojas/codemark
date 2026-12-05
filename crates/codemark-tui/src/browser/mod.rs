@@ -2748,8 +2748,6 @@ impl BrowserLayout {
 
     /// Open a bookmark directly in the editor (used for ContentPanel bookmarks).
     fn open_bookmark_in_editor(&mut self, bookmark: Bookmark) {
-        use codemark_core::git::context::resolve_bookmark_file_path;
-
         let Some(codemark_dir) = self.db().path().parent() else {
             return;
         };
@@ -2792,8 +2790,8 @@ impl BrowserLayout {
             let db = self.workspace.focus_db();
             self.right_pane.checkout_for_bookmark(db, &bookmark.id)
         };
-        let absolute_path = match resolve_bookmark_file_path(&relative_path, self.db().path()) {
-            Ok(p) => checkout.locate(&p).to_string_lossy().to_string(),
+        let absolute_path = match checkout.path_of(&relative_path, self.db().path()) {
+            Ok(p) => p.to_string_lossy().to_string(),
             Err(_) => {
                 tracing::warn!(
                     target: "codemark::shell",
