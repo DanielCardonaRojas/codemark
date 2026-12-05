@@ -148,8 +148,9 @@ pub async fn resolve(
     db_path: &Path,
     provider: &dyn crate::vfs::FileProvider,
 ) -> Result<ResolutionResult> {
-    // Resolve relative path to absolute for file reading
-    let path = git_context::resolve_bookmark_file_path(&bookmark.file_path, db_path)?;
+    // The main-checkout path, unresolved: the provider re-roots it into a
+    // worktree before following any symlinks (see `main_checkout_path`).
+    let path = git_context::main_checkout_path(&bookmark.file_path, db_path)?;
     let (tree, source) = cache.get_or_parse(&path, provider).await?;
     let source_bytes = source.as_bytes();
 

@@ -19,6 +19,7 @@ mod text_area;
 mod transfer;
 mod types;
 mod workspace;
+pub(crate) mod worktree_cache;
 
 pub use left_pane::LeftPane;
 pub use right_pane::{RightPane, RightPaneFocus};
@@ -1841,6 +1842,7 @@ impl BrowserLayout {
         let mut matched_remote_ids = std::collections::HashSet::new();
         // Tours are focus-repo scoped, so key live health by the focus root.
         let focus_root = db_repo_root(self.db());
+        let worktrees = worktree_cache::for_db(self.db().path());
         if let Ok(collections) = self.db().list_collections() {
             for (c, count) in collections {
                 let is_tour = c.published_at.is_some() || c.imported_from_url.is_some();
@@ -1858,6 +1860,7 @@ impl BrowserLayout {
                         _ => branch,
                     };
                     let item = PanelItem::new(&c.name)
+                        .linked_worktree(worktree_cache::in_linked_worktree(&worktrees, &c))
                         .secondary_text(secondary)
                         .metadata(format!("{count} steps"))
                         .health(health)
@@ -2745,8 +2748,6 @@ impl BrowserLayout {
 
     /// Open a bookmark directly in the editor (used for ContentPanel bookmarks).
     fn open_bookmark_in_editor(&mut self, bookmark: Bookmark) {
-        use codemark_core::git::context::resolve_bookmark_file_path;
-
         let Some(codemark_dir) = self.db().path().parent() else {
             return;
         };
@@ -2789,8 +2790,8 @@ impl BrowserLayout {
             let db = self.workspace.focus_db();
             self.right_pane.checkout_for_bookmark(db, &bookmark.id)
         };
-        let absolute_path = match resolve_bookmark_file_path(&relative_path, self.db().path()) {
-            Ok(p) => checkout.locate(&p).to_string_lossy().to_string(),
+        let absolute_path = match checkout.path_of(&relative_path, self.db().path()) {
+            Ok(p) => p.to_string_lossy().to_string(),
             Err(_) => {
                 tracing::warn!(
                     target: "codemark::shell",
@@ -2943,6 +2944,7 @@ impl BrowserLayout {
         for (root, db) in dbs {
             let repo_name = tabbed_panel::repo_display_name(root);
             let root_key = root.to_string_lossy().into_owned();
+            let worktrees = worktree_cache::for_db(db.path());
 
             // 1. Update Tours/Collections
             if let Ok(collections) = db.list_collections() {
@@ -2970,8 +2972,10 @@ impl BrowserLayout {
 
                         let is_published = c.published_at.is_some();
                         let is_tour = is_published || c.imported_from_url.is_some();
+                        let linked = worktree_cache::in_linked_worktree(&worktrees, &c);
                         let branch = c.created_branch.unwrap_or_else(|| "main".to_string());
                         let mut item = PanelItem::new(&c.name)
+                            .linked_worktree(linked)
                             .secondary_text(&branch)
                             .metadata(format!("{count} steps"))
                             .health(health)
@@ -2986,6 +2990,7 @@ impl BrowserLayout {
                         if is_tour {
                             // Tours are strictly single-repo, no multi-tag needed
                             let tour_item = PanelItem::new(c.name)
+                                .linked_worktree(linked)
                                 .secondary_text(branch)
                                 .metadata(format!("{count} steps"))
                                 .health(health)

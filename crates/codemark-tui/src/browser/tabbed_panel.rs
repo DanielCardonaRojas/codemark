@@ -531,9 +531,11 @@ impl TabbedPanel {
     ) -> (Vec<PanelItem>, Vec<PanelItem>, Vec<PanelItem>) {
         let mut collections_items = Vec::new();
         let mut tours_items = Vec::new();
+        let worktrees = super::worktree_cache::for_db(db.path());
 
         if let Ok(collections) = db.list_collections() {
             for (c, count) in collections {
+                let linked = super::worktree_cache::in_linked_worktree(&worktrees, &c);
                 let health = super::collection_health_status(
                     c.health,
                     live.get(&super::health_key(repo_root, &c.id)).copied(),
@@ -545,6 +547,7 @@ impl TabbedPanel {
 
                 // Collections item - shows publish icon
                 let collection_item = PanelItem::new(&name)
+                    .linked_worktree(linked)
                     .secondary_text(&branch)
                     .metadata(format!("{count} steps"))
                     .health(health)
@@ -558,6 +561,7 @@ impl TabbedPanel {
                 let is_tour = is_published || c.imported_from_url.is_some();
                 if is_tour {
                     let tour_item = PanelItem::new(&name)
+                        .linked_worktree(linked)
                         .secondary_text(&branch)
                         .metadata(format!("{count} steps"))
                         .health(health)
@@ -1635,5 +1639,44 @@ mod tests {
         assert_eq!(panel.tabs.selected_index(), 0);
         assert!(!panel.take_tab_changed());
         assert!(panel.active_panel().unwrap().is_filtered());
+    }
+
+    /// Only a collection whose branch is checked out in a *linked* worktree is
+    /// marked; one on the main checkout's branch or on a branch with no
+    /// worktree is not.
+    #[test]
+    fn only_collections_in_a_linked_worktree_are_marked() {
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        let (tmp, root, db) = temp_repo("repo", |db| {
+            for (id, branch) in [("in-wt", "feature-x"), ("on-main", "main"), ("no-wt", "gone")] {
+                let mut c = sample_collection(id, id, "2026-01-01T00:00:00Z");
+                c.created_branch = Some(branch.to_string());
+                db.insert_collection(&c).unwrap();
+            }
+        });
+        std::fs::write(root.join(".gitignore"), ".codemark/\n").unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        git(&root, &["branch", "feature-x"]);
+        let wt = tmp.path().join("wt");
+        git(&root, &["worktree", "add", "-q", wt.to_str().unwrap(), "feature-x"]);
+
+        let empty = std::collections::HashMap::new();
+        let (_, collections, _) = TabbedPanel::build_content_items(&db, &empty, &empty, None);
+        let linked: Vec<&str> =
+            collections.iter().filter(|i| i.is_linked_worktree()).map(|i| i.text()).collect();
+        assert_eq!(linked, vec!["in-wt"]);
     }
 }

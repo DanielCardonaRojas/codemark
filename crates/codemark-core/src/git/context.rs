@@ -560,6 +560,16 @@ pub fn repo_root_for_db(db_path: &Path) -> Result<PathBuf> {
     Ok(base_path)
 }
 
+/// A bookmark's file in the main checkout, joined but *not* canonicalized.
+///
+/// Used as the path handed to a [`FileProvider`](crate::vfs::FileProvider):
+/// a worktree provider re-roots it before touching disk, so it must not have
+/// followed the main checkout's symlinks first (a `src -> legacy` link on
+/// main would otherwise send a worktree read to `legacy/`).
+pub fn main_checkout_path(file_path: &str, db_path: &Path) -> Result<PathBuf> {
+    Ok(repo_root_for_db(db_path)?.join(file_path))
+}
+
 /// Resolve a bookmark's file path to an absolute path.
 ///
 /// Bookmarks store file paths relative to the repo root. This function

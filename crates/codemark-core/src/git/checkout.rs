@@ -227,21 +227,18 @@ impl Checkout {
         Err(Error::NotCheckedOut { branch: branch.clone(), file: bookmark.file_path.clone() })
     }
 
-    /// Map a main-checkout path (as produced by `resolve_bookmark_file_path`)
-    /// to where the file actually lives in this checkout. Used for what is
-    /// shown and opened in an editor, never fed back into [`Self::provider`]
-    /// (which re-roots on its own).
-    pub fn locate(&self, main_path: &Path) -> PathBuf {
-        let Checkout::Worktree { main_root, root, .. } = self else {
-            return main_path.to_path_buf();
-        };
-        let canonical_main = std::fs::canonicalize(main_root).ok();
-        [Some(main_root.as_path()), canonical_main.as_deref()]
-            .into_iter()
-            .flatten()
-            .find_map(|r| main_path.strip_prefix(r).ok())
-            .map(|rel| root.join(rel))
-            .unwrap_or_else(|| main_path.to_path_buf())
+    /// Where a bookmark's file (`file_path`, repo-relative) lives in this
+    /// checkout: what is shown and opened in an editor.
+    ///
+    /// In a linked worktree the relative path is joined onto the worktree
+    /// root directly, so only that worktree's symlinks apply. Otherwise it is
+    /// [`resolve_bookmark_file_path`](crate::git::context::resolve_bookmark_file_path),
+    /// as before.
+    pub fn path_of(&self, file_path: &str, db_path: &Path) -> Result<PathBuf> {
+        match self {
+            Checkout::Worktree { root, .. } => Ok(root.join(file_path)),
+            _ => crate::git::context::resolve_bookmark_file_path(file_path, db_path),
+        }
     }
 }
 
@@ -441,8 +438,9 @@ mod tests {
             read(&checkout, &r.root, "only_on_feature.rs").await.unwrap(),
             "fn feature() {}\n"
         );
+        let db_path = r.root.join(".codemark").join("codemark.db");
         assert_eq!(
-            checkout.locate(&r.root.join("only_on_feature.rs")),
+            checkout.path_of("only_on_feature.rs", &db_path).unwrap(),
             wt_root.join("only_on_feature.rs")
         );
     }
@@ -467,6 +465,30 @@ mod tests {
             matches!(err, Error::NotCheckedOut { ref branch, .. } if branch == "feature"),
             "{err:?}"
         );
+    }
+
+    /// A symlink in the main checkout must not redirect a worktree read: the
+    /// relative path is mapped into the worktree before any link is followed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn main_checkout_symlinks_do_not_redirect_worktree_reads() {
+        let r = Repo::new();
+        let wt_root = r.add_worktree("feature");
+        // Main: src -> legacy. Worktree: a real src/ with the file.
+        fs::create_dir_all(r.root.join("legacy")).unwrap();
+        fs::write(r.root.join("legacy/a.rs"), "fn main_legacy() {}\n").unwrap();
+        std::os::unix::fs::symlink(r.root.join("legacy"), r.root.join("src")).unwrap();
+        fs::create_dir_all(wt_root.join("src")).unwrap();
+        fs::write(wt_root.join("src/a.rs"), "fn feature() {}\n").unwrap();
+
+        let db_path = r.root.join(".codemark").join("codemark.db");
+        let checkout = Worktrees::discover(&r.root).checkout_for_branch(Some("feature"));
+        let main_path = crate::git::context::main_checkout_path("src/a.rs", &db_path).unwrap();
+        assert_eq!(
+            checkout.provider().read_file(&main_path, None).await.unwrap(),
+            "fn feature() {}\n"
+        );
+        assert_eq!(checkout.path_of("src/a.rs", &db_path).unwrap(), wt_root.join("src/a.rs"));
     }
 
     /// A fork's own branch wins when it is checked out, even in the main
