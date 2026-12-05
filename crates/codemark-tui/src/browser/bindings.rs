@@ -33,8 +33,13 @@ impl BrowserLayout {
             ("]", "Next tab"),
         ];
         // Mirrors `focus_column`: two columns (landscape), and neither the search bar nor
-        // the filter input, whose arrows move the text cursor.
-        if !self.is_portrait() && !matches!(self.focus, FocusArea::Search | FocusArea::Filter) {
+        // the filter input, whose arrows move the text cursor, nor a collection's steps,
+        // which the arrows page through.
+        let arrows_page_steps = self.arrows_page_steps();
+        if !self.is_portrait()
+            && !arrows_page_steps
+            && !matches!(self.focus, FocusArea::Search | FocusArea::Filter)
+        {
             bindings.push(("←/→", "Switch column"));
         }
 
@@ -142,8 +147,13 @@ impl BrowserLayout {
                 if self.right_pane.link_navigation_available() {
                     bindings.push(("n/N", "Cycle links"));
                 }
-                bindings.push(("h", "Previous step"));
-                bindings.push(("l", "Next step"));
+                if self.arrows_page_steps() {
+                    bindings.push(("←/h", "Previous step"));
+                    bindings.push(("→/l", "Next step"));
+                } else {
+                    bindings.push(("h", "Previous step"));
+                    bindings.push(("l", "Next step"));
+                }
                 bindings.push(("H", "Heal"));
                 bindings.push(("↑", "Focus steps"));
                 bindings.push(("↓", "Focus details"));

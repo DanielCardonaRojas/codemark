@@ -65,7 +65,7 @@ These work from anywhere (except while typing in the search bar, unless noted):
 |-----|--------|
 | `1`–`5` | Jump to pane (matches the `[N]` border badge) |
 | `Tab` / `Shift+Tab` | Cycle focus between the panes of a column |
-| `←` / `→` | Move focus to the other column, back to the pane it last had focused |
+| `←` / `→` | Move focus to the other column, back to the pane it last had focused (while an entered collection with more than one step shows its pager, they page the steps instead; use `Esc` or a pane number to go back) |
 | `[` / `]` | Previous / next tab within the focused panel |
 | `+` / `=` | Grow the focused pane |
 | `-` / `_` | Shrink the focused pane |
@@ -113,8 +113,8 @@ picked up when the terminal regains focus.
 | `j` / `↓` | lists, code, markdown | Move down (wraps) |
 | `k` / `↑` | lists, code, markdown | Move up (wraps) |
 | `J` / `K` | global | Scroll the visible preview by 5 lines |
-| `h` | right pane | Previous step in a collection |
-| `l` | right pane | Next step in a collection |
+| `h` / `←` | right pane | Previous step in a collection (`←` only while the step pager shows: more than one step, details not expanded) |
+| `l` / `→` | right pane | Next step in a collection (`→` likewise) |
 | `n` / `N` | markdown | Focus next / previous link |
 | `Enter` | markdown | Open the focused link |
 

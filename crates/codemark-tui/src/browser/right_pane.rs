@@ -2155,6 +2155,31 @@ impl RightPane {
         self.leave_hidden_comments();
     }
 
+    /// Whether this pane has a step pager to draw: an entered collection with
+    /// more than one step. An expanded details pane can still hide it, which
+    /// only the layout knows (see `BrowserLayout::arrows_page_steps`).
+    pub fn has_step_pager(&self) -> bool {
+        !self.overview_active && self.pager_total > 1
+    }
+
+    /// Page one step forward or back, clamped to the collection's ends.
+    pub fn page_step(&mut self, forward: bool) {
+        if forward && self.pager_current + 1 < self.pager_total {
+            self.pager_current += 1;
+            self.needs_preview_update = true;
+        } else if !forward && self.pager_current > 0 {
+            self.pager_current -= 1;
+            self.needs_preview_update = true;
+        }
+        tracing::debug!(
+            target: "codemark::ui",
+            step = self.pager_current,
+            total = self.pager_total,
+            forward,
+            "paged collection steps"
+        );
+    }
+
     /// Move focus to the preview when the focused comment list isn't drawn.
     fn leave_hidden_comments(&mut self) {
         if self.focused == RightPaneFocus::Comments
@@ -2259,8 +2284,10 @@ impl RightPane {
         // Handle navigation within right pane if not handled by components
         if let Event::Key(key) = event {
             match key.code {
-                // h/l page the steps from either section; the arrows are
-                // left to the layout, which moves between columns with them.
+                // h/l page the steps from either section. The arrows page
+                // them too, but the layout decides that (see
+                // `BrowserLayout::arrows_page_steps`): it knows whether an
+                // expanded details pane hides the pager.
                 ratatui::crossterm::event::KeyCode::Char('h') => {
                     if self.pager_current > 0 {
                         self.pager_current = self.pager_current.saturating_sub(1);

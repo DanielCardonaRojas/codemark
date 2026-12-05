@@ -122,9 +122,10 @@ impl BrowserLayout {
             return true;
         }
 
-        // `←`/`→` switch columns, after delegation so a pane that uses the
-        // arrows itself (the search input, the code preview's column cursor)
-        // keeps them.
+        // `←`/`→` page an entered collection's steps while its pager is
+        // drawn, and switch columns otherwise. After delegation so a pane that
+        // uses the arrows itself (the search input, the code preview's column
+        // cursor) keeps them.
         if let Event::Key(key) = event
             && key.modifiers.is_empty()
             && self.should_handle_keybindings()
@@ -134,10 +135,17 @@ impl BrowserLayout {
                 ratatui::crossterm::event::KeyCode::Left => Some(false),
                 _ => None,
             };
-            if let Some(right) = right
-                && self.focus_column(right)
-            {
-                return true;
+            if let Some(right) = right {
+                if self.arrows_page_steps() {
+                    // Consumed even at either end, so `←` on the first step
+                    // doesn't jump columns mid-paging.
+                    self.right_pane.page_step(right);
+                    self.debounce_step_preview();
+                    return true;
+                }
+                if self.focus_column(right) {
+                    return true;
+                }
             }
         }
 
