@@ -38,6 +38,18 @@ pub async fn perform_heal(
                 let checkout =
                     super::worktree_cache::for_db(&db_path).checkout_for_bookmark(&db, &bm);
                 match heal::heal_bookmark_in(&db, &bm, &config, &heal_options, &checkout).await {
+                    // Nothing was checked: say why instead of "Already …".
+                    Ok(result) if result.was_skipped => {
+                        let msg = match checkout.branch() {
+                            Some(branch) if checkout.ensure_present(&bm, &db_path).is_err() => {
+                                format!(
+                                    "Skipped: on branch {branch}, which no worktree has checked out"
+                                )
+                            }
+                            _ => "Skipped: not healable from this checkout".to_string(),
+                        };
+                        let _ = event_handler.send(Event::HealComplete(msg, false));
+                    }
                     Ok(result) => {
                         let status = match result.new_health {
                             BookmarkHealth::Active => "Active",

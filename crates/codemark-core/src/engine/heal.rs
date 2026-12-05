@@ -168,6 +168,13 @@ pub async fn heal_bookmark_in(
         });
     }
 
+    // Not in any checkout outranks a missing grammar: skip either way, so a
+    // collection heal counts it as skipped, not failed.
+    if let Err(Error::NotCheckedOut { branch, .. }) = checkout.ensure_present(bookmark, db.path()) {
+        tracing::debug!(target: "codemark::resolution", bookmark_id = %bookmark.id, branch, "heal skipped: branch not checked out");
+        return Ok(skipped());
+    }
+
     // Parse the language
     let Ok(lang) = bookmark.grammar() else {
         return Ok(HealResult {
@@ -686,5 +693,13 @@ mod tests {
         assert!(result.was_skipped, "{result:?}");
         assert_eq!(result.new_health, BookmarkHealth::Active);
         assert_eq!(db.list_resolutions(&bm.id, 100).unwrap().len(), before, "nothing recorded");
+
+        // Still skipped (not failed) when the language has no grammar either.
+        let mut no_grammar = bm.clone();
+        no_grammar.language = "no-such-language".to_string();
+        let result = heal_bookmark_in(&db, &no_grammar, &Config::default(), &options, &checkout)
+            .await
+            .unwrap();
+        assert!(result.was_skipped, "{result:?}");
     }
 }
