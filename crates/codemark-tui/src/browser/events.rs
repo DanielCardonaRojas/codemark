@@ -686,19 +686,26 @@ impl BrowserLayout {
                     }
                     // Mirror the live status into the open step so the preview
                     // border label and pager dots stay in sync with the list dots.
-                    // A collection read from a worktree resolves its steps
-                    // itself; a bookmark-level dot may come from another of
-                    // the bookmark's collections, so don't mirror it in.
-                    let open_in_main = matches!(
-                        self.right_pane.active_checkout,
-                        codemark_core::git::checkout::Checkout::Main
-                    );
-                    for step in self.right_pane.steps_data.iter_mut().filter(|_| open_in_main) {
-                        // Only update if the active preview matches the repo (tours are single-repo)
-                        let active_repo = self.right_pane.active_repo_root.as_deref();
-                        let match_repo =
-                            repo_root.as_deref() == active_repo || active_repo.is_none();
-                        if step.bookmark.id == *bookmark_id && match_repo {
+                    // The dot was computed in the bookmark's own checkout
+                    // (the worktree of *some* collection holding it). Mirror it
+                    // only when that is the checkout the open view reads, so a
+                    // bookmark shared by a main-branch and a feature-branch
+                    // collection can't overwrite one with the other's result.
+                    let active_repo = self.right_pane.active_repo_root.as_deref();
+                    let match_repo = repo_root.as_deref() == active_repo || active_repo.is_none();
+                    let shown =
+                        self.right_pane.steps_data.iter().any(|s| s.bookmark.id == *bookmark_id);
+                    if !(match_repo && shown) {
+                        continue;
+                    }
+                    let db = self.workspace.db_for(repo_root.as_deref());
+                    let same_checkout = self.right_pane.checkout_for_bookmark(db, bookmark_id)
+                        == self.right_pane.active_checkout;
+                    if !same_checkout {
+                        continue;
+                    }
+                    for step in &mut self.right_pane.steps_data {
+                        if step.bookmark.id == *bookmark_id {
                             step.health = health;
                         }
                     }
