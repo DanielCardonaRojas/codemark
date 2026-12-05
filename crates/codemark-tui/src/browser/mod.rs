@@ -2562,8 +2562,25 @@ impl BrowserLayout {
         targets
     }
 
-    /// Get current filters/metadata for the status bar.
-    pub fn get_status_metadata(&self) -> Line<'_> {
+    /// Get current filters/metadata for the status bar. `max_width` is the
+    /// room the status bar gives it (see [`crate::ui::status_metadata_budget`]);
+    /// a focused link's URL is shortened to fit.
+    pub fn get_status_metadata(&self, max_width: usize) -> Line<'_> {
+        // A focused link's destination replaces the usual metadata: rendered
+        // markdown shows only the link text, so this is where its URL shows.
+        if self.focus == FocusArea::Main
+            && let Some(url) = self.right_pane.focused_link_url()
+        {
+            const LABEL: &str = "Link: ";
+            return Line::from(vec![
+                Span::styled(LABEL, Style::default().fg(crate::theme::palette().dim)),
+                Span::styled(
+                    truncate_middle(&url, max_width.saturating_sub(LABEL.len())),
+                    Style::default().fg(crate::theme::palette().accent).underlined(),
+                ),
+            ]);
+        }
+
         // List every checked repo's display name, so a multi-repo selection
         // shows all of them instead of just the focused one.
         let repo_label = self
@@ -3524,6 +3541,43 @@ impl BrowserLayout {
     }
 }
 
+/// Shorten `text` to at most `max` terminal columns by replacing its middle
+/// with `…`, keeping both the host (start) and the specific page (end)
+/// readable. Widths are display columns, so wide characters count double.
+fn truncate_middle(text: &str, max: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let width = |c: char| c.width().unwrap_or(0);
+    if text.chars().map(width).sum::<usize>() <= max {
+        return text.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    // One column goes to the ellipsis; the rest splits between both ends.
+    let keep = max - 1;
+    let (head_budget, tail_budget) = (keep.div_ceil(2), keep / 2);
+    let mut head = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        if used + width(c) > head_budget {
+            break;
+        }
+        used += width(c);
+        head.push(c);
+    }
+    let mut tail: Vec<char> = Vec::new();
+    let mut used = 0;
+    for c in text.chars().rev() {
+        if used + width(c) > tail_budget {
+            break;
+        }
+        used += width(c);
+        tail.push(c);
+    }
+    tail.reverse();
+    format!("{head}…{}", tail.into_iter().collect::<String>())
+}
+
 /// Render mode for the browser layout.
 enum RenderMode {
     /// Both left and right panes are visible
@@ -3648,6 +3702,25 @@ impl Component for BrowserLayout {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn truncate_middle_keeps_both_ends() {
+        use super::truncate_middle;
+        use unicode_width::UnicodeWidthStr;
+        assert_eq!(truncate_middle("https://a.test", 48), "https://a.test");
+        assert_eq!(truncate_middle("https://a.test", usize::MAX), "https://a.test");
+        assert_eq!(truncate_middle("abcdefghij", 7), "abc…hij");
+        assert_eq!(truncate_middle("abcdefghij", 6), "abc…ij");
+        // Tiny budgets are honored.
+        assert_eq!(truncate_middle("abcdefghij", 0), "");
+        assert_eq!(truncate_middle("abcdefghij", 1), "…");
+        assert_eq!(truncate_middle("abcdefghij", 2), "a…");
+        // Wide characters count two columns each.
+        let url = "https://a.test/界界界界界界界界界界/page";
+        let short = truncate_middle(url, 32);
+        assert!(short.width() <= 32, "{short} is {} columns", short.width());
+        assert!(short.ends_with("/page"), "{short}");
+    }
+
     use super::*;
     use crate::event::{EventHandler, EventHandlerConfig};
     use codemark_core::storage::db::Database;
@@ -4792,7 +4865,7 @@ mod tests {
 
         // Single repo: prefix is "Repo:" and the name comes from the matching
         // metadata row — not the decoy — proving root-keyed resolution.
-        let single = layout.get_status_metadata();
+        let single = layout.get_status_metadata(usize::MAX);
         assert_eq!(single.spans[0].content.as_ref(), "Repo: ");
         assert_eq!(single.spans[1].content.as_ref(), "repo-a");
 
@@ -4801,7 +4874,7 @@ mod tests {
         assert!(layout.workspace.is_multi());
 
         let name_b = tabbed_panel::repo_display_name(&root_b);
-        let multi = layout.get_status_metadata();
+        let multi = layout.get_status_metadata(usize::MAX);
         assert_eq!(multi.spans[0].content.as_ref(), "Repos: ");
         assert_eq!(
             multi.spans[1].content.as_ref(),
