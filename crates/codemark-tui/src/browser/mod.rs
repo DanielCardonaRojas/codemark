@@ -163,8 +163,9 @@ pub struct BrowserLayout {
     pending_notification: Option<HealNotification>,
     /// Event handler for sending custom events
     event_handler: crate::event::EventHandler,
-    /// Clipboard context for copy operations (kept alive for X11 selection ownership)
-    clipboard: Option<copypasta::ClipboardContext>,
+    /// Clipboard for copy operations (keeps the native context alive for X11
+    /// selection ownership; falls back to OSC 52).
+    clipboard: crate::clipboard::Clipboard,
     /// Current size mode for the left pane
     left_pane_size: LeftPaneSize,
     /// Current size mode for the right pane (preview)
@@ -420,7 +421,7 @@ impl BrowserLayout {
             pending_command: None,
             pending_notification: None,
             event_handler,
-            clipboard: None,
+            clipboard: crate::clipboard::Clipboard::new(),
             left_pane_size: LeftPaneSize::Regular,
             right_pane_size: RightPaneSize::Regular,
             details_pane_size: DetailsPaneSize::Regular,
@@ -3481,26 +3482,25 @@ impl BrowserLayout {
         }
     }
 
-    /// Copy text to the system clipboard.
-    /// Keeps the clipboard context alive for the lifetime of the BrowserLayout
-    /// to maintain X11 selection ownership.
-    fn copy_to_clipboard(&mut self, text: &str) -> Result<(), String> {
-        use copypasta::ClipboardProvider;
+    /// Copy text to the system clipboard (native, or OSC 52 over SSH).
+    pub(crate) fn copy_to_clipboard(
+        &mut self,
+        text: &str,
+    ) -> Result<crate::clipboard::CopyOutcome, String> {
+        self.clipboard.copy(text)
+    }
 
-        // Create clipboard context lazily and keep it alive
-        if self.clipboard.is_none() {
-            use copypasta::ClipboardContext;
-            self.clipboard = Some(
-                ClipboardContext::new()
-                    .map_err(|e| format!("Failed to access clipboard: {}", e))?,
-            );
-        }
-
-        if let Some(ref mut ctx) = self.clipboard {
-            ctx.set_contents(text.to_owned())
-                .map_err(|e| format!("Failed to set clipboard contents: {}", e))?;
-        }
-        Ok(())
+    /// Copy `text` and queue a notification: `success_message` when it worked
+    /// (`None` uses the generic "Copied N chars"), the error otherwise.
+    pub(crate) fn copy_and_notify(&mut self, text: &str, success_message: Option<String>) {
+        let notification = match self.copy_to_clipboard(text) {
+            Ok(outcome) => HealNotification {
+                message: success_message.unwrap_or_else(|| outcome.message()),
+                success: true,
+            },
+            Err(e) => HealNotification { message: format!("Failed to copy: {e}"), success: false },
+        };
+        self.pending_notification = Some(notification);
     }
 }
 

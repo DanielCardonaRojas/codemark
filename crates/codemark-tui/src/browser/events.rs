@@ -1965,20 +1965,7 @@ impl BrowserLayout {
                         && let Some(selected) = panel.selected()
                         && let Some(id) = selected.user_data.clone()
                     {
-                        match self.copy_to_clipboard(&id) {
-                            Ok(()) => {
-                                self.pending_notification = Some(HealNotification {
-                                    message: format!("Copied ID: {}", id),
-                                    success: true,
-                                });
-                            }
-                            Err(e) => {
-                                self.pending_notification = Some(HealNotification {
-                                    message: format!("Failed to copy: {}", e),
-                                    success: false,
-                                });
-                            }
-                        }
+                        self.copy_and_notify(&id, Some(format!("Copied ID: {id}")));
                     } else {
                         self.pending_notification = Some(HealNotification {
                             message: "No item selected".to_string(),
@@ -1994,20 +1981,7 @@ impl BrowserLayout {
         if self.focus == FocusArea::Main {
             if let Some(markdown) = self.right_pane.active_markdown_content().map(|m| m.to_owned())
             {
-                match self.copy_to_clipboard(&markdown) {
-                    Ok(()) => {
-                        self.pending_notification = Some(HealNotification {
-                            message: "Copied markdown content".to_string(),
-                            success: true,
-                        });
-                    }
-                    Err(e) => {
-                        self.pending_notification = Some(HealNotification {
-                            message: format!("Failed to copy: {}", e),
-                            success: false,
-                        });
-                    }
-                }
+                self.copy_and_notify(&markdown, Some("Copied markdown content".to_string()));
             } else {
                 self.pending_notification = Some(HealNotification {
                     message: "No markdown content to copy".to_string(),
