@@ -160,11 +160,6 @@ pub struct RightPane {
     /// worktree its branch is checked out in, or the main checkout. Set by the
     /// `load_*` methods; [`Checkout::Main`] when nothing is open.
     pub active_checkout: Checkout,
-    /// Branch → worktree map for the repo of `worktrees_db`, listed lazily and
-    /// dropped by [`invalidate_worktrees`](Self::invalidate_worktrees) (on
-    /// `FocusGained`) so a branch checked out meanwhile is picked up. Kept off
-    /// the per-keypress path: listing opens every worktree's repo.
-    worktrees: Option<(std::path::PathBuf, Worktrees)>,
     /// Cached show template content to avoid repeated disk reads
     cached_show_template: String,
     /// Cached details template content to avoid repeated disk reads
@@ -272,7 +267,6 @@ impl RightPane {
             active_remote_tour_id: None,
             active_repo_root: None,
             active_checkout: Checkout::Main,
-            worktrees: None,
             shown_preview: None,
             shown_preview_base: None,
             inline_threads_cache: None,
@@ -1358,21 +1352,16 @@ impl RightPane {
     /// Repo root of a database (the parent of its `.codemark` dir) as a string
     /// matching `PanelItem::repo_root()`. `None` for in-memory or degenerate paths
     /// (which resolve to the focused repo).
-    /// The branch → worktree map for `db`'s repo, listed on first use and
-    /// re-listed when the repo changes (multi-repo) or after
-    /// [`invalidate_worktrees`](Self::invalidate_worktrees).
-    pub fn worktrees(&mut self, db: &Database) -> &Worktrees {
-        let db_path = db.path().to_path_buf();
-        if self.worktrees.as_ref().is_none_or(|(p, _)| *p != db_path) {
-            self.worktrees = Some((db_path.clone(), Worktrees::for_db(&db_path)));
-        }
-        &self.worktrees.as_ref().expect("just set").1
+    /// The branch → worktree map for `db`'s repo, from the shared
+    /// [`worktree_cache`](super::worktree_cache).
+    pub fn worktrees(&mut self, db: &Database) -> std::sync::Arc<Worktrees> {
+        super::worktree_cache::for_db(db.path())
     }
 
     /// Forget the listed worktrees so the next lookup sees branches checked
     /// out (or removed) since. Called on `FocusGained`.
     pub fn invalidate_worktrees(&mut self) {
-        self.worktrees = None;
+        super::worktree_cache::invalidate();
     }
 
     /// Where to read a single bookmark's file (see

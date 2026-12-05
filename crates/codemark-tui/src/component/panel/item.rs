@@ -38,6 +38,10 @@ pub struct PanelItem {
     active: bool,
     /// Whether the item is published to a server (shows cloud upload icon)
     published: bool,
+    /// Whether the item lives in a linked git worktree (a collection whose
+    /// branch is checked out outside the main checkout). Draws
+    /// [`LINKED_WORKTREE_ICON`] right after the primary text.
+    linked_worktree: bool,
     /// Optional spinner text shown at the very end of the item
     spinner_text: Option<String>,
     /// When true, the primary `text` is treated as a file path that is
@@ -54,6 +58,11 @@ pub struct PanelItem {
     /// Optional repository root path key this item belongs to (multi-repo view).
     repo_root: Option<String>,
 }
+
+/// Marks a collection read from a linked worktree, after its name. The same
+/// glyph lazygit uses for branches checked out in another worktree
+/// (Nerd Font `nf-md-link_variant`).
+pub const LINKED_WORKTREE_ICON: &str = "\u{f0339}";
 
 /// Sync direction indicator for tours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +91,7 @@ impl PanelItem {
             sync_direction: None,
             active: false,
             published: false,
+            linked_worktree: false,
             spinner_text: None,
             compress_path: false,
             created_at: None,
@@ -132,6 +142,18 @@ impl PanelItem {
     pub fn published(mut self, published: bool) -> Self {
         self.published = published;
         self
+    }
+
+    /// Mark the item as living in a linked git worktree (see
+    /// [`LINKED_WORKTREE_ICON`]).
+    pub fn linked_worktree(mut self, linked: bool) -> Self {
+        self.linked_worktree = linked;
+        self
+    }
+
+    /// Whether the item is marked as living in a linked git worktree.
+    pub fn is_linked_worktree(&self) -> bool {
+        self.linked_worktree
     }
 
     /// Get the item text.
@@ -273,6 +295,9 @@ impl PanelItem {
 
         let mut width = 0;
 
+        if self.linked_worktree {
+            width += 1 + LINKED_WORKTREE_ICON.width();
+        }
         if let Some(emphasis) = &self.emphasis_text {
             width += 1 + emphasis.width();
         }
@@ -356,6 +381,15 @@ impl PanelItem {
         // space; `test_compress_path_fits_with_all_trailing_segments` guards
         // against drift between the two.
         //
+        // Linked-worktree marker right after the name, as lazygit does.
+        if self.linked_worktree {
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(
+                LINKED_WORKTREE_ICON,
+                Style::default().fg(crate::theme::palette().accent),
+            ));
+        }
+
         // Add emphasized text if present (bold)
         if let Some(emphasis) = &self.emphasis_text {
             spans.push(Span::raw(" "));
@@ -488,7 +522,8 @@ mod tests {
             .health(HealthStatus::Healthy)
             .sync_direction(Some(SyncDirection::Push))
             .checkmark(true)
-            .published(true);
+            .published(true)
+            .linked_worktree(true);
         item.spinner_text = Some("⠋".to_string());
 
         // Widths comfortably larger than the fixed trailing content, so the path
@@ -502,5 +537,26 @@ mod tests {
                 width
             );
         }
+    }
+
+    /// A collection in a linked worktree gets lazygit's worktree glyph right
+    /// after its name, before the branch; others don't.
+    #[test]
+    fn a_linked_worktree_item_shows_the_icon_after_its_name() {
+        let text = |item: &PanelItem| {
+            item.to_line(false, false, 80)
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        let linked = PanelItem::new("tour").secondary_text("feature").linked_worktree(true);
+        assert!(
+            text(&linked).contains(&format!("tour {LINKED_WORKTREE_ICON} feature")),
+            "{}",
+            text(&linked)
+        );
+        let plain = PanelItem::new("tour").secondary_text("feature");
+        assert!(!text(&plain).contains(LINKED_WORKTREE_ICON));
     }
 }

@@ -946,8 +946,11 @@ impl BrowserLayout {
                     live.get(&super::health_key(Some(&hit.repo_root), &c.id)).copied(),
                 );
                 let branch = c.created_branch.clone().unwrap_or_else(|| "main".to_string());
+                let worktrees =
+                    super::worktree_cache::for_root(std::path::Path::new(&hit.repo_root));
 
                 PanelItem::new(&c.name)
+                    .linked_worktree(super::worktree_cache::in_linked_worktree(&worktrees, c))
                     .secondary_text(&branch)
                     .metadata(format!("{count} steps"))
                     .health(health)
