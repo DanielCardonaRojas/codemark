@@ -109,11 +109,16 @@ The same rule applies wherever a collection is resolved: the TUI preview,
 health dots and editor-open, and `codemark tour resolve`, which also records the
 worktree's HEAD commit with each resolution. A bookmark shown on its own
 (`codemark open`, `codemark preview`, `codemark comment`, the TUI
-Bookmarks tab) reads from the worktree of the first of its candidate branches
-that is checked out: its own `branch` (set on forks), then the branches of the
-collections holding it, newest first. It is only reported as not checked out
-when *none* of those branches is checked out and the file isn't in the main
-checkout.
+Bookmarks tab) reads from:
+
+1. its own `branch` (set on forks), if that branch is checked out anywhere,
+   including the main checkout;
+2. otherwise the first branch of the collections holding it (newest collection
+   first) that is checked out in a **linked worktree**;
+3. otherwise the main checkout.
+
+It is only reported as not checked out when *none* of those branches is checked
+out and the file isn't in the main checkout.
 
 Only the branch decides; commit hashes are not used to find a checkout.
 

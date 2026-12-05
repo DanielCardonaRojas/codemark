@@ -120,13 +120,19 @@ impl Worktrees {
 
     /// Where to read a single bookmark's file, outside any collection.
     ///
-    /// Candidate branches are the bookmark's own `branch` (set on forks) and
-    /// the branches of the collections holding it, newest collection first.
-    /// The first one with a worktree wins. If none has one, the bookmark reads
-    /// from the main checkout; it is only reported as [`Checkout::NotCheckedOut`]
-    /// when *every* candidate names a branch without a worktree, so a bookmark
-    /// that also lives in a collection on the current branch is never dimmed.
+    /// 1. The bookmark's own `branch` (set on forks), if it is checked out
+    ///    anywhere, main checkout included: a fork belongs to its branch.
+    /// 2. Otherwise the first branch of the collections holding it (newest
+    ///    collection first) that has a linked worktree.
+    /// 3. Otherwise the main checkout. It is only reported as
+    ///    [`Checkout::NotCheckedOut`] when *every* candidate names a branch
+    ///    without a worktree, so a bookmark that also lives in a collection on
+    ///    the current branch is never dimmed.
     pub fn checkout_for_bookmark(&self, db: &Database, bookmark: &Bookmark) -> Checkout {
+        let own = bookmark.branch.as_deref().map(|b| self.checkout_for_branch(Some(b)));
+        if let Some(own @ (Checkout::Main | Checkout::Worktree { .. })) = &own {
+            return own.clone();
+        }
         let mut collections = db.list_collections_for_bookmark(&bookmark.id).unwrap_or_default();
         collections.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         let candidates: Vec<Checkout> = bookmark
@@ -461,6 +467,26 @@ mod tests {
             matches!(err, Error::NotCheckedOut { ref branch, .. } if branch == "feature"),
             "{err:?}"
         );
+    }
+
+    /// A fork's own branch wins when it is checked out, even in the main
+    /// checkout and even if a collection holding it has a linked worktree.
+    #[test]
+    fn a_forks_own_checked_out_branch_wins_over_its_collections_worktrees() {
+        let r = Repo::new();
+        let db = Database::create(&r.root.join(".codemark").join("codemark.db")).unwrap();
+        let mut bm = bookmark("shared.rs");
+        bm.branch = Some("main".to_string());
+        db.insert_bookmark(&bm).unwrap();
+        collection(
+            &db,
+            "on-feature",
+            "feature",
+            "2026-12-02T00:00:00Z",
+            std::slice::from_ref(&bm.id),
+        );
+        r.add_worktree("feature");
+        assert_eq!(Worktrees::discover(&r.root).checkout_for_bookmark(&db, &bm), Checkout::Main);
     }
 
     /// A `.codemark/` nested below the repo's top level: paths are relative to
