@@ -1344,7 +1344,10 @@ impl BrowserLayout {
             return;
         }
         let generation = self.right_pane.collection_generation();
-        let db_path = self.db().path().to_path_buf();
+        // The open collection's own repo, which the checkout belongs to; not
+        // necessarily the focused one under multi-repo.
+        let db_path =
+            self.workspace.db_for(self.right_pane.active_repo_root.as_deref()).path().to_path_buf();
         let event_handler = self.event_handler.clone();
         let checkout = self.right_pane.active_checkout.clone();
 

@@ -38,10 +38,14 @@ impl Worktrees {
     /// has no worktrees, so everything resolves against the main checkout as
     /// before. Detached-HEAD worktrees are skipped (no branch to match), as are
     /// worktrees whose directory is gone (`git worktree prune` material).
+    ///
+    /// `main_root` may be a subdirectory of the repo (a `.codemark/` nested
+    /// below the top level). Bookmark paths are relative to it, so each
+    /// worktree root is mapped to the same subdirectory inside that worktree.
     pub fn discover(main_root: &Path) -> Self {
         let mut by_branch = HashMap::new();
-        match git2::Repository::open(main_root) {
-            Ok(repo) => {
+        match open_main_repo(main_root) {
+            Ok((repo, subdir)) => {
                 if let Some(branch) = head_branch(&repo) {
                     by_branch.insert(branch, main_root.to_path_buf());
                 }
@@ -57,7 +61,8 @@ impl Worktrees {
                     let Ok(wt_repo) = git2::Repository::open_from_worktree(&wt) else { continue };
                     let Some(branch) = head_branch(&wt_repo) else { continue };
                     let root = std::fs::canonicalize(wt.path())
-                        .unwrap_or_else(|_| wt.path().to_path_buf());
+                        .unwrap_or_else(|_| wt.path().to_path_buf())
+                        .join(&subdir);
                     // The main checkout wins a tie; git refuses to check one
                     // branch out twice, so this only guards odd states.
                     by_branch.entry(branch).or_insert(root);
@@ -266,6 +271,24 @@ impl FileProvider for NotCheckedOutFileProvider {
     }
 }
 
+/// Open the main repository whose working tree contains `dir`, searching
+/// parent directories (a nested `.codemark/`), and return it with `dir`'s
+/// path relative to the main working tree.
+fn open_main_repo(dir: &Path) -> std::result::Result<(git2::Repository, PathBuf), git2::Error> {
+    let mut repo = git2::Repository::discover(dir)?;
+    if repo.is_worktree() {
+        // The database lives in the main checkout, but be safe: hop to it.
+        repo = git2::Repository::open(repo.commondir())?;
+    }
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| git2::Error::from_str("bare repository has no worktrees to read"))?;
+    let workdir = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let subdir = dir.strip_prefix(&workdir).map(Path::to_path_buf).unwrap_or_default();
+    Ok((repo, subdir))
+}
+
 /// The branch `repo`'s HEAD points at, if it is on one.
 fn head_branch(repo: &git2::Repository) -> Option<String> {
     // `head()` fails on an unborn branch; read the symbolic ref instead so a
@@ -438,6 +461,25 @@ mod tests {
             matches!(err, Error::NotCheckedOut { ref branch, .. } if branch == "feature"),
             "{err:?}"
         );
+    }
+
+    /// A `.codemark/` nested below the repo's top level: paths are relative to
+    /// that subdirectory, so the worktree root maps to the same subdirectory.
+    #[tokio::test]
+    async fn a_nested_database_finds_worktrees_and_reads_the_same_subdirectory() {
+        let r = Repo::new();
+        let wt_root = r.add_worktree("feature");
+        let sub = r.root.join("pkg");
+        fs::create_dir_all(sub.join(".codemark")).unwrap();
+        fs::create_dir_all(wt_root.join("pkg")).unwrap();
+        fs::write(wt_root.join("pkg/nested.rs"), "fn nested() {}\n").unwrap();
+
+        let wts = Worktrees::for_db(&sub.join(".codemark").join("codemark.db"));
+        let checkout = wts.checkout_for_branch(Some("feature"));
+        assert_eq!(checkout.worktree_root(), Some(wt_root.join("pkg").as_path()));
+        assert_eq!(read(&checkout, &sub, "nested.rs").await.unwrap(), "fn nested() {}\n");
+        // The main checkout's own branch still means main.
+        assert_eq!(wts.checkout_for_branch(Some("main")), Checkout::Main);
     }
 
     #[test]

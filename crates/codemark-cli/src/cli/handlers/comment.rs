@@ -56,6 +56,8 @@ async fn resolve_live(bm: &Bookmark, db: &Database) -> Result<LiveBookmark> {
     {
         Ok(r) if r.method != ResolutionMethod::Failed => Some(r.byte_range),
         Ok(_) => None,
+        // The fix is checking the branch out, not healing: say so.
+        Err(e @ Error::NotCheckedOut { .. }) => return Err(e),
         Err(e) => {
             tracing::debug!(target: "codemark::comments", bookmark = %bm.id, error = %e, "bookmark did not resolve");
             None
