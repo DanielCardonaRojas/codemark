@@ -4037,6 +4037,43 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn arrows_page_an_entered_collections_steps() {
+        use ratatui::crossterm::event::KeyCode;
+        let mut layout = collection_layout(LayoutMode::Landscape);
+        let db = layout.workspace.focus_db();
+        db.insert_bookmark(&e2e_bookmark("bm-second", "fn second", "src/e.rs"))
+            .expect("seed bookmark");
+        db.add_to_collection("col-enter", &["bm-second".to_string()]).expect("populate");
+        layout.update_tours_collections();
+        layout.set_focus(FocusArea::ContentPanel);
+        render_at(&layout, 140, 40);
+
+        // On the overview there's no pager: → switches columns.
+        press(&mut layout, KeyCode::Right);
+        assert_eq!(layout.focus, FocusArea::Main);
+        press(&mut layout, KeyCode::Enter);
+        assert!(!layout.right_pane.overview_active, "entered: steps and details");
+        assert_eq!(layout.right_pane.pager_total, 2);
+        let pages = |layout: &BrowserLayout| {
+            layout.get_help_bindings().iter().any(|&(key, _)| key == "→/l")
+        };
+        assert!(pages(&layout), "the help lists arrow paging");
+
+        press(&mut layout, KeyCode::Right);
+        assert_eq!(layout.right_pane.pager_current, 1, "→ pages to the next step");
+        press(&mut layout, KeyCode::Right);
+        assert_eq!(layout.right_pane.pager_current, 1, "no step past the last");
+        press(&mut layout, KeyCode::Left);
+        assert_eq!(layout.right_pane.pager_current, 0, "← pages back");
+        press(&mut layout, KeyCode::Left);
+        assert_eq!(layout.focus, FocusArea::Main, "← on the first step stays in the steps");
+
+        // Esc still leaves the steps for the list.
+        press(&mut layout, KeyCode::Esc);
+        assert_eq!(layout.focus, FocusArea::ContentPanel);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn arrow_into_an_overview_lands_on_it_not_the_hidden_details() {
         use ratatui::crossterm::event::KeyCode;
         let mut layout = collection_layout(LayoutMode::Landscape);

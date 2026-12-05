@@ -2155,6 +2155,13 @@ impl RightPane {
         self.leave_hidden_comments();
     }
 
+    /// Whether `←`/`→` page through a collection's steps: only while the
+    /// step pager is drawn (an entered collection with more than one step).
+    /// Elsewhere the arrows switch columns.
+    pub fn arrows_page_steps(&self) -> bool {
+        !self.overview_active && self.pager_total > 1
+    }
+
     /// Move focus to the preview when the focused comment list isn't drawn.
     fn leave_hidden_comments(&mut self) {
         if self.focused == RightPaneFocus::Comments
@@ -2259,8 +2266,30 @@ impl RightPane {
         // Handle navigation within right pane if not handled by components
         if let Event::Key(key) = event {
             match key.code {
-                // h/l page the steps from either section; the arrows are
-                // left to the layout, which moves between columns with them.
+                // h/l page the steps from either section. The arrows page
+                // them too while a collection's pager is drawn; otherwise
+                // they fall through to the layout, which moves between
+                // columns with them.
+                ratatui::crossterm::event::KeyCode::Left
+                | ratatui::crossterm::event::KeyCode::Right
+                    if key.modifiers.is_empty() && self.arrows_page_steps() =>
+                {
+                    let forward = key.code == ratatui::crossterm::event::KeyCode::Right;
+                    if forward && self.pager_current + 1 < self.pager_total {
+                        self.pager_current += 1;
+                        self.needs_preview_update = true;
+                    } else if !forward && self.pager_current > 0 {
+                        self.pager_current -= 1;
+                        self.needs_preview_update = true;
+                    }
+                    tracing::debug!(
+                        target: "codemark::ui",
+                        step = self.pager_current,
+                        total = self.pager_total,
+                        "arrow paged collection steps"
+                    );
+                    return true;
+                }
                 ratatui::crossterm::event::KeyCode::Char('h') => {
                     if self.pager_current > 0 {
                         self.pager_current = self.pager_current.saturating_sub(1);
