@@ -1569,6 +1569,14 @@ impl BrowserLayout {
             ratatui::crossterm::event::KeyCode::Char('o') => {
                 return self.handle_o_key(key);
             }
+            // `y` opens the yank menu: what can be copied from the focused pane.
+            ratatui::crossterm::event::KeyCode::Char('y')
+                if key.modifiers.is_empty()
+                    && self.should_handle_keybindings()
+                    && matches!(self.focus, FocusArea::ContentPanel | FocusArea::Main) =>
+            {
+                return Some(self.open_yank_menu());
+            }
             ratatui::crossterm::event::KeyCode::Char('d')
                 if self.should_handle_keybindings() && self.focus == FocusArea::ContentPanel =>
             {

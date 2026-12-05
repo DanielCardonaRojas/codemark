@@ -585,7 +585,7 @@ fn point_offset(code: &str, line: usize, col: usize) -> Option<usize> {
 
 /// Byte span of a visual selection from `start` to `end` (`(line, col)`,
 /// both characters included).
-fn selection_span(
+pub(super) fn selection_span(
     code: &str,
     start: (usize, usize),
     end: (usize, usize),

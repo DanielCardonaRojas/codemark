@@ -183,6 +183,32 @@ impl MarkdownPanel {
         self.links.borrow().get(idx).map(|l| l.url.clone())
     }
 
+    /// Every link's URL, in document order.
+    pub fn link_urls(&self) -> Vec<String> {
+        self.refresh_cache();
+        self.links.borrow().iter().map(|l| l.url.clone()).collect()
+    }
+
+    /// The text as rendered (markup applied, link targets hidden), one source
+    /// line per row, trailing whitespace trimmed.
+    pub fn rendered_text(&self) -> String {
+        self.refresh_cache();
+        self.cached_text
+            .borrow()
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// The link drawn at screen position `pos`, if any.
     ///
     /// Wrapping makes a link's on-screen position hard to derive from the line

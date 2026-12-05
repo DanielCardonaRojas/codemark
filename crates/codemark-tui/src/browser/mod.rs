@@ -19,6 +19,7 @@ mod text_area;
 mod transfer;
 mod types;
 mod workspace;
+mod yank;
 
 pub use left_pane::LeftPane;
 pub use right_pane::{RightPane, RightPaneFocus};
@@ -293,6 +294,8 @@ pub struct BrowserLayout {
     /// Branch picker for copying/moving a collection (`c` / `m`). Modal like
     /// `dialog`; the two are never open at once.
     branch_picker: Option<BranchPicker>,
+    /// The `y` yank menu, while open.
+    yank_menu: Option<yank::YankMenu>,
     /// Comment being written from the code preview (`c` / `r`). Modal like
     /// `dialog`.
     comment_draft: Option<comment_draft::CommentDraft>,
@@ -455,6 +458,7 @@ impl BrowserLayout {
             last_step_move_tick: None,
             dialog: None,
             branch_picker: None,
+            yank_menu: None,
             comment_draft: None,
             transfer_planning: false,
             queued_dialog: None,
@@ -3655,6 +3659,7 @@ impl BrowserLayout {
         self.render_dialog(area, buf);
         self.render_branch_picker(area, buf);
         self.render_comment_draft(area, buf);
+        self.render_yank_menu(area, buf);
     }
 }
 

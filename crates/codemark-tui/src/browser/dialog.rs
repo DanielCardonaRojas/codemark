@@ -18,7 +18,10 @@ impl BrowserLayout {
     /// While true, the dialog captures all key input and the rest of the
     /// layout (and global keybindings) must not act on events.
     pub fn has_active_dialog(&self) -> bool {
-        self.dialog.is_some() || self.branch_picker.is_some() || self.comment_draft.is_some()
+        self.dialog.is_some()
+            || self.branch_picker.is_some()
+            || self.comment_draft.is_some()
+            || self.yank_menu.is_some()
     }
 
     /// Show a confirmation dialog for the given action.
@@ -38,6 +41,9 @@ impl BrowserLayout {
     /// the focused button; Esc cancels outright. All other keys are swallowed so
     /// the dialog stays modal. Always returns `true`.
     pub(super) fn handle_dialog_key(&mut self, key: &ratatui::crossterm::event::KeyEvent) -> bool {
+        if self.yank_menu.is_some() {
+            return self.handle_yank_menu_key(key);
+        }
         if self.branch_picker.is_some() {
             return self.handle_branch_picker_key(key);
         }
