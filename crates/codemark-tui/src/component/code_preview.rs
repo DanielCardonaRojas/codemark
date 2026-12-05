@@ -89,6 +89,10 @@ fn line_number_width(total_lines: usize) -> usize {
 /// typical collection's step count; on overflow the cache is cleared wholesale.
 const HIGHLIGHT_CACHE_CAP: usize = 64;
 
+/// Cells one horizontal wheel notch moves the code, like neovim's default
+/// `mousescroll=hor:6`.
+const H_SCROLL_STEP: i32 = 6;
+
 // @lat: [[tui-line-range-selection#CodePreview component]]
 /// A component for displaying syntax-highlighted code with line numbers.
 #[derive(Debug, Clone)]
@@ -99,11 +103,14 @@ pub struct CodePreview {
     extension: String,
     /// Vertical scroll offset
     scroll_offset: Cell<u16>,
-    /// Horizontal scroll offset of the code content, in terminal cells. Follows
-    /// the column cursor so it stays on screen on lines wider than the pane;
-    /// 0 without a column cursor. Updated at render time, when the width is
-    /// known.
+    /// Horizontal scroll offset of the code content, in terminal cells. The
+    /// horizontal wheel moves it (see [`Self::scroll_horizontally`]); it also
+    /// follows the column cursor so it stays on screen on lines wider than the
+    /// pane. Clamped at render time, when the width is known.
     h_scroll: Cell<usize>,
+    /// Cells in the widest code line, keyed by the layout generation it was
+    /// measured for (bumped whenever the code changes).
+    widest_line: Cell<Option<(u64, usize)>>,
     /// Currently highlighted line (0-indexed). Doubles as the cursor's row when
     /// the preview is focused.
     selected_line: Option<usize>,
@@ -200,6 +207,7 @@ impl CodePreview {
             extension,
             scroll_offset: Cell::new(0),
             h_scroll: Cell::new(0),
+            widest_line: Cell::new(None),
             selected_line: None,
             cursor_col: 0,
             selected_range: None,
@@ -525,23 +533,76 @@ impl CodePreview {
         self.line_char_len(line_idx)
     }
 
+    /// The line holding the column cursor, while it is shown.
+    fn column_cursor_line(&self) -> Option<usize> {
+        self.selected_line.filter(|_| self.selection_mode && self.focused)
+    }
+
+    /// Cells in the widest code line: how far the view can scroll right.
+    fn widest_line_cells(&self) -> usize {
+        let generation = self.inline.layout_gen.get();
+        if let Some((cached_gen, cells)) = self.widest_line.get()
+            && cached_gen == generation
+        {
+            return cells;
+        }
+        let cells = self.code.lines().map(unicode_width::UnicodeWidthStr::width).max().unwrap_or(0);
+        self.widest_line.set(Some((generation, cells)));
+        cells
+    }
+
+    /// Move the view `delta` cells sideways (positive scrolls right), clamped
+    /// so the widest line's end can reach the right edge. A column cursor is
+    /// carried along to stay on screen, as in vim; on a line too short to
+    /// reach the new view the cursor holds the view back instead. Returns
+    /// whether the view moved.
+    pub fn scroll_horizontally(&mut self, delta: i32) -> bool {
+        let width = self.content_width();
+        if width == 0 {
+            return false;
+        }
+        let max = self.widest_line_cells().saturating_sub(width);
+        let current = self.h_scroll.get().min(max);
+        let next = current.saturating_add_signed(delta as isize).min(max);
+        self.h_scroll.set(next);
+        if let Some(line) = self.column_cursor_line() {
+            let text = self.code.lines().nth(line).unwrap_or("");
+            // Cell just past the cursor at `col`: a wide character needs both
+            // its cells on screen; past the line's end the cursor takes one.
+            let end = |col: usize| cells_before(text, col + 1).max(cells_before(text, col) + 1);
+            if cells_before(text, self.cursor_col) < next {
+                // First character starting at or after the left edge.
+                self.cursor_col = (self.cursor_col..=self.max_cursor_col(line))
+                    .find(|&col| cells_before(text, col) >= next)
+                    .unwrap_or(self.max_cursor_col(line));
+            } else if end(self.cursor_col) > next + width {
+                // Last character ending at or before the right edge.
+                self.cursor_col =
+                    (0..self.cursor_col).rev().find(|&col| end(col) <= next + width).unwrap_or(0);
+            }
+            self.clamp_cursor_col();
+        }
+        let scrolled = self.follow_cursor_horizontally(width);
+        tracing::debug!(target: "codemark::ui", delta, scroll = scrolled, "code preview wheel scroll");
+        scrolled != current
+    }
+
     /// Adjust [`Self::h_scroll`] so the column cursor's cell sits inside the
     /// `width`-cell content area, scrolling as little as possible. Without a
-    /// column cursor the view returns to the start of the lines.
+    /// column cursor the view stays where the wheel left it, clamped so the
+    /// widest line's end doesn't scroll past the right edge.
     fn follow_cursor_horizontally(&self, width: usize) -> usize {
-        let cursor_cell = self
-            .selected_line
-            .filter(|_| self.selection_mode && self.focused && width > 0)
-            .map(|line| {
-                let text = self.code.lines().nth(line).unwrap_or("");
-                let cell = cells_before(text, self.cursor_col);
-                // A wide character needs both its cells on screen; past the
-                // line's end the cursor takes one.
-                let cursor_width = (cells_before(text, self.cursor_col + 1) - cell).max(1);
-                (cell, cursor_width)
-            });
+        let cursor_cell = self.column_cursor_line().filter(|_| width > 0).map(|line| {
+            let text = self.code.lines().nth(line).unwrap_or("");
+            let cell = cells_before(text, self.cursor_col);
+            // A wide character needs both its cells on screen; past the
+            // line's end the cursor takes one.
+            let cursor_width = (cells_before(text, self.cursor_col + 1) - cell).max(1);
+            (cell, cursor_width)
+        });
         let scroll = match cursor_cell {
-            None => 0,
+            None if width == 0 => self.h_scroll.get(),
+            None => self.h_scroll.get().min(self.widest_line_cells().saturating_sub(width)),
             Some((cell, cursor_width)) => {
                 let scroll = self.h_scroll.get();
                 if cell < scroll {
@@ -644,6 +705,9 @@ impl CodePreview {
                             true
                         } else if self.selection_mode {
                             self.selection_mode = false;
+                            // Back to the start of the lines, where the
+                            // column cursor's scrolling began.
+                            self.h_scroll.set(0);
                             true
                         } else {
                             false
@@ -689,6 +753,12 @@ impl CodePreview {
                     }
                     ratatui::crossterm::event::MouseEventKind::ScrollUp if is_hovered => {
                         self.scroll_by(-1)
+                    }
+                    ratatui::crossterm::event::MouseEventKind::ScrollRight if is_hovered => {
+                        self.scroll_horizontally(H_SCROLL_STEP)
+                    }
+                    ratatui::crossterm::event::MouseEventKind::ScrollLeft if is_hovered => {
+                        self.scroll_horizontally(-H_SCROLL_STEP)
                     }
                     _ => false,
                 }
@@ -2394,6 +2464,74 @@ mod tests {
         let buf = render_to_buffer(&preview, 20, 2);
         assert_eq!(preview.h_scroll.get(), 0);
         assert!(!row_text(&buf, 0).contains("END"));
+    }
+
+    fn wheel(kind: ratatui::crossterm::event::MouseEventKind) -> Event {
+        Event::Mouse(ratatui::crossterm::event::MouseEvent {
+            kind,
+            column: 8,
+            row: 0,
+            modifiers: ratatui::crossterm::event::KeyModifiers::empty(),
+        })
+    }
+
+    #[test]
+    fn the_horizontal_wheel_scrolls_the_code_sideways() {
+        use ratatui::crossterm::event::MouseEventKind::{ScrollLeft, ScrollRight};
+        let line = "a".repeat(30) + "END";
+        let mut preview = CodePreview::new(format!("{line}\nshort\n"), "txt");
+        render_to_buffer(&preview, 20, 3);
+        let width = preview.content_width();
+
+        // Unfocused, no column cursor: the wheel still moves the view.
+        assert!(preview.handle_event(&wheel(ScrollRight)));
+        let buf = render_to_buffer(&preview, 20, 3);
+        assert_eq!(preview.h_scroll.get(), H_SCROLL_STEP as usize);
+        assert!(!row_text(&buf, 0).contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+
+        // It stops once the widest line's end reaches the right edge.
+        for _ in 0..20 {
+            preview.handle_event(&wheel(ScrollRight));
+        }
+        let buf = render_to_buffer(&preview, 20, 3);
+        assert_eq!(preview.h_scroll.get(), line.len() - width);
+        assert!(row_text(&buf, 0).trim_end().ends_with("END"), "{:?}", row_text(&buf, 0));
+        assert!(!preview.handle_event(&wheel(ScrollRight)), "nothing further to the right");
+
+        // And back to the start.
+        for _ in 0..20 {
+            preview.handle_event(&wheel(ScrollLeft));
+        }
+        assert_eq!(preview.h_scroll.get(), 0);
+        assert!(!preview.handle_event(&wheel(ScrollLeft)));
+    }
+
+    #[test]
+    fn the_horizontal_wheel_carries_the_column_cursor_along() {
+        use ratatui::crossterm::event::MouseEventKind::{ScrollLeft, ScrollRight};
+        let line = "a".repeat(60) + "END";
+        let mut preview = CodePreview::new(format!("{line}\n"), "txt");
+        preview.set_focus(true);
+        render_to_buffer(&preview, 20, 2);
+        assert!(press(&mut preview, 'j'));
+        preview.handle_event(&key(ratatui::crossterm::event::KeyCode::Enter));
+        assert_eq!(preview.cursor_col, 0);
+
+        // Scrolling right pushes the cursor to the new left edge.
+        assert!(preview.handle_event(&wheel(ScrollRight)));
+        render_to_buffer(&preview, 20, 2);
+        let scroll = preview.h_scroll.get();
+        assert_eq!(scroll, H_SCROLL_STEP as usize, "the view stays where the wheel put it");
+        assert_eq!(preview.cursor_col, scroll, "cursor on the first visible column");
+
+        // `$` scrolls to the end; scrolling left pulls the cursor back
+        // to the new right edge.
+        assert!(press(&mut preview, '$'));
+        render_to_buffer(&preview, 20, 2);
+        assert!(preview.handle_event(&wheel(ScrollLeft)));
+        render_to_buffer(&preview, 20, 2);
+        let (scroll, width) = (preview.h_scroll.get(), preview.content_width());
+        assert_eq!(preview.cursor_col + 1, scroll + width, "cursor on the last visible column");
     }
 
     #[test]

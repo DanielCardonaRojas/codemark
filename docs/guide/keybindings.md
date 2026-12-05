@@ -190,3 +190,8 @@ TUI version of `codemark tour copy` / `tour move`:
 
 Click to focus and select list items; scroll to navigate panes. Confirm dialogs
 (`d` deletes) also respond to mouse.
+
+A horizontal scroll (trackpad swipe or tilt wheel) over the code preview moves
+it sideways, 6 columns per notch, until the longest line's end is in view. With
+the column cursor on (`Enter` in the preview), the cursor moves along with the
+view so it stays on screen, as in neovim.
