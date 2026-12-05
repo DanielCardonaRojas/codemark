@@ -85,6 +85,15 @@ pub enum Error {
     )]
     CommentOutOfScope { landmark: String, start_line: usize, end_line: usize },
 
+    /// A bookmarked file isn't in the main checkout, and the branch its
+    /// collection was made on isn't checked out in any worktree. The code
+    /// exists, it just can't be read from here.
+    #[error(
+        "{file} is not in this checkout: it is on branch `{branch}`, which no \
+         worktree has checked out. Check the branch out in a worktree to view it."
+    )]
+    NotCheckedOut { branch: String, file: String },
+
     /// Standard I/O error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -116,6 +125,9 @@ impl Error {
             // as operational so a script can tell "you asked for something
             // impossible" from "install this and retry".
             Error::GrammarNotInstalled { .. } => EXIT_OPERATION_FAILED,
+            // Same reasoning: nothing is wrong with the request, the code is
+            // on a branch that isn't checked out.
+            Error::NotCheckedOut { .. } => EXIT_OPERATION_FAILED,
             Error::Database(_) => EXIT_DATABASE_ERROR,
             Error::TreeSitter(_) | Error::Resolution(_) | Error::AmbiguousQuery(_) => {
                 EXIT_OPERATION_FAILED

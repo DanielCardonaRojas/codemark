@@ -328,7 +328,11 @@ impl PanelItem {
         }
 
         // Add primary text
-        let primary_style = if let Some(color) = self.text_color {
+        let primary_style = if self.health == Some(HealthStatus::NotCheckedOut) {
+            // On a branch no worktree has checked out: dim and strike the row
+            // through so it reads as "not here", not as broken.
+            Style::default().fg(crate::theme::palette().dim).add_modifier(Modifier::CROSSED_OUT)
+        } else if let Some(color) = self.text_color {
             Style::default().fg(color)
         } else {
             Style::default()

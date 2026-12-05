@@ -1,0 +1,489 @@
+//! Which checkout a collection's files are read from.
+//!
+//! Bookmark paths are repo-relative and resolve against the main checkout (the
+//! directory holding `.codemark/codemark.db`), which every worktree shares. A
+//! collection made on a feature branch, though, often points at files that only
+//! exist on that branch. When some worktree has that branch checked out, the
+//! collection is read from that worktree, exactly as if it were the current
+//! checkout. When none does, it falls back to the main checkout, and a file
+//! that isn't there fails with [`Error::NotCheckedOut`] instead of a bare
+//! "cannot read", so the UI can say *why* the code can't be shown.
+//!
+//! Only the branch decides: a collection's `created_branch`, or for a single
+//! bookmark its own `branch` and the branches of the collections holding it.
+//! Commit hashes are not consulted.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+
+use crate::engine::bookmark::{Bookmark, Collection};
+use crate::error::{Error, Result};
+use crate::storage::db::Database;
+use crate::vfs::{FileProvider, LocalFileProvider, WorktreeFileProvider};
+
+/// Every branch checked out somewhere in the repo, mapped to the working
+/// directory it is checked out in. The main checkout is included.
+#[derive(Debug, Clone, Default)]
+pub struct Worktrees {
+    main_root: PathBuf,
+    by_branch: HashMap<String, PathBuf>,
+}
+
+impl Worktrees {
+    /// List the worktrees of the repo whose main checkout is `main_root`.
+    ///
+    /// Never fails: a directory that isn't a git repo (or can't be read) just
+    /// has no worktrees, so everything resolves against the main checkout as
+    /// before. Detached-HEAD worktrees are skipped (no branch to match), as are
+    /// worktrees whose directory is gone (`git worktree prune` material).
+    pub fn discover(main_root: &Path) -> Self {
+        let mut by_branch = HashMap::new();
+        match git2::Repository::open(main_root) {
+            Ok(repo) => {
+                if let Some(branch) = head_branch(&repo) {
+                    by_branch.insert(branch, main_root.to_path_buf());
+                }
+                let names = repo
+                    .worktrees()
+                    .map(|n| n.iter().flatten().map(str::to_string).collect::<Vec<_>>());
+                for name in names.unwrap_or_default() {
+                    let Ok(wt) = repo.find_worktree(&name) else { continue };
+                    if wt.validate().is_err() {
+                        tracing::debug!(target: "codemark::git", worktree = %name, "skipping invalid worktree");
+                        continue;
+                    }
+                    let Ok(wt_repo) = git2::Repository::open_from_worktree(&wt) else { continue };
+                    let Some(branch) = head_branch(&wt_repo) else { continue };
+                    let root = std::fs::canonicalize(wt.path())
+                        .unwrap_or_else(|_| wt.path().to_path_buf());
+                    // The main checkout wins a tie; git refuses to check one
+                    // branch out twice, so this only guards odd states.
+                    by_branch.entry(branch).or_insert(root);
+                }
+            }
+            Err(e) => {
+                tracing::debug!(target: "codemark::git", root = %main_root.display(), error = %e, "no git repo; worktree lookup disabled");
+            }
+        }
+        tracing::debug!(target: "codemark::git", root = %main_root.display(), branches = by_branch.len(), "discovered worktrees");
+        Self { main_root: main_root.to_path_buf(), by_branch }
+    }
+
+    /// [`discover`](Self::discover) for the repo a database belongs to.
+    pub fn for_db(db_path: &Path) -> Self {
+        match crate::git::context::repo_root_for_db(db_path) {
+            Ok(root) => Self::discover(&root),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// The main checkout these worktrees belong to.
+    pub fn main_root(&self) -> &Path {
+        &self.main_root
+    }
+
+    /// The worktree `branch` is checked out in, if any.
+    pub fn root_for(&self, branch: &str) -> Option<&Path> {
+        self.by_branch.get(branch).map(PathBuf::as_path)
+    }
+
+    /// Where to read files recorded on `branch`.
+    ///
+    /// No branch (or an empty one) means the main checkout, as before.
+    pub fn checkout_for_branch(&self, branch: Option<&str>) -> Checkout {
+        let Some(branch) = branch.filter(|b| !b.is_empty()) else {
+            return Checkout::Main;
+        };
+        match self.by_branch.get(branch) {
+            Some(root) if same_dir(root, &self.main_root) => Checkout::Main,
+            Some(root) => Checkout::Worktree {
+                main_root: self.main_root.clone(),
+                root: root.clone(),
+                branch: branch.to_string(),
+            },
+            None => Checkout::NotCheckedOut { branch: branch.to_string() },
+        }
+    }
+
+    /// Where to read a collection's files: the worktree its `created_branch`
+    /// is checked out in.
+    pub fn checkout_for_collection(&self, collection: &Collection) -> Checkout {
+        self.checkout_for_branch(collection.created_branch.as_deref())
+    }
+
+    /// Where to read a single bookmark's file, outside any collection.
+    ///
+    /// Candidate branches are the bookmark's own `branch` (set on forks) and
+    /// the branches of the collections holding it, newest collection first.
+    /// The first one with a worktree wins. If none has one, the bookmark reads
+    /// from the main checkout; it is only reported as [`Checkout::NotCheckedOut`]
+    /// when *every* candidate names a branch without a worktree, so a bookmark
+    /// that also lives in a collection on the current branch is never dimmed.
+    pub fn checkout_for_bookmark(&self, db: &Database, bookmark: &Bookmark) -> Checkout {
+        let mut collections = db.list_collections_for_bookmark(&bookmark.id).unwrap_or_default();
+        collections.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        let candidates: Vec<Checkout> = bookmark
+            .branch
+            .as_deref()
+            .into_iter()
+            .chain(collections.iter().filter_map(|c| c.created_branch.as_deref()))
+            .map(|b| self.checkout_for_branch(Some(b)))
+            .collect();
+        if let Some(wt) = candidates.iter().find(|c| matches!(c, Checkout::Worktree { .. })) {
+            return wt.clone();
+        }
+        match candidates.first() {
+            Some(first)
+                if candidates.iter().all(|c| matches!(c, Checkout::NotCheckedOut { .. })) =>
+            {
+                first.clone()
+            }
+            _ => Checkout::Main,
+        }
+    }
+}
+
+/// Where a collection's (or bookmark's) files are read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checkout {
+    /// The main checkout, the database's own repo root. The default, and what
+    /// every path resolved against before worktrees were considered.
+    Main,
+    /// A linked worktree with the branch checked out.
+    Worktree { main_root: PathBuf, root: PathBuf, branch: String },
+    /// The branch has no worktree. Files are still looked up in the main
+    /// checkout (the branch may have been merged), but a missing one fails
+    /// with [`Error::NotCheckedOut`].
+    NotCheckedOut { branch: String },
+}
+
+impl Checkout {
+    /// Look up the checkout for `collection` in the repo of the database at
+    /// `db_path`. Lists worktrees, so prefer [`Worktrees::checkout_for_collection`]
+    /// when resolving many collections.
+    pub fn for_collection(db_path: &Path, collection: &Collection) -> Self {
+        Worktrees::for_db(db_path).checkout_for_collection(collection)
+    }
+
+    /// The branch this checkout was chosen for (`None` for the main checkout).
+    pub fn branch(&self) -> Option<&str> {
+        match self {
+            Checkout::Main => None,
+            Checkout::Worktree { branch, .. } | Checkout::NotCheckedOut { branch } => Some(branch),
+        }
+    }
+
+    /// The linked worktree files are read from, if not the main checkout.
+    pub fn worktree_root(&self) -> Option<&Path> {
+        match self {
+            Checkout::Worktree { root, .. } => Some(root),
+            _ => None,
+        }
+    }
+
+    /// The file provider that reads this checkout.
+    ///
+    /// Paths handed to it are the main-checkout paths
+    /// [`resolve_bookmark_file_path`](crate::git::context::resolve_bookmark_file_path)
+    /// produces; a worktree provider re-roots them.
+    pub fn provider(&self) -> Box<dyn FileProvider> {
+        match self {
+            Checkout::Main => Box::new(LocalFileProvider),
+            Checkout::Worktree { main_root, root, .. } => {
+                Box::new(WorktreeFileProvider::new(main_root, root))
+            }
+            Checkout::NotCheckedOut { branch } => {
+                Box::new(NotCheckedOutFileProvider { branch: branch.clone() })
+            }
+        }
+    }
+
+    /// Fail with [`Error::NotCheckedOut`] when `bookmark`'s file is only on a
+    /// branch no worktree has checked out.
+    ///
+    /// Resolution reports this too, but only once it reads the file, after the
+    /// grammar is loaded. Callers that classify failures check this first so
+    /// a step that isn't in any checkout says so rather than "No grammar":
+    /// installing the grammar wouldn't make it readable.
+    pub fn ensure_present(&self, bookmark: &Bookmark, db_path: &Path) -> Result<()> {
+        let Checkout::NotCheckedOut { branch } = self else { return Ok(()) };
+        let path = crate::git::context::resolve_bookmark_file_path(&bookmark.file_path, db_path)?;
+        if path.exists() {
+            return Ok(());
+        }
+        Err(Error::NotCheckedOut { branch: branch.clone(), file: bookmark.file_path.clone() })
+    }
+
+    /// Map a main-checkout path (as produced by `resolve_bookmark_file_path`)
+    /// to where the file actually lives in this checkout. Used for what is
+    /// shown and opened in an editor, never fed back into [`Self::provider`]
+    /// (which re-roots on its own).
+    pub fn locate(&self, main_path: &Path) -> PathBuf {
+        let Checkout::Worktree { main_root, root, .. } = self else {
+            return main_path.to_path_buf();
+        };
+        let canonical_main = std::fs::canonicalize(main_root).ok();
+        [Some(main_root.as_path()), canonical_main.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|r| main_path.strip_prefix(r).ok())
+            .map(|rel| root.join(rel))
+            .unwrap_or_else(|| main_path.to_path_buf())
+    }
+}
+
+/// Reads the main checkout, but reports a missing file as
+/// [`Error::NotCheckedOut`] naming the branch that has it.
+struct NotCheckedOutFileProvider {
+    branch: String,
+}
+
+#[async_trait]
+impl FileProvider for NotCheckedOutFileProvider {
+    async fn read_file(&self, path: &Path, commit: Option<&str>) -> Result<String> {
+        if !LocalFileProvider.exists(path, commit).await {
+            tracing::debug!(target: "codemark::git", branch = %self.branch, file = %path.display(), "file only on a branch without a worktree");
+            return Err(Error::NotCheckedOut {
+                branch: self.branch.clone(),
+                file: path.display().to_string(),
+            });
+        }
+        LocalFileProvider.read_file(path, commit).await
+    }
+
+    async fn exists(&self, path: &Path, commit: Option<&str>) -> bool {
+        LocalFileProvider.exists(path, commit).await
+    }
+
+    async fn canonicalize(&self, path: &Path) -> PathBuf {
+        LocalFileProvider.canonicalize(path).await
+    }
+
+    async fn mtime(&self, path: &Path) -> Option<std::time::SystemTime> {
+        LocalFileProvider.mtime(path).await
+    }
+}
+
+/// The branch `repo`'s HEAD points at, if it is on one.
+fn head_branch(repo: &git2::Repository) -> Option<String> {
+    // `head()` fails on an unborn branch; read the symbolic ref instead so a
+    // fresh worktree still maps.
+    let head = repo.find_reference("HEAD").ok()?;
+    let target = head.symbolic_target()?;
+    target.strip_prefix("refs/heads/").map(str::to_string)
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::bookmark::{BookmarkHealth, Visibility};
+    use git2::{IndexAddOption, Repository, Signature};
+    use std::fs;
+
+    /// A repo on `main` with `shared.rs`, plus a `feature` branch adding
+    /// `only_on_feature.rs`. The main checkout stays on `main`.
+    struct Repo {
+        root: PathBuf,
+        repo: Repository,
+    }
+
+    impl Repo {
+        fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("codemark_checkout_{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(root.join(".codemark")).unwrap();
+            let root = fs::canonicalize(&root).unwrap();
+            fs::write(root.join(".gitignore"), ".codemark/\n").unwrap();
+            let repo = Repository::init(&root).unwrap();
+            repo.set_head("refs/heads/main").unwrap();
+            fs::write(root.join("shared.rs"), "fn shared() {}\n").unwrap();
+            let main = commit(&repo, "refs/heads/main", None);
+            fs::write(root.join("only_on_feature.rs"), "fn feature() {}\n").unwrap();
+            commit(&repo, "refs/heads/feature", Some(main));
+            // Back to main: drop the feature-only file from the main checkout.
+            fs::remove_file(root.join("only_on_feature.rs")).unwrap();
+            Repo { root, repo }
+        }
+
+        fn add_worktree(&self, branch: &str) -> PathBuf {
+            let path = self.root.with_file_name(format!(
+                "{}-{branch}",
+                self.root.file_name().unwrap().to_string_lossy()
+            ));
+            let reference = self.repo.find_reference(&format!("refs/heads/{branch}")).unwrap();
+            let mut opts = git2::WorktreeAddOptions::new();
+            opts.reference(Some(&reference));
+            let wt = self.repo.worktree(branch, &path, Some(&opts)).unwrap();
+            fs::canonicalize(wt.path()).unwrap()
+        }
+    }
+
+    fn commit(repo: &Repository, refname: &str, parent: Option<git2::Oid>) -> git2::Oid {
+        let mut index = repo.index().unwrap();
+        index.add_all(["*"], IndexAddOption::DEFAULT, None).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = Signature::now("t", "t@example.com").unwrap();
+        let parents: Vec<git2::Commit> =
+            parent.map(|p| repo.find_commit(p).unwrap()).into_iter().collect();
+        let parents: Vec<&git2::Commit> = parents.iter().collect();
+        repo.commit(Some(refname), &sig, &sig, "c", &tree, &parents).unwrap()
+    }
+
+    fn bookmark(file: &str) -> Bookmark {
+        Bookmark {
+            id: uuid::Uuid::new_v4().to_string(),
+            query: "(identifier) @target".to_string(),
+            language: "rust".to_string(),
+            grammar_source: None,
+            forked_from: None,
+            branch: None,
+            file_path: file.to_string(),
+            content_hash: None,
+            commit_hash: None,
+            health: BookmarkHealth::Active,
+            resolution_method: None,
+            last_resolved_at: None,
+            stale_since: None,
+            created_at: "2026-12-04T00:00:00Z".to_string(),
+            created_by: None,
+            current_resolution_id: None,
+            repo_id: None,
+            tags: Vec::new(),
+            annotations: Vec::new(),
+            comments: Vec::new(),
+        }
+    }
+
+    fn collection(db: &Database, name: &str, branch: &str, created_at: &str, ids: &[String]) {
+        let col = Collection {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.to_string(),
+            description: None,
+            visibility: Visibility::Private,
+            created_at: created_at.to_string(),
+            created_by: None,
+            created_branch: Some(branch.to_string()),
+            published_at: None,
+            published_commit_sha: None,
+            repo_url: None,
+            repo_id: None,
+            status: None,
+            health: None,
+            health_computed_at: None,
+            updated_at: None,
+            imported_from_url: None,
+            prompt: None,
+        };
+        db.insert_collection(&col).unwrap();
+        db.add_to_collection(&col.id, ids).unwrap();
+    }
+
+    async fn read(checkout: &Checkout, main_root: &Path, rel: &str) -> Result<String> {
+        checkout.provider().read_file(&main_root.join(rel), None).await
+    }
+
+    #[test]
+    fn the_main_checkouts_branch_and_no_branch_both_mean_main() {
+        let r = Repo::new();
+        let wts = Worktrees::discover(&r.root);
+        assert_eq!(wts.checkout_for_branch(Some("main")), Checkout::Main);
+        assert_eq!(wts.checkout_for_branch(None), Checkout::Main);
+        assert_eq!(wts.checkout_for_branch(Some("")), Checkout::Main);
+    }
+
+    #[tokio::test]
+    async fn a_branch_checked_out_in_a_worktree_reads_that_worktree() {
+        let r = Repo::new();
+        let wt_root = r.add_worktree("feature");
+        let checkout = Worktrees::discover(&r.root).checkout_for_branch(Some("feature"));
+        assert_eq!(checkout.worktree_root(), Some(wt_root.as_path()));
+
+        // The feature-only file reads from the worktree, through the same
+        // main-checkout path every bookmark resolves to.
+        assert_eq!(
+            read(&checkout, &r.root, "only_on_feature.rs").await.unwrap(),
+            "fn feature() {}\n"
+        );
+        assert_eq!(
+            checkout.locate(&r.root.join("only_on_feature.rs")),
+            wt_root.join("only_on_feature.rs")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_branch_without_a_worktree_falls_back_to_main_then_reports_not_checked_out() {
+        let r = Repo::new();
+        let checkout = Worktrees::discover(&r.root).checkout_for_branch(Some("feature"));
+        assert_eq!(checkout, Checkout::NotCheckedOut { branch: "feature".into() });
+
+        // A file main also has still reads (the branch may have been merged).
+        assert_eq!(read(&checkout, &r.root, "shared.rs").await.unwrap(), "fn shared() {}\n");
+        // One only the branch has says so.
+        let db_path = r.root.join(".codemark").join("codemark.db");
+        assert!(checkout.ensure_present(&bookmark("shared.rs"), &db_path).is_ok());
+        assert!(matches!(
+            checkout.ensure_present(&bookmark("only_on_feature.rs"), &db_path),
+            Err(Error::NotCheckedOut { .. })
+        ));
+        let err = read(&checkout, &r.root, "only_on_feature.rs").await.unwrap_err();
+        assert!(
+            matches!(err, Error::NotCheckedOut { ref branch, .. } if branch == "feature"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_directory_without_git_resolves_everything_against_main() {
+        let dir = std::env::temp_dir().join(format!("codemark_nogit_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let wts = Worktrees::discover(&dir);
+        assert_eq!(
+            wts.checkout_for_branch(Some("feature")),
+            Checkout::NotCheckedOut { branch: "feature".into() }
+        );
+        assert_eq!(wts.checkout_for_branch(None), Checkout::Main);
+    }
+
+    #[test]
+    fn a_bookmark_reads_from_any_of_its_collections_worktrees_but_is_dimmed_only_when_all_lack_one()
+    {
+        let r = Repo::new();
+        let db = Database::create(&r.root.join(".codemark").join("codemark.db")).unwrap();
+        let bm = bookmark("shared.rs");
+        db.insert_bookmark(&bm).unwrap();
+        let wts = Worktrees::discover(&r.root);
+
+        // Outside any collection: main.
+        assert_eq!(wts.checkout_for_bookmark(&db, &bm), Checkout::Main);
+
+        // Only in a collection on a branch with no worktree: not checked out.
+        collection(
+            &db,
+            "on-feature",
+            "feature",
+            "2026-12-02T00:00:00Z",
+            std::slice::from_ref(&bm.id),
+        );
+        assert_eq!(
+            wts.checkout_for_bookmark(&db, &bm),
+            Checkout::NotCheckedOut { branch: "feature".into() }
+        );
+
+        // Also in a collection on main: main wins over "not checked out".
+        collection(&db, "on-main", "main", "2026-12-01T00:00:00Z", std::slice::from_ref(&bm.id));
+        assert_eq!(wts.checkout_for_bookmark(&db, &bm), Checkout::Main);
+
+        // Once feature has a worktree, it wins.
+        let wt_root = r.add_worktree("feature");
+        let wts = Worktrees::discover(&r.root);
+        assert_eq!(wts.checkout_for_bookmark(&db, &bm).worktree_root(), Some(wt_root.as_path()));
+    }
+}

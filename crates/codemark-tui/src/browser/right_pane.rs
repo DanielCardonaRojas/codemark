@@ -7,6 +7,7 @@ use crate::component::{Component, MarkdownPanel};
 use crate::event::Event;
 use codemark_core::engine::bookmark::{Bookmark, Resolution};
 use codemark_core::engine::resolution as live_resolution;
+use codemark_core::git::checkout::{Checkout, Worktrees};
 use codemark_core::parser::languages::{Language as CodemarkLanguage, ParseCache};
 use codemark_core::storage::db::Database;
 use codemark_core::templates::{self, load_template};
@@ -155,6 +156,15 @@ pub struct RightPane {
     /// repo. Set by the `load_*` methods; cleared alongside the other `active_*`
     /// fields in [`clear_preview_state`].
     pub active_repo_root: Option<String>,
+    /// Where the open collection's (or bookmark's) files are read from: the
+    /// worktree its branch is checked out in, or the main checkout. Set by the
+    /// `load_*` methods; [`Checkout::Main`] when nothing is open.
+    pub active_checkout: Checkout,
+    /// Branch → worktree map for the repo of `worktrees_db`, listed lazily and
+    /// dropped by [`invalidate_worktrees`](Self::invalidate_worktrees) (on
+    /// `FocusGained`) so a branch checked out meanwhile is picked up. Kept off
+    /// the per-keypress path: listing opens every worktree's repo.
+    worktrees: Option<(std::path::PathBuf, Worktrees)>,
     /// Cached show template content to avoid repeated disk reads
     cached_show_template: String,
     /// Cached details template content to avoid repeated disk reads
@@ -261,6 +271,8 @@ impl RightPane {
             active_bookmark_id: None,
             active_remote_tour_id: None,
             active_repo_root: None,
+            active_checkout: Checkout::Main,
+            worktrees: None,
             shown_preview: None,
             shown_preview_base: None,
             inline_threads_cache: None,
@@ -334,6 +346,11 @@ impl RightPane {
         for step in self.steps_data.iter_mut() {
             let fresh = db.get_bookmark(&step.bookmark.id).ok().flatten();
             let bookmark = fresh.as_ref().unwrap_or(&step.bookmark);
+            // A heal or sync can't make a file appear in this checkout; keep
+            // the reason the step can't be shown instead of a persisted dot.
+            if step.health == crate::component::HealthStatus::NotCheckedOut {
+                continue;
+            }
             step.health = bookmark_health(bookmark, db, head.as_deref());
         }
     }
@@ -493,8 +510,14 @@ impl RightPane {
     pub fn update_step_code(&mut self) {
         let Some(step) = self.steps_data.get(self.pager_current) else { return };
 
-        let code = std::fs::read_to_string(&step.file_path)
-            .unwrap_or_else(|_| format!("Error: Could not load file {}", step.file_path));
+        let code = match (step.health, self.active_checkout.branch()) {
+            // Say why there is nothing to show rather than "could not load".
+            (crate::component::HealthStatus::NotCheckedOut, Some(branch)) => {
+                not_checked_out_message(&step.bookmark.file_path, branch)
+            }
+            _ => std::fs::read_to_string(&step.file_path)
+                .unwrap_or_else(|_| format!("Error: Could not load file {}", step.file_path)),
+        };
         let ext = std::path::Path::new(&step.file_path)
             .extension()
             .and_then(|e| e.to_str())
@@ -788,6 +811,7 @@ impl RightPane {
             if let Ok(abs_path) =
                 codemark_core::git::context::resolve_bookmark_file_path(&file_path, db.path())
             {
+                let abs_path = self.active_checkout.locate(&abs_path);
                 self.steps_data = vec![StepData {
                     file_path: abs_path.to_string_lossy().to_string(),
                     line_number,
@@ -834,6 +858,7 @@ impl RightPane {
         bookmark_id: &str,
         session_cache: &mut HashMap<CodemarkLanguage, ParseCache>,
     ) {
+        self.active_checkout = self.checkout_for_bookmark(db, bookmark_id);
         match Self::build_bookmark_preview(
             db,
             bookmark_id,
@@ -846,6 +871,7 @@ impl RightPane {
             self.cached_head_commit.as_deref(),
             // Synchronous path runs on the UI runtime worker thread.
             true,
+            &self.active_checkout,
         ) {
             Ok(Some(payload)) => {
                 self.apply_preview(*payload);
@@ -869,6 +895,12 @@ impl RightPane {
                         target: "codemark::ui",
                         bookmark_id = %bookmark_id,
                         "Query does not resolve, falling back to persisted path"
+                    ),
+                    crate::component::HealthStatus::NotCheckedOut => tracing::info!(
+                        target: "codemark::git",
+                        bookmark_id = %bookmark_id,
+                        branch = ?self.active_checkout.branch(),
+                        "Bookmark is on a branch no worktree has checked out"
                     ),
                     _ => tracing::warn!(
                         target: "codemark::ui",
@@ -903,6 +935,7 @@ impl RightPane {
         templates: PreviewTemplates<'_>,
         head: Option<&str>,
         on_runtime_worker: bool,
+        checkout: &Checkout,
     ) -> Result<Option<Box<PreviewPayload>>, codemark_core::error::Error> {
         let Some(bm) = db.get_bookmark(bookmark_id).ok().flatten() else {
             return Ok(None);
@@ -914,7 +947,7 @@ impl RightPane {
             byte_range,
             source: code,
             status: live_status,
-        } = Self::resolve_bookmark_live(&bm, db, cache, on_runtime_worker)?;
+        } = Self::resolve_bookmark_live(&bm, db, cache, on_runtime_worker, checkout)?;
 
         let resolutions = db.list_resolutions(&bm.id, 100).unwrap_or_default();
         let extension = std::path::Path::new(&abs_path)
@@ -1052,10 +1085,19 @@ impl RightPane {
             return;
         };
 
+        let checkout = self.worktrees(db).checkout_for_collection(&collection);
+        tracing::debug!(
+            target: "codemark::git",
+            collection = %collection.name,
+            branch = ?checkout.branch(),
+            worktree = ?checkout.worktree_root(),
+            "collection checkout"
+        );
+
         // Cheap build: persisted location + persisted health for every step, no
         // tree-sitter parse and no git projection.
         let mut new_steps: Vec<StepData> =
-            bookmarks.into_iter().map(|bm| Self::build_step_persisted(db, bm)).collect();
+            bookmarks.into_iter().map(|bm| Self::build_step_persisted(db, bm, &checkout)).collect();
 
         if new_steps.is_empty() {
             self.clear_preview_state(db);
@@ -1066,7 +1108,8 @@ impl RightPane {
         // health are accurate immediately; the rest are corrected by the
         // background resolve the caller spawns.
         let step = step.min(new_steps.len() - 1);
-        Self::resolve_step_live_into(&mut new_steps[step], db, session_cache);
+        Self::resolve_step_live_into(&mut new_steps[step], db, session_cache, &checkout);
+        self.active_checkout = checkout;
 
         self.steps_data = new_steps;
         self.pager_total = self.steps_data.len();
@@ -1092,9 +1135,10 @@ impl RightPane {
     /// the location came from the persisted snapshot rather than a live resolve;
     /// [`resolve_step_live_into`](Self::resolve_step_live_into) (current step) and
     /// the background resolve (remaining steps) upgrade it.
-    fn build_step_persisted(db: &Database, bm: Bookmark) -> StepData {
+    fn build_step_persisted(db: &Database, bm: Bookmark, checkout: &Checkout) -> StepData {
         let resolutions = db.list_resolutions(&bm.id, 100).unwrap_or_default();
-        let (file_path, line_number, line_end, resolution) = Self::persisted_step_location(db, &bm);
+        let (file_path, line_number, line_end, resolution) =
+            Self::persisted_step_location(db, &bm, checkout);
         let health = persisted_bookmark_health(bm.health);
         StepData {
             file_path,
@@ -1119,6 +1163,7 @@ impl RightPane {
     pub(super) fn persisted_step_location(
         db: &Database,
         bm: &Bookmark,
+        checkout: &Checkout,
     ) -> (String, usize, Option<usize>, Option<Resolution>) {
         let mut line_number = 0;
         let mut line_end = None;
@@ -1144,7 +1189,7 @@ impl RightPane {
         }
 
         let abs = codemark_core::git::context::resolve_bookmark_file_path(&file_path, db.path())
-            .map(|p| p.to_string_lossy().to_string())
+            .map(|p| checkout.locate(&p).to_string_lossy().to_string())
             .unwrap_or(file_path);
         (abs, line_number, line_end, resolution)
     }
@@ -1158,8 +1203,9 @@ impl RightPane {
         step: &mut StepData,
         db: &Database,
         session_cache: &mut HashMap<CodemarkLanguage, ParseCache>,
+        checkout: &Checkout,
     ) {
-        match Self::resolve_bookmark_live(&step.bookmark, db, session_cache, true) {
+        match Self::resolve_bookmark_live(&step.bookmark, db, session_cache, true, checkout) {
             Ok(live) => {
                 step.file_path = live.abs_path;
                 step.line_number = live.start_line;
@@ -1170,11 +1216,7 @@ impl RightPane {
                 step.health = crate::component::HealthStatus::from(live.status);
             }
             Err(e) => {
-                step.health = if matches!(e, codemark_core::error::Error::Resolution(_)) {
-                    crate::component::HealthStatus::Broken
-                } else {
-                    crate::component::HealthStatus::Unknown
-                };
+                step.health = crate::component::HealthStatus::from_resolution_error(&e);
             }
         }
     }
@@ -1239,7 +1281,11 @@ impl RightPane {
         db: &Database,
         session_cache: &mut HashMap<CodemarkLanguage, ParseCache>,
         on_runtime_worker: bool,
+        checkout: &Checkout,
     ) -> std::result::Result<LiveLocation, codemark_core::error::Error> {
+        // A file in no checkout outranks a missing grammar: installing the
+        // grammar wouldn't make it readable.
+        checkout.ensure_present(bm, db.path())?;
         // Propagated as-is rather than rewrapped: `Error::GrammarNotInstalled`
         // is what lets the caller show "No grammar" instead of "Unmatched",
         // and flattening it into `Error::Input` would throw that away.
@@ -1259,14 +1305,15 @@ impl RightPane {
             }
         };
 
-        let provider = codemark_core::vfs::LocalFileProvider;
+        let provider = checkout.provider();
+        let provider = provider.as_ref();
         let handle = tokio::runtime::Handle::current();
 
         // Resolve, then pull the source straight out of the cache (a hit, since
         // resolution just parsed this file) to avoid a second disk read.
         let resolve = async {
             let result =
-                live_resolution::resolve_transient(bm, cache, language, db.path(), &provider)
+                live_resolution::resolve_transient(bm, cache, language, db.path(), provider)
                     .await?;
             let live_status = result.live_status();
 
@@ -1281,10 +1328,12 @@ impl RightPane {
                 &result.file_path,
                 db.path(),
             )?;
-            let (_tree, source) = cache.get_or_parse(&abs_path, &provider).await?;
+            // Parse through the provider with the main-checkout path (it
+            // re-roots); show and open the file where it actually lives.
+            let (_tree, source) = cache.get_or_parse(&abs_path, provider).await?;
 
             Ok::<_, codemark_core::error::Error>(LiveLocation {
-                abs_path: abs_path.to_string_lossy().to_string(),
+                abs_path: checkout.locate(&abs_path).to_string_lossy().to_string(),
                 start_line: result.start_line,
                 end_line: result.end_line,
                 byte_range: result.byte_range,
@@ -1309,11 +1358,38 @@ impl RightPane {
     /// Repo root of a database (the parent of its `.codemark` dir) as a string
     /// matching `PanelItem::repo_root()`. `None` for in-memory or degenerate paths
     /// (which resolve to the focused repo).
+    /// The branch → worktree map for `db`'s repo, listed on first use and
+    /// re-listed when the repo changes (multi-repo) or after
+    /// [`invalidate_worktrees`](Self::invalidate_worktrees).
+    pub fn worktrees(&mut self, db: &Database) -> &Worktrees {
+        let db_path = db.path().to_path_buf();
+        if self.worktrees.as_ref().is_none_or(|(p, _)| *p != db_path) {
+            self.worktrees = Some((db_path.clone(), Worktrees::for_db(&db_path)));
+        }
+        &self.worktrees.as_ref().expect("just set").1
+    }
+
+    /// Forget the listed worktrees so the next lookup sees branches checked
+    /// out (or removed) since. Called on `FocusGained`.
+    pub fn invalidate_worktrees(&mut self) {
+        self.worktrees = None;
+    }
+
+    /// Where to read a single bookmark's file (see
+    /// [`Worktrees::checkout_for_bookmark`]). Main when the bookmark is gone.
+    pub fn checkout_for_bookmark(&mut self, db: &Database, bookmark_id: &str) -> Checkout {
+        match db.get_bookmark(bookmark_id).ok().flatten() {
+            Some(bm) => self.worktrees(db).checkout_for_bookmark(db, &bm),
+            None => Checkout::Main,
+        }
+    }
+
     pub(super) fn repo_root_of(db: &Database) -> Option<String> {
         db.path().parent().and_then(|p| p.parent()).map(|p| p.to_string_lossy().to_string())
     }
 
     pub fn clear_preview_state(&mut self, db: &Database) {
+        self.active_checkout = Checkout::Main;
         self.steps_data.clear();
         self.pager_total = 0;
         self.pager_current = 0;
@@ -1457,6 +1533,7 @@ impl RightPane {
             self.clear_preview_state(db);
             return;
         };
+        self.active_checkout = self.worktrees(db).checkout_for_collection(&collection);
 
         let Ok(bookmarks) = db.list_bookmarks_in_collection(&collection.id) else {
             // Failed to load bookmarks - clear stale preview state
@@ -1502,6 +1579,7 @@ impl RightPane {
                 if let Ok(abs_path) =
                     codemark_core::git::context::resolve_bookmark_file_path(&file_path, db.path())
                 {
+                    let abs_path = self.active_checkout.locate(&abs_path);
                     let health = bookmark_health(&bm, db, self.cached_head_commit.as_deref());
                     new_steps.push(StepData {
                         file_path: abs_path.to_string_lossy().to_string(),
@@ -2394,6 +2472,17 @@ impl RightPane {
     }
 }
 
+/// What the code pane shows for a step whose file is only on `branch`, which
+/// no worktree has checked out.
+fn not_checked_out_message(file: &str, branch: &str) -> String {
+    format!(
+        "{file} is not in this checkout.\n\n\
+         It is on branch `{branch}`, which no worktree has checked out.\n\
+         Check the branch out in a worktree to view this step:\n\n    \
+         git worktree add <path> {branch}\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2751,5 +2840,85 @@ mod tests {
 
         pane.set_focus(true);
         assert_eq!(overview_border_color(&pane), palette.accent, "accent once focused");
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A repo whose main checkout is on `main`, a `feature` branch, and a
+    /// database holding one collection made on `feature` whose only step is
+    /// `src/only_on_feature.dart`, a file the main checkout doesn't have.
+    fn repo_with_feature_collection(language: &str) -> (Database, TempDir, std::path::PathBuf) {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("repo");
+        std::fs::create_dir_all(root.join(".codemark")).unwrap();
+        std::fs::write(root.join(".gitignore"), ".codemark/\n").unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        git(&root, &["branch", "feature"]);
+
+        let db = Database::create(&root.join(".codemark").join("codemark.db")).unwrap();
+        let mut bm =
+            sample_bookmark("bm-1", "(function_signature) @target", "src/only_on_feature.dart");
+        bm.language = language.to_string();
+        db.insert_bookmark(&bm).unwrap();
+        let mut col = sample_collection("col-1", "Tour");
+        col.created_branch = Some("feature".to_string());
+        db.insert_collection(&col).unwrap();
+        db.add_to_collection("col-1", &["bm-1".to_string()]).unwrap();
+        (db, tmp, root)
+    }
+
+    /// With `feature` checked out in a worktree, the collection reads from it
+    /// as if it were the current checkout: the step's file (shown and opened
+    /// in an editor) is the worktree's, and nothing is dimmed.
+    #[test]
+    fn a_collection_reads_from_the_worktree_its_branch_is_checked_out_in() {
+        let (db, _tmp, root) = repo_with_feature_collection("dart");
+        let wt = root.with_file_name("wt");
+        git(&root, &["worktree", "add", "-q", wt.to_str().unwrap(), "feature"]);
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(wt.join("src/only_on_feature.dart"), "int f() => 1;\n").unwrap();
+
+        let mut pane = RightPane::new(&db);
+        pane.load_tour(&db, "Tour");
+
+        assert_eq!(pane.active_checkout.worktree_root(), Some(wt.as_path()));
+        let step = &pane.steps_data[0];
+        assert_eq!(std::path::Path::new(&step.file_path), wt.join("src/only_on_feature.dart"));
+        assert_ne!(step.health, crate::component::HealthStatus::NotCheckedOut);
+        let code = pane.steps.get_step_preview_mut().map(|p| p.code().to_string());
+        assert_eq!(code.as_deref(), Some("int f() => 1;\n"));
+    }
+
+    /// With no worktree on `feature`, a step whose file main doesn't have is
+    /// reported as not checked out, and the code pane says why. That outranks
+    /// a missing grammar (the language here has none): installing it wouldn't
+    /// make the file readable.
+    #[test]
+    fn a_step_only_on_a_branch_without_a_worktree_says_it_is_not_checked_out() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let (db, _tmp, _root) = repo_with_feature_collection("no-such-language");
+
+        let mut pane = RightPane::new(&db);
+        let mut cache = HashMap::new();
+        pane.load_tour_live(&db, "Tour", &mut cache);
+
+        assert_eq!(pane.active_checkout.branch(), Some("feature"));
+        assert_eq!(pane.steps_data[0].health, crate::component::HealthStatus::NotCheckedOut);
+        let code = pane.steps.get_step_preview_mut().map(|p| p.code().to_string()).unwrap();
+        assert!(code.contains("on branch `feature`, which no worktree has checked out"), "{code}");
     }
 }

@@ -593,6 +593,10 @@ impl BrowserLayout {
                 Some(true)
             }
             Event::FocusGained => {
+                // A branch may have been checked out (or a worktree removed)
+                // while away; re-list worktrees before the reload re-opens
+                // the collection.
+                self.right_pane.invalidate_worktrees();
                 self.reload_from_disk(ReloadScope::Full);
                 Some(true)
             }
@@ -682,7 +686,14 @@ impl BrowserLayout {
                     }
                     // Mirror the live status into the open step so the preview
                     // border label and pager dots stay in sync with the list dots.
-                    for step in &mut self.right_pane.steps_data {
+                    // A collection read from a worktree resolves its steps
+                    // itself; a bookmark-level dot may come from another of
+                    // the bookmark's collections, so don't mirror it in.
+                    let open_in_main = matches!(
+                        self.right_pane.active_checkout,
+                        codemark_core::git::checkout::Checkout::Main
+                    );
+                    for step in self.right_pane.steps_data.iter_mut().filter(|_| open_in_main) {
                         // Only update if the active preview matches the repo (tours are single-repo)
                         let active_repo = self.right_pane.active_repo_root.as_deref();
                         let match_repo =
@@ -703,10 +714,7 @@ impl BrowserLayout {
                     // all-archived): cache Unknown so a previously-computed
                     // Exact/Drifted/Broken can't linger and override persisted
                     // health across rebuilds.
-                    let health = match status {
-                        Some(s) => HealthStatus::from(*s),
-                        None => HealthStatus::Unknown,
-                    };
+                    let health = status.unwrap_or(HealthStatus::Unknown);
                     // Cache so subsequent panel rebuilds render the live status
                     // instead of flashing back to the persisted snapshot. Keyed by
                     // (repo_root, id) so two checked repos with the same collection
@@ -1051,7 +1059,11 @@ impl BrowserLayout {
 
         tokio::task::spawn_blocking(move || {
             let handle = tokio::runtime::Handle::current();
-            let provider = codemark_core::vfs::LocalFileProvider;
+            // Each bookmark reads from the worktree of a collection holding it
+            // (see `Worktrees::checkout_for_bookmark`), so the list dot agrees
+            // with what opening the bookmark shows.
+            let worktrees = codemark_core::git::checkout::Worktrees::for_db(&db_path);
+            let db = codemark_core::storage::db::Database::open(&db_path).ok();
 
             // Group bookmarks by (language, file_path) for parse-tree reuse
             use codemark_core::parser::languages::{Language as CL, ParseCache};
@@ -1066,6 +1078,12 @@ impl BrowserLayout {
             for bm in &bookmarks {
                 let status =
                     (|| -> std::result::Result<LiveUIStatus, codemark_core::error::Error> {
+                        let checkout = match &db {
+                            Some(db) => worktrees.checkout_for_bookmark(db, bm),
+                            None => codemark_core::git::checkout::Checkout::Main,
+                        };
+                        // Not being in any checkout outranks a missing grammar.
+                        checkout.ensure_present(bm, db_path_ref)?;
                         let language = bm.grammar()?;
                         let cache = match caches.entry(language.clone()) {
                             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -1080,13 +1098,14 @@ impl BrowserLayout {
                             }
                         };
 
+                        let provider = checkout.provider();
                         let result = handle.block_on(
                             codemark_core::engine::resolution::resolve_transient(
                                 bm,
                                 cache,
                                 language,
                                 db_path_ref,
-                                &provider,
+                                provider.as_ref(),
                             ),
                         )?;
                         Ok(result.live_status())
@@ -1169,7 +1188,9 @@ impl BrowserLayout {
 
         tokio::task::spawn_blocking(move || {
             let handle = tokio::runtime::Handle::current();
-            let provider = codemark_core::vfs::LocalFileProvider;
+            // Listed once per pass; each collection reads from the worktree
+            // its branch is checked out in.
+            let worktrees = codemark_core::git::checkout::Worktrees::for_db(&db_path);
 
             let Ok(db) = Database::open(&db_path) else {
                 tracing::debug!(
@@ -1183,7 +1204,7 @@ impl BrowserLayout {
             use codemark_core::parser::languages::{Language as CL, ParseCache};
             use std::collections::HashMap;
             let mut caches: HashMap<CL, ParseCache> = HashMap::new();
-            let mut batch: Vec<(String, Option<LiveUIStatus>)> = Vec::new();
+            let mut batch: Vec<(String, Option<HealthStatus>)> = Vec::new();
             let db_path_ref = &db_path;
 
             for (c, _count) in &collections {
@@ -1208,13 +1229,20 @@ impl BrowserLayout {
                     }
                 };
 
+                let checkout = worktrees.checkout_for_collection(c);
+                let provider = checkout.provider();
                 let mut worst: Option<LiveUIStatus> = None;
+                // Any step whose file is only on a branch no worktree has
+                // checked out marks the whole collection: that's the reason
+                // it can't be fully shown, and the first thing to fix.
+                let mut not_checked_out = false;
                 for bm in &bookmarks {
                     if bm.health == codemark_core::engine::bookmark::BookmarkHealth::Archived {
                         continue;
                     }
                     let status =
                         (|| -> std::result::Result<LiveUIStatus, codemark_core::error::Error> {
+                            checkout.ensure_present(bm, db_path_ref)?;
                             let language = bm.grammar()?;
                             let cache = match caches.entry(language.clone()) {
                                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -1234,12 +1262,19 @@ impl BrowserLayout {
                                     cache,
                                     language,
                                     db_path_ref,
-                                    &provider,
+                                    provider.as_ref(),
                                 ),
                             )?;
                             Ok(result.live_status())
-                        })()
-                        .unwrap_or(LiveUIStatus::Broken);
+                        })();
+                    let status = match status {
+                        Ok(s) => s,
+                        Err(codemark_core::error::Error::NotCheckedOut { .. }) => {
+                            not_checked_out = true;
+                            continue;
+                        }
+                        Err(_) => LiveUIStatus::Broken,
+                    };
 
                     worst = Some(match worst {
                         None => status,
@@ -1251,7 +1286,12 @@ impl BrowserLayout {
                 // (worst = None): the handler clears the cache for those so a
                 // previously cached status doesn't linger after the collection's
                 // bookmarks are removed or archived.
-                batch.push((c.id.clone(), worst));
+                let health = if not_checked_out {
+                    Some(HealthStatus::NotCheckedOut)
+                } else {
+                    worst.map(HealthStatus::from)
+                };
+                batch.push((c.id.clone(), health));
                 if batch.len() >= 5 {
                     let _ = event_handler.send(Event::CollectionHealthBatch {
                         generation,
@@ -1299,6 +1339,7 @@ impl BrowserLayout {
         let generation = self.right_pane.collection_generation();
         let db_path = self.db().path().to_path_buf();
         let event_handler = self.event_handler.clone();
+        let checkout = self.right_pane.active_checkout.clone();
 
         tokio::task::spawn_blocking(move || {
             let Ok(db) = Database::open(&db_path) else {
@@ -1313,38 +1354,41 @@ impl BrowserLayout {
 
             for (index, bm) in &steps {
                 // This runs on a spawn_blocking thread, not a runtime worker.
-                let update =
-                    match super::RightPane::resolve_bookmark_live(bm, &db, &mut caches, false) {
-                        Ok(live) => super::StepLiveUpdate {
+                let update = match super::RightPane::resolve_bookmark_live(
+                    bm,
+                    &db,
+                    &mut caches,
+                    false,
+                    &checkout,
+                ) {
+                    Ok(live) => super::StepLiveUpdate {
+                        index: *index,
+                        file_path: live.abs_path,
+                        line_number: live.start_line,
+                        line_end: Some(live.end_line),
+                        resolved: true,
+                        byte_range: Some(live.byte_range),
+                        byte_range_source: Some(super::inline_threads::source_hash(&live.source)),
+                        health: crate::component::HealthStatus::from(live.status),
+                    },
+                    Err(e) => {
+                        // Live resolution failed; fall back to the persisted
+                        // location (the same one the cheap build used).
+                        let (file_path, line_number, line_end, _res) =
+                            super::RightPane::persisted_step_location(&db, bm, &checkout);
+                        let health = crate::component::HealthStatus::from_resolution_error(&e);
+                        super::StepLiveUpdate {
                             index: *index,
-                            file_path: live.abs_path,
-                            line_number: live.start_line,
-                            line_end: Some(live.end_line),
-                            resolved: true,
-                            byte_range: Some(live.byte_range),
-                            byte_range_source: Some(super::inline_threads::source_hash(
-                                &live.source,
-                            )),
-                            health: crate::component::HealthStatus::from(live.status),
-                        },
-                        Err(e) => {
-                            // Live resolution failed; fall back to the persisted
-                            // location (the same one the cheap build used).
-                            let (file_path, line_number, line_end, _res) =
-                                super::RightPane::persisted_step_location(&db, bm);
-                            let health = crate::component::HealthStatus::from_resolution_error(&e);
-                            super::StepLiveUpdate {
-                                index: *index,
-                                file_path,
-                                line_number,
-                                line_end,
-                                resolved: false,
-                                byte_range: None,
-                                byte_range_source: None,
-                                health,
-                            }
+                            file_path,
+                            line_number,
+                            line_end,
+                            resolved: false,
+                            byte_range: None,
+                            byte_range_source: None,
+                            health,
                         }
-                    };
+                    }
+                };
                 batch.push(update);
 
                 // Post in small batches so the pager dots + current step correct
@@ -1375,7 +1419,7 @@ impl BrowserLayout {
     /// `preview_cache` across tasks so repeat visits to the same file reuse the
     /// parse tree. Debounce serializes these tasks, so the lock is effectively
     /// uncontended.
-    pub(super) fn spawn_preview_task(&self, bookmark_id: String, repo_root: Option<String>) {
+    pub(super) fn spawn_preview_task(&mut self, bookmark_id: String, repo_root: Option<String>) {
         use codemark_core::storage::db::Database;
 
         let request_id = self.active_preview_request;
@@ -1385,6 +1429,13 @@ impl BrowserLayout {
         let head = self.right_pane.head_commit().map(|s| s.to_string());
         let event_handler = self.event_handler.clone();
         let preview_cache = Arc::clone(&self.preview_cache);
+        // Chosen here (worktrees are cached on the pane) and recorded so the
+        // persisted fallback on `PreviewFailed` and the code pane agree.
+        let checkout = {
+            let db = self.workspace.db_for(repo_root.as_deref());
+            self.right_pane.checkout_for_bookmark(db, &bookmark_id)
+        };
+        self.right_pane.active_checkout = checkout.clone();
 
         tokio::task::spawn_blocking(move || {
             let Ok(db) = Database::open(&db_path) else {
@@ -1422,6 +1473,7 @@ impl BrowserLayout {
                 head.as_deref(),
                 // This closure runs on a spawn_blocking thread, not a runtime worker.
                 false,
+                &checkout,
             ) {
                 Ok(Some(payload)) => {
                     let _ =

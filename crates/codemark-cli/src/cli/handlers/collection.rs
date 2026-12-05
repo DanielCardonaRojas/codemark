@@ -593,6 +593,8 @@ pub async fn handle_collection_resolve(
             .ok_or_else(|| Error::Input(format!("collection '{}' not found", args.name)))?
     };
 
+    // Resolve against the worktree the collection's branch is checked out in.
+    let checkout = codemark_core::git::checkout::Checkout::for_collection(db.path(), &collection);
     let filter = BookmarkFilter {
         collection_id: Some(collection.id),
         health: Some(vec![BookmarkHealth::Active, BookmarkHealth::Drifted]),
@@ -600,7 +602,7 @@ pub async fn handle_collection_resolve(
     };
     let bookmarks = db.list_bookmarks(&filter)?;
     let config = super::load_config(cli);
-    let results = resolve_batch(&db, &bookmarks, &config, false).await?;
+    let results = resolve_batch(&db, &bookmarks, &config, false, &checkout).await?;
     super::write_batch_output(mode, &results)?;
     Ok(())
 }

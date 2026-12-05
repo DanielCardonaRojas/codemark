@@ -85,6 +85,36 @@ Because worktrees share the main repo's `.git` (detected via
 same `.codemark/codemark.db`. Your bookmarks are accessible from any worktree of
 the same repository without duplication.
 
+### Which checkout a collection reads
+
+Bookmark paths are repo-relative and normally resolve against the main checkout
+(the directory holding `.codemark/`). A collection made on a feature branch,
+though, often points at files that only exist on that branch. So a collection is
+read from the checkout of **the branch it was created on** (its
+`created_branch`):
+
+| The collection's branch is… | Its files are read from… | Shown as |
+|---|---|---|
+| checked out in the main checkout | the main checkout | normal |
+| checked out in a linked worktree | that worktree, exactly as if it were the current checkout | normal |
+| not checked out anywhere | the main checkout (the branch may have been merged) | normal if the file is there; otherwise **Not checked out** |
+
+A step whose file is only on a branch no worktree has checked out shows as
+**Not checked out**: in the TUI it is dimmed and struck through, its code pane
+names the branch, and its collection's row is dimmed too. Check the branch out
+in a worktree (`git worktree add <path> <branch>`) and the collection becomes
+readable. The TUI re-lists worktrees when its window regains focus.
+
+The same rule applies wherever a collection is resolved: the TUI preview,
+health dots and editor-open, and `codemark tour resolve`, which also records the
+worktree's HEAD commit with each resolution. A bookmark shown on its own
+(`codemark open`, `codemark preview`, `codemark comment`, the TUI
+Bookmarks tab) reads from the worktree of any collection holding it, and is only
+reported as not checked out when *none* of its collections' branches is checked
+out and the file isn't in the main checkout.
+
+Only the branch decides; commit hashes are not used to find a checkout.
+
 ## The `codemark repo` commands
 
 | Command | Effect |

@@ -123,3 +123,17 @@ rather than creating noise.
 A collection's health is the worst of its bookmarks:
 `stale > drifted > active`, with `archived` bookmarks excluded. The TUI computes
 this live for previews; the database stores a cached value.
+
+Live resolution reads a collection's files from the worktree its branch is
+checked out in (see
+[Which checkout a collection reads](./repository-registry#which-checkout-a-collection-reads)).
+
+Two TUI labels describe a bookmark that *couldn't be checked* rather than one
+that is broken, and are drawn dimmed instead of red:
+
+- **No grammar** — the language's grammar isn't installed, so the query never
+  ran. Fix with `codemark languages add`.
+- **Not checked out** — the file is only on the collection's branch, and no
+  worktree has that branch checked out. The row is struck through and the code
+  pane names the branch. A collection with any such step shows as not checked
+  out. Fix by checking the branch out in a worktree.

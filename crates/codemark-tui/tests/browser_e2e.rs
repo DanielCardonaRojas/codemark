@@ -939,8 +939,6 @@ async fn enter_on_focused_collection_overview_opens_the_bookmarks_flow() {
 /// persisted→live transition deterministically.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn collection_overview_label_reflects_live_bookmark_health() {
-    use codemark_core::engine::resolution::LiveUIStatus;
-
     let sandbox = Sandbox::with_bookmarks([sample_bookmark("bm-1", "fn login", "src/auth.rs")]);
     // Source present and matching so the seeded resolution is Active.
     sandbox.write_repo_file("src/auth.rs", "fn login() -> bool { true }\n");
@@ -971,7 +969,7 @@ async fn collection_overview_label_reflects_live_bookmark_health() {
     layout.handle_event(&Event::CollectionHealthBatch {
         generation: 0,
         repo_root: Some(repo_root.clone()),
-        batch: vec![("col-1".to_string(), Some(LiveUIStatus::Drifted))],
+        batch: vec![("col-1".to_string(), Some(codemark_tui::HealthStatus::Drifted))],
     });
     let live = render_to_string(&layout, 140, 40);
     assert!(

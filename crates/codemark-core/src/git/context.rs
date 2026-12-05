@@ -516,14 +516,13 @@ pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Resolve a bookmark's file path to an absolute path.
+/// The repo root a database's relative bookmark paths are expressed against:
+/// the main checkout holding `.codemark/codemark.db`.
 ///
-/// Bookmarks store file paths relative to the repo root. This function
-/// reconstructs the absolute path by:
-/// 1. Using the provided db_path to find the associated repo root
-/// 2. Joining the relative file_path with that repo root
-/// 3. Falling back to CWD if not in a git repo
-pub fn resolve_bookmark_file_path(file_path: &str, db_path: &Path) -> Result<PathBuf> {
+/// Falls back to the git repo around the database (for a database in a
+/// non-standard location, e.g. a temp dir in tests) and finally to the current
+/// directory. Always absolute.
+pub fn repo_root_for_db(db_path: &Path) -> Result<PathBuf> {
     // Try to determine the repo root from the database path
     // The database is typically at `<repo_root>/.codemark/codemark.db`
     let repo_root_from_db = db_path
@@ -557,6 +556,19 @@ pub fn resolve_bookmark_file_path(file_path: &str, db_path: &Path) -> Result<Pat
     } else {
         std::env::current_dir()?.join(&base_path).canonicalize().unwrap_or(base_path)
     };
+
+    Ok(base_path)
+}
+
+/// Resolve a bookmark's file path to an absolute path.
+///
+/// Bookmarks store file paths relative to the repo root. This function
+/// reconstructs the absolute path by:
+/// 1. Using the provided db_path to find the associated repo root
+/// 2. Joining the relative file_path with that repo root
+/// 3. Falling back to CWD if not in a git repo
+pub fn resolve_bookmark_file_path(file_path: &str, db_path: &Path) -> Result<PathBuf> {
+    let base_path = repo_root_for_db(db_path)?;
 
     // Join relative path with base path
     let full_path = base_path.join(file_path);

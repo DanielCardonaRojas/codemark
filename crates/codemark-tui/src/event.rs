@@ -4,7 +4,6 @@
 //! including keyboard input, mouse events, and terminal resize events.
 
 use codemark_core::engine::bookmark::{Bookmark, Collection};
-use codemark_core::engine::resolution::LiveUIStatus;
 use ratatui::crossterm::event::{Event as CrosstermEvent, KeyEvent, MouseEvent};
 use std::sync::Arc;
 use std::time::Duration;
@@ -100,7 +99,7 @@ pub enum Event {
     /// the same id don't cross-contaminate each other's dot.
     ///
     /// Carries the resolved [`HealthStatus`] rather than a
-    /// [`LiveUIStatus`] so a failure that never ran the query (no grammar
+    /// `LiveUIStatus` so a failure that never ran the query (no grammar
     /// installed) stays distinguishable from a genuinely broken bookmark;
     /// `LiveUIStatus` has no variant for it, and collapsing to `Broken` here
     /// let this batch overwrite a preview's "No grammar" with red "Unmatched".
@@ -114,7 +113,9 @@ pub enum Event {
     /// Background worst-case live health for a batch of collections, so
     /// collection dots and the overview label reflect the worst bookmark status
     /// rather than the stale persisted snapshot. Each entry is (collection_id,
-    /// worst live status across the collection's non-archived bookmarks).
+    /// worst live status across the collection's non-archived bookmarks, or
+    /// `NotCheckedOut` when any step's file is only on a branch no worktree has
+    /// checked out).
     /// `None` means the collection has no live bookmarks (empty or all-archived):
     /// the handler clears any cached value and shows Unknown so a previously
     /// cached status doesn't linger. `generation` is the health epoch; a batch
@@ -126,7 +127,7 @@ pub enum Event {
     CollectionHealthBatch {
         generation: u64,
         repo_root: Option<String>,
-        batch: Vec<(String, Option<LiveUIStatus>)>,
+        batch: Vec<(String, Option<crate::component::HealthStatus>)>,
     },
     /// A bookmark preview finished resolving on a background task.
     /// `request_id` guards against applying stale results after the selection moved.
