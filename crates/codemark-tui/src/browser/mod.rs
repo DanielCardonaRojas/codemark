@@ -3327,6 +3327,15 @@ impl BrowserLayout {
         true
     }
 
+    /// Whether `←`/`→` page the focused right pane's collection steps rather
+    /// than switch columns: only while the step pager is drawn, which an
+    /// expanded details pane (`+`) hides.
+    pub(crate) fn arrows_page_steps(&self) -> bool {
+        self.focus == FocusArea::Main
+            && self.right_pane.has_step_pager()
+            && !self.details_pane_size.is_expanded()
+    }
+
     /// `←`/`→`: move focus to the other column, landing on the panel it last
     /// had focused (the right pane keeps its section; the left column returns
     /// to [`Self::last_left_focus`]). Returns `false` where there's no other
@@ -4068,7 +4077,18 @@ mod tests {
         press(&mut layout, KeyCode::Left);
         assert_eq!(layout.focus, FocusArea::Main, "← on the first step stays in the steps");
 
+        // An expanded details pane hides the pager: the arrows switch columns.
+        layout.right_pane.focus_details();
+        layout.details_pane_size = DetailsPaneSize::Half;
+        assert!(!pages(&layout), "no arrow paging without a pager");
+        press(&mut layout, KeyCode::Left);
+        assert_eq!(layout.focus, FocusArea::ContentPanel, "← returns to the list");
+        assert_eq!(layout.right_pane.pager_current, 0, "and leaves the step alone");
+        press(&mut layout, KeyCode::Right);
+        assert_eq!(layout.focus, FocusArea::Main);
+
         // Esc still leaves the steps for the list.
+        layout.details_pane_size = DetailsPaneSize::Regular;
         press(&mut layout, KeyCode::Esc);
         assert_eq!(layout.focus, FocusArea::ContentPanel);
     }
