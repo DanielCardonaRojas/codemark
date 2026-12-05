@@ -669,7 +669,7 @@ impl BrowserLayout {
                 if *generation != self.health_generation {
                     return Some(false);
                 }
-                for (bookmark_id, status) in batch {
+                for (bookmark_id, status, checkout) in batch {
                     let health = *status;
                     // Cache so subsequent panel rebuilds (e.g. a tag/branch filter)
                     // render the resolved dot instead of flashing back to Unknown
@@ -698,10 +698,8 @@ impl BrowserLayout {
                     if !(match_repo && shown) {
                         continue;
                     }
-                    let db = self.workspace.db_for(repo_root.as_deref());
-                    let same_checkout = self.right_pane.checkout_for_bookmark(db, bookmark_id)
-                        == self.right_pane.active_checkout;
-                    if !same_checkout {
+                    // Compare with the checkout the worker actually read.
+                    if *checkout != self.right_pane.active_checkout {
                         continue;
                     }
                     for step in &mut self.right_pane.steps_data {
@@ -1077,18 +1075,22 @@ impl BrowserLayout {
             use std::collections::HashMap;
 
             let mut caches: HashMap<CL, ParseCache> = HashMap::new();
-            let mut batch: Vec<(String, crate::component::HealthStatus)> = Vec::new();
+            let mut batch: Vec<(
+                String,
+                crate::component::HealthStatus,
+                codemark_core::git::checkout::Checkout,
+            )> = Vec::new();
 
             // Open a fresh DB connection for the path (only for db_path)
             let db_path_ref = &db_path;
 
             for bm in &bookmarks {
+                let checkout = match &db {
+                    Some(db) => worktrees.checkout_for_bookmark(db, bm),
+                    None => codemark_core::git::checkout::Checkout::Main,
+                };
                 let status =
                     (|| -> std::result::Result<LiveUIStatus, codemark_core::error::Error> {
-                        let checkout = match &db {
-                            Some(db) => worktrees.checkout_for_bookmark(db, bm),
-                            None => codemark_core::git::checkout::Checkout::Main,
-                        };
                         // Not being in any checkout outranks a missing grammar.
                         checkout.ensure_present(bm, db_path_ref)?;
                         let language = bm.grammar()?;
@@ -1126,7 +1128,7 @@ impl BrowserLayout {
                     Ok(live_status) => crate::component::HealthStatus::from(live_status),
                     Err(e) => crate::component::HealthStatus::from_resolution_error(&e),
                 };
-                batch.push((bm.id.clone(), health));
+                batch.push((bm.id.clone(), health, checkout));
 
                 // Send in batches of 10 for progressive rendering
                 if batch.len() >= 10 {

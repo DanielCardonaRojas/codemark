@@ -104,11 +104,18 @@ pub enum Event {
     /// `LiveUIStatus` has no variant for it, and collapsing to `Broken` here
     /// let this batch overwrite a preview's "No grammar" with red "Unmatched".
     ///
+    /// Each entry also records the [`Checkout`] the worker read the bookmark
+    /// from, so the handler only mirrors a dot into an open step read from
+    /// the same checkout. Recomputing it on the UI thread could disagree with
+    /// the worker's fresh worktree list.
+    ///
     /// [`HealthStatus`]: crate::component::HealthStatus
+    /// [`Checkout`]: codemark_core::git::checkout::Checkout
     LiveHealthBatch {
         generation: u64,
         repo_root: Option<String>,
-        batch: Vec<(String, crate::component::HealthStatus)>,
+        batch:
+            Vec<(String, crate::component::HealthStatus, codemark_core::git::checkout::Checkout)>,
     },
     /// Background worst-case live health for a batch of collections, so
     /// collection dots and the overview label reflect the worst bookmark status
