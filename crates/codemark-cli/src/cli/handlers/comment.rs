@@ -4,8 +4,6 @@
 //! landmark (see `codemark_core::engine::comment_anchor`). Agents pass a file
 //! range and codemark generates the query; nobody writes tree-sitter by hand.
 
-use std::path::Path;
-
 use serde::Serialize;
 
 use crate::cli::output::{OutputMode, write_json_success};
@@ -42,15 +40,24 @@ struct LiveBookmark {
     range: Option<(usize, usize)>,
 }
 
-async fn resolve_live(bm: &Bookmark, db_path: &Path) -> Result<LiveBookmark> {
+async fn resolve_live(bm: &Bookmark, db: &Database) -> Result<LiveBookmark> {
+    let db_path = db.path();
     let mut cache = ParseCache::new(bm.grammar()?)?;
     let language = cache.codemark_language().clone();
     let ts_lang = cache.language().clone();
-    let provider = codemark_core::vfs::LocalFileProvider;
+    // Anchor against the code the TUI shows for this bookmark: the worktree of
+    // a collection holding it, if any.
+    let checkout =
+        codemark_core::git::checkout::Worktrees::for_db(db_path).checkout_for_bookmark(db, bm);
+    let provider = checkout.provider();
 
-    let range = match resolution::resolve(bm, &mut cache, &ts_lang, db_path, &provider).await {
+    let range = match resolution::resolve(bm, &mut cache, &ts_lang, db_path, provider.as_ref())
+        .await
+    {
         Ok(r) if r.method != ResolutionMethod::Failed => Some(r.byte_range),
         Ok(_) => None,
+        // The fix is checking the branch out, not healing: say so.
+        Err(e @ Error::NotCheckedOut { .. }) => return Err(e),
         Err(e) => {
             tracing::debug!(target: "codemark::comments", bookmark = %bm.id, error = %e, "bookmark did not resolve");
             None
@@ -58,7 +65,7 @@ async fn resolve_live(bm: &Bookmark, db_path: &Path) -> Result<LiveBookmark> {
     };
     let source = git_context::resolve_bookmark_file_path(&bm.file_path, db_path)
         .ok()
-        .and_then(|path| std::fs::read_to_string(path).ok());
+        .and_then(|path| std::fs::read_to_string(checkout.locate(&path)).ok());
     Ok(LiveBookmark { language, source, range })
 }
 
@@ -68,7 +75,7 @@ async fn anchor_for_range(
     db: &Database,
     range: &str,
 ) -> Result<comment_anchor::CommentAnchor> {
-    let live = resolve_live(bm, db.path()).await?;
+    let live = resolve_live(bm, db).await?;
     let (Some(source), Some(bookmark_range)) = (live.source, live.range) else {
         return Err(Error::Resolution(format!(
             "bookmark {} does not resolve in the current code, so a comment can't be \
@@ -303,7 +310,7 @@ async fn build_threads(
     // A bookmark whose grammar can't load is as unresolvable as a broken one:
     // its anchored comments are suspended, and the listing still shows them.
     let live = if roots.iter().any(|c| c.is_anchored()) {
-        match resolve_live(bm, db.path()).await {
+        match resolve_live(bm, db).await {
             Ok(live) => Some(live),
             Err(e) => {
                 tracing::debug!(target: "codemark::comments", bookmark = %bm.id, error = %e, "bookmark can't be resolved; anchors suspended");

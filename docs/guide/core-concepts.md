@@ -62,6 +62,12 @@ Git worktrees share the main repo's `.git`, so Codemark resolves every worktree
 to the same repo root and the same `.codemark/codemark.db`. Your bookmarks are
 accessible from any worktree of the same repository — no duplication, no setup.
 
+A collection is read from the worktree that has its branch checked out, so a
+tour of a feature branch shows that branch's files even when the main checkout
+is elsewhere. When no worktree has the branch, steps whose files the main
+checkout lacks show as **Not checked out**. See
+[Which checkout a collection reads](./repository-registry#which-checkout-a-collection-reads).
+
 ## Notes vs. comments
 
 Two distinct, durable-vs-ephemeral channels on every bookmark:

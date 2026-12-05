@@ -2783,8 +2783,14 @@ impl BrowserLayout {
         };
 
         // Resolve relative path to absolute path
+        // Open the copy the preview shows: the worktree of a collection
+        // holding the bookmark, if any (see `Worktrees::checkout_for_bookmark`).
+        let checkout = {
+            let db = self.workspace.focus_db();
+            self.right_pane.checkout_for_bookmark(db, &bookmark.id)
+        };
         let absolute_path = match resolve_bookmark_file_path(&relative_path, self.db().path()) {
-            Ok(p) => p.to_string_lossy().to_string(),
+            Ok(p) => checkout.locate(&p).to_string_lossy().to_string(),
             Err(_) => {
                 tracing::warn!(
                     target: "codemark::shell",

@@ -1382,19 +1382,35 @@ impl SkippedGrammars {
 }
 
 /// Batch resolve bookmarks and return structured results.
+///
+/// Files are read from `checkout`. For a worktree checkout (a collection whose
+/// branch is checked out elsewhere) that worktree also supplies the HEAD commit
+/// and dirtiness recorded with each resolution, so the history describes the
+/// code that was actually read. [`Checkout::Main`] keeps the old behavior:
+/// the current directory's checkout.
+///
+/// [`Checkout::Main`]: codemark_core::git::checkout::Checkout::Main
 pub async fn resolve_batch(
     db: &Database,
     bookmarks: &[Bookmark],
     config: &Config,
     dry_run: bool,
+    checkout: &codemark_core::git::checkout::Checkout,
 ) -> Result<Vec<ResolutionRecord>> {
     let mut results = Vec::new();
-    let provider = codemark_core::vfs::LocalFileProvider;
+    let provider = checkout.provider();
+    let provider = provider.as_ref();
     let mut affected_collections: HashSet<String> = std::collections::HashSet::new();
 
-    let cwd = std::env::current_dir()?;
+    let cwd = match checkout.worktree_root() {
+        Some(root) => root.to_path_buf(),
+        None => std::env::current_dir()?,
+    };
     let ctx = git_context::detect_context(&cwd);
-    let repo_root = ctx.as_ref().map(|c| c.repo_root.clone()).unwrap_or_else(|| cwd.clone());
+    let repo_root = match checkout.worktree_root() {
+        Some(root) => root.to_path_buf(),
+        None => ctx.as_ref().map(|c| c.repo_root.clone()).unwrap_or_else(|| cwd.clone()),
+    };
     let head_commit = ctx.and_then(|c| c.head_commit);
 
     let mut skipped = SkippedGrammars::default();
@@ -1408,7 +1424,20 @@ pub async fn resolve_batch(
             continue;
         };
         let ts_lang = cache.language().clone();
-        let result = resolution::resolve(bm, &mut cache, &ts_lang, db.path(), &provider).await?;
+        let result = match resolution::resolve(bm, &mut cache, &ts_lang, db.path(), provider).await
+        {
+            Ok(r) => r,
+            // The file is only on a branch no worktree has checked out: say so
+            // and carry on with the rest instead of failing the whole batch.
+            Err(e @ Error::NotCheckedOut { .. }) => {
+                eprintln!(
+                    "codemark: warning: skipped {}: {e}",
+                    crate::cli::output::short_id(&bm.id)
+                );
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let days_since = health::days_since_resolution(bm.last_resolved_at.as_deref());
         let new_status = health::transition(
             bm.health,
@@ -1418,8 +1447,9 @@ pub async fn resolve_batch(
             config.health.stale_days(),
         );
 
-        // Resolve relative path to absolute for output
+        // Resolve relative path to absolute for output, in the checkout read
         let absolute_path = git_context::resolve_bookmark_file_path(&result.file_path, db.path())
+            .map(|p| checkout.locate(&p))
             .unwrap_or_else(|_| std::path::PathBuf::from(&result.file_path));
 
         results.push(ResolutionRecord {
@@ -1967,10 +1997,14 @@ async fn handle_preview_live(
         // (`codemark languages add`), which `Error::Input` would discard.
         .parse::<Language>()?;
     let mut cache = ParseCache::new(lang.clone())?;
-    let provider = codemark_core::vfs::LocalFileProvider;
+    // Read from the worktree of a collection holding the bookmark, if any.
+    let checkout =
+        codemark_core::git::checkout::Worktrees::for_db(db.path()).checkout_for_bookmark(db, bm);
+    let provider = checkout.provider();
 
-    let result = resolve_transient(bm, &mut cache, lang, db.path(), &provider).await?;
-    let absolute_path = git_context::resolve_bookmark_file_path(&result.file_path, db.path())?;
+    let result = resolve_transient(bm, &mut cache, lang, db.path(), provider.as_ref()).await?;
+    let absolute_path =
+        checkout.locate(&git_context::resolve_bookmark_file_path(&result.file_path, db.path())?);
     let live_status = result.live_status();
 
     // Short-circuit when resolution failed (code not found) to avoid emitting
@@ -2101,8 +2135,13 @@ pub async fn handle_open(cli: &Cli, args: &OpenArgs) -> Result<()> {
     let mut cache = ParseCache::new(lang.clone())?;
     let ts_lang = cache.language().clone();
     let db_path = db.path();
-    let provider = codemark_core::vfs::LocalFileProvider;
-    let result = resolution::resolve(&bookmark, &mut cache, &ts_lang, db_path, &provider).await?;
+    // Open the file where it is checked out: the worktree of a collection
+    // holding the bookmark, if any.
+    let checkout = codemark_core::git::checkout::Worktrees::for_db(db_path)
+        .checkout_for_bookmark(&db, &bookmark);
+    let provider = checkout.provider();
+    let result =
+        resolution::resolve(&bookmark, &mut cache, &ts_lang, db_path, provider.as_ref()).await?;
 
     if result.method == ResolutionMethod::Failed {
         return Err(Error::Resolution(format!(
@@ -2112,7 +2151,8 @@ pub async fn handle_open(cli: &Cli, args: &OpenArgs) -> Result<()> {
     }
 
     // Get the absolute file path
-    let absolute_path = git_context::resolve_bookmark_file_path(&result.file_path, db_path)?;
+    let absolute_path =
+        checkout.locate(&git_context::resolve_bookmark_file_path(&result.file_path, db_path)?);
 
     // Extract file extension for command lookup
     let extension =

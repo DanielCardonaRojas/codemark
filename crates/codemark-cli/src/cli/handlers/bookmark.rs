@@ -1018,7 +1018,14 @@ pub async fn handle_resolve(cli: &Cli, mode: &OutputMode, args: &ResolveArgs) ->
         let mut all_results = Vec::new();
         for (_label, db) in &dbs {
             let bookmarks = db.list_bookmarks(&filter)?;
-            let results = resolve_batch(db, &bookmarks, &config, args.dry_run).await?;
+            let results = resolve_batch(
+                db,
+                &bookmarks,
+                &config,
+                args.dry_run,
+                &codemark_core::git::checkout::Checkout::Main,
+            )
+            .await?;
             all_results.extend(results);
         }
         super::write_batch_output(mode, &all_results)?;

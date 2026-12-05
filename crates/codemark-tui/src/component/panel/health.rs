@@ -33,6 +33,14 @@ pub enum HealthStatus {
     /// who has not installed the language, which is the normal case for a
     /// shared tour.
     GrammarMissing,
+    /// ⚪ The file is only on a branch that no worktree has checked out.
+    ///
+    /// Like `GrammarMissing`, says nothing about the bookmark itself: the code
+    /// exists, it just can't be read from any checkout. Drawn dimmed with the
+    /// row struck through so it reads as "not here" rather than "broken". A
+    /// branch checked out in some worktree never gets this: the collection is
+    /// read from that worktree instead.
+    NotCheckedOut,
     /// Unknown/Gray - gray
     Unknown,
 }
@@ -77,16 +85,20 @@ impl HealthStatus {
     ///
     /// - [`Error::GrammarNotInstalled`] → `GrammarMissing`: the query never
     ///   ran, so this says nothing about the bookmark.
+    /// - [`Error::NotCheckedOut`] → `NotCheckedOut`: the file is on a branch
+    ///   no worktree has checked out.
     /// - [`Error::Resolution`] → `Broken`: the query ran and matched nothing.
     /// - anything else → `Unknown`: an operational failure (missing file,
     ///   parse error, …).
     ///
     /// [`Error::GrammarNotInstalled`]: codemark_core::error::Error::GrammarNotInstalled
     /// [`Error::Resolution`]: codemark_core::error::Error::Resolution
+    /// [`Error::NotCheckedOut`]: codemark_core::error::Error::NotCheckedOut
     pub(crate) fn from_resolution_error(err: &codemark_core::error::Error) -> Self {
         use codemark_core::error::Error;
         match err {
             Error::GrammarNotInstalled { .. } => HealthStatus::GrammarMissing,
+            Error::NotCheckedOut { .. } => HealthStatus::NotCheckedOut,
             Error::Resolution(_) => HealthStatus::Broken,
             _ => HealthStatus::Unknown,
         }
@@ -107,7 +119,9 @@ impl HealthStatus {
             HealthStatus::Unknown => crate::theme::palette().dim,
             // Dim rather than red: nothing is wrong with the bookmark, the
             // reader simply cannot see it yet.
-            HealthStatus::GrammarMissing => crate::theme::palette().dim,
+            HealthStatus::GrammarMissing | HealthStatus::NotCheckedOut => {
+                crate::theme::palette().dim
+            }
             HealthStatus::Future => crate::theme::palette().info,
         }
     }
@@ -141,6 +155,8 @@ impl HealthStatus {
             HealthStatus::Broken | HealthStatus::BrokenUnanchored => "Unmatched",
             // The language's grammar is not installed, so the query never ran.
             HealthStatus::GrammarMissing => "No grammar",
+            // The file is only on a branch no worktree has checked out.
+            HealthStatus::NotCheckedOut => "Not checked out",
             // Error — file missing, parse failure, or not yet resolved.
             HealthStatus::Unknown => "Error",
         }
@@ -266,5 +282,17 @@ mod tests {
         assert_eq!(HealthStatus::Broken.label(), "Unmatched");
         assert_eq!(HealthStatus::BrokenUnanchored.label(), "Unmatched");
         assert_eq!(HealthStatus::Unknown.label(), "Error");
+    }
+
+    /// A step on a branch without a worktree must not read as broken or as a
+    /// generic error: it says why the code can't be shown.
+    #[test]
+    fn a_file_on_an_unchecked_out_branch_is_labelled_apart() {
+        use codemark_core::error::Error;
+        let err = Error::NotCheckedOut { branch: "feature".into(), file: "a.rs".into() };
+        assert_eq!(HealthStatus::from_resolution_error(&err), HealthStatus::NotCheckedOut);
+        assert_eq!(HealthStatus::NotCheckedOut.label(), "Not checked out");
+        assert_eq!(HealthStatus::NotCheckedOut.color(), HealthStatus::Unknown.color());
+        assert_ne!(HealthStatus::NotCheckedOut.color(), HealthStatus::Broken.color());
     }
 }

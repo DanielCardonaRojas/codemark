@@ -240,6 +240,11 @@ unmatched. The report also carries the tour's `prompt`.
 `codemark add` uses the working tree, so check out (or `cd` into a worktree of)
 the target branch before rebuilding steps.
 
+Reading a tour works from any checkout: a collection resolves against the
+worktree that has its branch checked out. If none does, steps whose files exist
+only on that branch report "not checked out" (naming the branch) instead of
+failing; check the branch out in a worktree to read them.
+
 `codemark remove <id>` refuses to delete a bookmark that is a step in more than
 one tour, because deleting it removes the step from all of them. To drop a step
 from one tour only, use `codemark tour remove <tour> <id>`.
