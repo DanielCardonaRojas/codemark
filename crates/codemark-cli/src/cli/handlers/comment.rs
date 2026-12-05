@@ -12,7 +12,6 @@ use codemark_core::engine::bookmark::{Bookmark, BookmarkComment, ResolutionMetho
 use codemark_core::engine::comment_anchor::{self, AnchorState};
 use codemark_core::engine::resolution;
 use codemark_core::error::{Error, Result};
-use codemark_core::git::context as git_context;
 use codemark_core::parser::languages::{Language, ParseCache};
 use codemark_core::storage::Workspace;
 use codemark_core::storage::db::Database;
@@ -63,9 +62,10 @@ async fn resolve_live(bm: &Bookmark, db: &Database) -> Result<LiveBookmark> {
             None
         }
     };
-    let source = git_context::resolve_bookmark_file_path(&bm.file_path, db_path)
+    let source = checkout
+        .path_of(&bm.file_path, db_path)
         .ok()
-        .and_then(|path| std::fs::read_to_string(checkout.locate(&path)).ok());
+        .and_then(|path| std::fs::read_to_string(path).ok());
     Ok(LiveBookmark { language, source, range })
 }
 

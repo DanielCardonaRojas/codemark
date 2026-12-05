@@ -1448,8 +1448,8 @@ pub async fn resolve_batch(
         );
 
         // Resolve relative path to absolute for output, in the checkout read
-        let absolute_path = git_context::resolve_bookmark_file_path(&result.file_path, db.path())
-            .map(|p| checkout.locate(&p))
+        let absolute_path = checkout
+            .path_of(&result.file_path, db.path())
             .unwrap_or_else(|_| std::path::PathBuf::from(&result.file_path));
 
         results.push(ResolutionRecord {
@@ -2003,8 +2003,7 @@ async fn handle_preview_live(
     let provider = checkout.provider();
 
     let result = resolve_transient(bm, &mut cache, lang, db.path(), provider.as_ref()).await?;
-    let absolute_path =
-        checkout.locate(&git_context::resolve_bookmark_file_path(&result.file_path, db.path())?);
+    let absolute_path = checkout.path_of(&result.file_path, db.path())?;
     let live_status = result.live_status();
 
     // Short-circuit when resolution failed (code not found) to avoid emitting
@@ -2151,8 +2150,7 @@ pub async fn handle_open(cli: &Cli, args: &OpenArgs) -> Result<()> {
     }
 
     // Get the absolute file path
-    let absolute_path =
-        checkout.locate(&git_context::resolve_bookmark_file_path(&result.file_path, db_path)?);
+    let absolute_path = checkout.path_of(&result.file_path, db_path)?;
 
     // Extract file extension for command lookup
     let extension =

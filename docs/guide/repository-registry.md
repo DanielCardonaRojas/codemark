@@ -99,6 +99,10 @@ read from the checkout of **the branch it was created on** (its
 | checked out in a linked worktree | that worktree, exactly as if it were the current checkout | normal |
 | not checked out anywhere | the main checkout (the branch may have been merged) | normal if the file is there; otherwise **Not checked out** |
 
+In the TUI's collection lists, a collection read from a linked worktree shows
+the worktree icon 󰌹 after its name (the glyph lazygit uses for branches checked
+out in another worktree; needs a Nerd Font).
+
 A step whose file is only on a branch no worktree has checked out shows as
 **Not checked out**: in the TUI it is dimmed and struck through, its code pane
 names the branch, and its collection's row is dimmed too. Check the branch out

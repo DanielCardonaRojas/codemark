@@ -6,7 +6,8 @@
 use crate::config::Config;
 use crate::engine::bookmark::{Bookmark, BookmarkHealth, Resolution, ResolutionMethod};
 use crate::engine::{health, resolution};
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::git::checkout::Checkout;
 use crate::git::context as git_context;
 use crate::parser::languages::ParseCache;
 use crate::storage::db::Database;
@@ -84,14 +85,44 @@ pub async fn heal_bookmark(
     config: &Config,
     options: &HealOptions,
 ) -> Result<HealResult> {
+    heal_bookmark_in(db, bookmark, config, options, &Checkout::Main).await
+}
+
+/// [`heal_bookmark`], reading the bookmark's file from `checkout`.
+///
+/// For a linked worktree, that worktree also stands in for the current
+/// directory: its HEAD drives the ancestor and fork checks and is recorded
+/// with the resolution, along with its dirtiness, so the history describes the
+/// code that was actually read. A file only on a branch no worktree has
+/// checked out is skipped rather than healed against the main checkout.
+pub async fn heal_bookmark_in(
+    db: &Database,
+    bookmark: &Bookmark,
+    config: &Config,
+    options: &HealOptions,
+    checkout: &Checkout,
+) -> Result<HealResult> {
     let previous_health = bookmark.health;
+    let skipped = || HealResult {
+        bookmark_id: bookmark.id.clone(),
+        resolution_id: None,
+        previous_health,
+        new_health: previous_health,
+        resolution_method: ResolutionMethod::Failed,
+        file_path: None,
+        byte_range: None,
+        was_skipped: true,
+    };
+    let cwd = match checkout.worktree_root() {
+        Some(root) => root.to_path_buf(),
+        None => std::env::current_dir()?,
+    };
 
     // Get previous resolution for location tracking
     let previous_resolution = db.list_resolutions(&bookmark.id, 1).ok();
 
     // Skip heal if HEAD is before latest resolution (unless --force is set)
     if !options.force {
-        let cwd = std::env::current_dir()?;
         let current_head = git_context::detect_context(&cwd).and_then(|ctx| ctx.head_commit);
 
         if let (Some(ref head), Some(res)) =
@@ -124,7 +155,7 @@ pub async fn heal_bookmark(
     // another branch would record that branch's code into it, so skip unless
     // HEAD is on the fork's branch. Uses the CWD, like the ancestor check
     // above, because every worktree shares one database.
-    if !options.force && fork_is_off_branch(bookmark, &std::env::current_dir()?) {
+    if !options.force && fork_is_off_branch(bookmark, &cwd) {
         return Ok(HealResult {
             bookmark_id: bookmark.id.clone(),
             resolution_id: None,
@@ -154,8 +185,25 @@ pub async fn heal_bookmark(
     // Resolve the bookmark
     let mut cache = ParseCache::new(lang.clone())?;
     let ts_lang = cache.language().clone();
-    let provider = crate::vfs::LocalFileProvider;
-    let result = resolution::resolve(bookmark, &mut cache, &ts_lang, db.path(), &provider).await?;
+    let provider = checkout.provider();
+    let result = match resolution::resolve(
+        bookmark,
+        &mut cache,
+        &ts_lang,
+        db.path(),
+        provider.as_ref(),
+    )
+    .await
+    {
+        Ok(r) => r,
+        // Not in any checkout: nothing to heal against, and marking it
+        // stale would be wrong.
+        Err(Error::NotCheckedOut { branch, .. }) => {
+            tracing::debug!(target: "codemark::resolution", bookmark_id = %bookmark.id, branch, "heal skipped: branch not checked out");
+            return Ok(skipped());
+        }
+        Err(e) => return Err(e),
+    };
 
     // Calculate new health status
     let days_since = health::days_since_resolution(bookmark.last_resolved_at.as_deref());
@@ -191,10 +239,17 @@ pub async fn heal_bookmark(
         None
     } else {
         // Get current commit hash from the DB's repo context (not CWD)
-        let repo_base = db.path().parent().unwrap_or_else(|| db.path());
+        // (or the linked worktree the file was read from).
+        let repo_base = match checkout.worktree_root() {
+            Some(root) => root,
+            None => db.path().parent().unwrap_or_else(|| db.path()),
+        };
         let git_ctx = git_context::detect_context(repo_base);
         let commit_hash = git_ctx.as_ref().and_then(|ctx| ctx.head_commit.clone());
-        let repo_root = git_ctx.map(|ctx| ctx.repo_root).unwrap_or_else(|| repo_base.to_path_buf());
+        let repo_root = match checkout.worktree_root() {
+            Some(root) => root.to_path_buf(),
+            None => git_ctx.map(|ctx| ctx.repo_root).unwrap_or_else(|| repo_base.to_path_buf()),
+        };
 
         // Create and insert resolution — default to dirty on git errors (fail-closed)
         let is_dirty = !git_context::is_file_clean(&repo_root, &result.file_path).unwrap_or(false);
@@ -303,6 +358,18 @@ pub async fn heal_collection(
     config: &Config,
     options: &HealOptions,
 ) -> Result<CollectionHealResult> {
+    heal_collection_in(db, collection_id, config, options, &Checkout::Main).await
+}
+
+/// [`heal_collection`], reading every step from `checkout` (see
+/// [`heal_bookmark_in`]).
+pub async fn heal_collection_in(
+    db: &Database,
+    collection_id: &str,
+    config: &Config,
+    options: &HealOptions,
+    checkout: &Checkout,
+) -> Result<CollectionHealResult> {
     use crate::engine::bookmark::BookmarkFilter;
 
     let bookmarks = db.list_bookmarks(&BookmarkFilter {
@@ -315,7 +382,7 @@ pub async fn heal_collection(
     let mut failed = 0;
 
     for bookmark in &bookmarks {
-        match heal_bookmark(db, bookmark, config, options).await {
+        match heal_bookmark_in(db, bookmark, config, options, checkout).await {
             Ok(result) => {
                 if result.was_skipped {
                     // Intentionally skipped (e.g., git ancestor check)
@@ -597,5 +664,27 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&repo_path);
+    }
+
+    /// Healing a bookmark whose file is only on a branch no worktree has
+    /// checked out skips it: it must not be healed (and marked stale) against
+    /// the main checkout, which lacks the file.
+    #[tokio::test]
+    async fn healing_a_bookmark_on_an_unchecked_out_branch_skips_it() {
+        let (_repo, db, _head) = create_heal_test_env();
+        let mut bm = make_test_bookmark("bm-wt");
+        // Dart is built in, so the heal reaches the file read.
+        bm.language = "dart".to_string();
+        bm.file_path = "only_on_feature.dart".to_string();
+        db.insert_bookmark(&bm).unwrap();
+        let before = db.list_resolutions(&bm.id, 100).unwrap().len();
+
+        let checkout = Checkout::NotCheckedOut { branch: "feature".into() };
+        let options = HealOptions { force: true, ..Default::default() };
+        let result =
+            heal_bookmark_in(&db, &bm, &Config::default(), &options, &checkout).await.unwrap();
+        assert!(result.was_skipped, "{result:?}");
+        assert_eq!(result.new_health, BookmarkHealth::Active);
+        assert_eq!(db.list_resolutions(&bm.id, 100).unwrap().len(), before, "nothing recorded");
     }
 }
