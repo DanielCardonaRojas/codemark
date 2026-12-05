@@ -243,10 +243,19 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
     // (env var or layered config), not just the persisted global config.
     let mut settings = crate::settings::SettingsOverlay::new(theme_name);
 
+    // Mouse drag selection (copy on release). Mouse capture disables the
+    // terminal's own selection, so it is rebuilt on top of the rendered frame:
+    // `last_frame` is the previous frame *without* the selection highlight,
+    // which the selector reads bounds and text from.
+    let mut mouse_selector = crate::selection::MouseSelector::new();
+    let mut last_frame = ratatui::buffer::Buffer::default();
+
     while state.is_running() {
         // Draw the UI
         terminal.draw(|f| {
             let size = f.area();
+            // Panes re-register their selectable content as they draw.
+            crate::selection::begin_frame();
 
             // The main layout + status bar are always drawn; an overlay (when
             // visible) is painted on top as a modal popup.
@@ -300,6 +309,13 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
                 };
                 ui::render_notification(notif_area, f.buffer_mut(), msg, *notification_type);
             }
+
+            // Snapshot the frame before painting the selection over it, so the
+            // selector always reads the real content.
+            last_frame.clone_from(f.buffer_mut());
+            if let Some(selection) = mouse_selector.selection() {
+                crate::selection::apply_highlight(f.buffer_mut(), &selection);
+            }
         })?;
 
         // Handle events (blocking wait for next event)
@@ -326,6 +342,20 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
             // re-scans grammars and rebuilds every panel, and the result of
             // the last one supersedes the others.
             coalesce_focus_events(&mut events);
+
+            // Drag selection sees mouse input first: a press is held until it
+            // proves to be a click, a drag is swallowed and its release copies,
+            // and keys or resizes clear the painted selection.
+            let events = mouse_selector.route(events, &last_frame, |text| {
+                layout.copy_and_notify(text, None);
+            });
+            if let Some(copied) = layout.take_pending_notification() {
+                notification = Some((
+                    copied.message,
+                    if copied.success { NotificationType::Info } else { NotificationType::Error },
+                    Instant::now(),
+                ));
+            }
 
             for event in events {
                 let mut handled = false;

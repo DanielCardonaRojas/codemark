@@ -1067,3 +1067,76 @@ async fn remote_tour_overview_survives_a_panel_refresh() {
         "remote tour overview should survive refresh_all_panels; got:\n{after}"
     );
 }
+
+/// Render the layout into a `TestBackend` and return the raw buffer.
+fn render_to_buffer(layout: &BrowserLayout, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+    codemark_tui::selection::begin_frame();
+    terminal.draw(|f| layout.render(f.area(), f.buffer_mut())).expect("draw");
+    terminal.backend().buffer().clone()
+}
+
+/// The screen position of the first occurrence of `needle` (all cells
+/// single-width on the rows these tests search).
+fn find_on_screen(buf: &ratatui::buffer::Buffer, needle: &str) -> (u16, u16) {
+    for y in 0..buf.area.height {
+        let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+        if let Some(byte) = row.find(needle) {
+            return (row[..byte].chars().count() as u16, y);
+        }
+    }
+    panic!("{needle:?} not on screen");
+}
+
+/// Drive the real selector through press → drag → release over `buf`.
+fn drag_select(buf: &ratatui::buffer::Buffer, from: (u16, u16), to: (u16, u16)) -> Option<String> {
+    use codemark_tui::selection::{MouseOutcome, MouseSelector};
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let ev = |kind, (column, row): (u16, u16)| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let mut selector = MouseSelector::new();
+    selector.handle(&ev(MouseEventKind::Down(MouseButton::Left), from), buf);
+    selector.handle(&ev(MouseEventKind::Drag(MouseButton::Left), to), buf);
+    match selector.handle(&ev(MouseEventKind::Up(MouseButton::Left), to), buf) {
+        MouseOutcome::Copy(text) => Some(text),
+        _ => None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mouse_drag_selects_text_within_one_pane() {
+    let sandbox = Sandbox::with_bookmarks([
+        sample_bookmark("bm-1", "fn main", "src/main.rs"),
+        sample_bookmark("bm-2", "struct Config", "src/config.rs"),
+    ]);
+    sandbox.write_repo_file("src/main.rs", "fn main() {\n    println!(\"hi\");\n}\n");
+    sandbox.write_repo_file("src/config.rs", "struct Config {\n    name: String,\n}\n");
+    sandbox.write_legacy_tab_order_config();
+    let (layout, _sandbox) = make_layout(sandbox);
+    let buf = render_to_buffer(&layout, 100, 30);
+
+    // Two list rows, dragging far past the pane's right edge: the copy stays
+    // inside the Bookmarks box and loses only the shared indentation.
+    let (x, y) = find_on_screen(&buf, "● src/main.rs");
+    assert_eq!(
+        drag_select(&buf, (x, y), (99, y + 1)).as_deref(),
+        Some("● src/main.rs fn main\n● src/config.rs struct Config")
+    );
+
+    // A single word in the code preview comes back bare.
+    let (x, y) = find_on_screen(&buf, "println");
+    assert_eq!(drag_select(&buf, (x, y), (x + 6, y)).as_deref(), Some("println"));
+
+    // Whole rows of code, dragged from the pane's left edge (over the line
+    // number gutter) to its right edge, copy only the code.
+    let (_, first) = find_on_screen(&buf, "fn main() {");
+    let left = (0..buf.area.width).find(|&x| buf[(x, first)].symbol() == "│").unwrap() + 1;
+    assert_eq!(
+        drag_select(&buf, (left, first), (99, first + 2)).as_deref(),
+        Some("fn main() {\n    println!(\"hi\");\n}")
+    );
+}

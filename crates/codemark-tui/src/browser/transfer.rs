@@ -25,7 +25,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Widget};
+use ratatui::widgets::{Block, Widget};
 use std::path::{Path, PathBuf};
 
 use super::{BrowserLayout, ConfirmDialog, ContentTab, DialogAction, HealNotification};
@@ -565,7 +565,7 @@ fn render_picker(picker: &BranchPicker, area: Rect, buf: &mut Buffer) {
         width,
         height,
     };
-    Widget::render(Clear, popup, buf);
+    crate::selection::clear_popup(popup, buf);
     let block = Block::bordered()
         .border_type(crate::browser::tabs::popup_border_type())
         .title(format!(" {} \"{}\" to branch ", picker.kind.verb(), picker.collection_name))

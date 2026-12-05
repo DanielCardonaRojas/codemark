@@ -37,6 +37,7 @@ pub mod languages_tab;
 pub mod layout;
 pub mod logging;
 pub mod quiet_backend;
+pub mod selection;
 pub mod settings;
 pub mod startup;
 pub mod state;

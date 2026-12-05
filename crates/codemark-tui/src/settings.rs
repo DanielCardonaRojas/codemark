@@ -6,7 +6,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Style, Stylize},
     text::{Line, Span, Text},
-    widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Widget, Wrap},
+    widgets::{Block, List, ListItem, ListState, Paragraph, Widget, Wrap},
 };
 use std::cell::RefCell;
 
@@ -393,7 +393,7 @@ impl SettingsOverlay {
     ) {
         let width_pct = if portrait { PORTRAIT_WIDTH_PCT } else { LANDSCAPE_WIDTH_PCT };
         let popup = centered_rect(area, width_pct, 0.7);
-        Widget::render(Clear, popup, buf);
+        crate::selection::clear_popup(popup, buf);
 
         let palette = crate::theme::palette();
 
