@@ -56,6 +56,22 @@ way.
 
 ---
 
+## Comments beside the code
+
+The side-by-side layout gives comment threads a rail of their own to the right
+of the code. The code stays in one piece, and each thread lines up with the
+lines it points at, so a conversation reads next to its code. The code and the
+rail scroll together as one viewport.
+
+With a step open and the preview focused, `+` switches to the rail and `-`
+switches back to inline threads. Everything from the inline layout still works
+there: `n` / `N` walk the threads, `r` replies, `c` starts a thread on the line
+under the cursor, and `Ctrl+S` saves the draft.
+
+![Codemark TUI comment threads beside the code](../../screenshots/images/codemark_tui_side_comments.gif)
+
+---
+
 ## Settings
 
 Press `,` to open the Settings overlay, then move across its tabs with `]` / `[`
@@ -106,3 +122,40 @@ split to a full-width preview and back without touching your mouse.
   window.
 
 ![Codemark TUI layout resizing](../../screenshots/images/codemark_tui_layout.gif)
+
+---
+
+## Single-column layout
+
+In a narrow split, say next to your editor or an agent, the dashboard stacks its
+two columns: the lists on top and the preview below. Sections you're not using
+fold down to a one-line title bar, so whichever has focus gets the room. Every
+key works as it does in the wide layout. The side-by-side comments layout is
+skipped here, because a narrow terminal has no room for a rail.
+
+The `[tui].layout` setting picks the arrangement. `auto`, the default, stacks
+the columns when the terminal is narrower than 100 columns and at least 24 rows
+tall. `portrait` always stacks them, and `landscape` never does.
+
+```toml
+[tui]
+layout = "auto"   # or "portrait" / "landscape"
+```
+
+![Codemark TUI single-column layout](../../screenshots/images/codemark_tui_single_column.gif)
+
+---
+
+## Moving a collection to another branch
+
+A collection belongs to a branch. When the work it describes moves to another
+branch, take the collection along. On the Collections tab, `m` moves the
+selected collection and `c` copies it. Both open a branch picker: type to filter
+the branches, then press `Enter` to pick one.
+
+Codemark checks the collection against the branch's latest commit before writing
+anything. The confirmation says how many steps match and lists any it would
+leave out. A copy is named `<collection>-<branch>`, and the original stays where
+it was. From the CLI, `codemark tour move` and `codemark tour copy` do the same.
+
+![Codemark TUI moving a collection to another branch](../../screenshots/images/codemark_tui_move_collection.gif)

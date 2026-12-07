@@ -19,13 +19,17 @@ The fixture is built fresh on every capture:
   base into the clone with the CLI: about 18 bookmarks across the crates (tags, notes, markdown
   comments) and four collections (descriptions, tags, a link). It then commits
   two edits so the gallery shows a *Drifted* and a *Broken* bookmark, not only
-  healthy ones.
+  healthy ones. Finally it drops the remote-tracking refs the clone inherited
+  (our WIP branches would otherwise fill the branch picker) and adds two local
+  branches, `feature/query-cache` and `release/0.9`, for `move-collection.tape`
+  to move and copy collections to.
 - The tapes run from the clone, so previews resolve against real source files
   at the pinned commit.
 
-The comment tapes (`comments.tape`, `comments-thumb.tape`) write comments into
-the fixture DB, so `capture.sh` snapshots the fixture's `.codemark/` dir and
-restores it before and after each one.
+The comment tapes (`comments.tape`, `comments-thumb.tape`, `side-comments.tape`,
+`side-comments-thumb.tape`) write comments into the fixture DB, and
+`move-collection.tape` moves and copies collections, so `capture.sh` snapshots
+the fixture's `.codemark/` dir and restores it before and after each one.
 
 Because the fixture is seeded by script rather than committed as a binary, it
 always matches the current schema; there's nothing to migrate.
@@ -74,6 +78,12 @@ The generated images live in `screenshots/images/`; the tooling (tapes,
 | `layout-thumb.tape` | `codemark_tui_layout_thumb.png` | Static thumbnail (full-width preview) — the poster for the layout demo in the [demo gallery](../dev-docs/guides/demo-gallery.md) |
 | `comments.tape` | `codemark_tui_comments.gif` | Animated tour of anchored comments: an agent comments via `codemark comment add --created-by claude`, then reply (`r`), comment (`c`), edit (`E`) inline, switch to the side-by-side layout (`+`), delete a thread (`d`) |
 | `comments-thumb.tape` | `codemark_tui_comments_thumb.png` | Static thumbnail (threads beside the code) — the poster for the comments demo in the [demo gallery](../dev-docs/guides/demo-gallery.md) |
+| `side-comments.tape` | `codemark_tui_side_comments.gif` | Animated tour of the side-by-side comments layout: `+` moves the threads into a rail beside the code, `n`/`N` walk them, reply (`r`) and start a thread (`c`) from the rail, `-` back to inline |
+| `side-comments-thumb.tape` | `codemark_tui_side_comments_thumb.png` | Static thumbnail (threads in the rail) — the poster for the side-comments demo in the [demo gallery](../dev-docs/guides/demo-gallery.md) |
+| `single-column.tape` | `codemark_tui_single_column.gif` | Animated tour of the single-column (portrait) layout in a narrow, tall window: browse collections, step through one, focus the details pane, switch to Bookmarks. Downscaled to 720px wide, not 1280 |
+| `single-column-thumb.tape` | `codemark_tui_single_column_thumb.png` | Static thumbnail (a collection step, stacked) — the poster for the single-column demo in the [demo gallery](../dev-docs/guides/demo-gallery.md) |
+| `move-collection.tape` | `codemark_tui_move_collection.gif` | Animated tour of moving (`m`) a collection to `feature/query-cache` and copying (`c`) one to `release/0.9` with the branch picker and confirmation |
+| `move-collection-thumb.tape` | `codemark_tui_move_collection_thumb.png` | Static thumbnail (the open branch picker) — the poster for the move-collection demo in the [demo gallery](../dev-docs/guides/demo-gallery.md) |
 | `theme.tape` | `codemark_tui_theme_<slug>.png` | Main view, once per color scheme |
 
 The demo GIF is the README's lead visual. It's recorded at full TUI resolution
