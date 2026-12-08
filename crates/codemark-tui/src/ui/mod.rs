@@ -569,7 +569,6 @@ pub fn common_key_bindings() -> Vec<(&'static str, &'static str)> {
         ("l/→", "Move right"),
         ("Enter", "Confirm/Select"),
         ("Esc", "Cancel/Back"),
-        (":", "Command mode"),
         ("/", "Search"),
         ("?", "Help"),
     ]
@@ -655,7 +654,6 @@ mod tests {
         // Verify mode indicator returns non-empty strings
         assert!(!AppMode::Normal.indicator().is_empty());
         assert!(!AppMode::Insert.indicator().is_empty());
-        assert!(!AppMode::Command.indicator().is_empty());
     }
 
     fn keys(selected: &[&KeyBinding]) -> Vec<String> {

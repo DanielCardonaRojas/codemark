@@ -548,7 +548,6 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
                                     _ => {}
                                 }
                             }
-                            AppMode::Command => {}
                             _ => {}
                         }
                     }
@@ -612,10 +611,9 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
 
                 // If not handled by global keys, pass to layout (includes mouse events)
                 // Skip when an overlay is shown to keep it modal
-                // In input modes (Command/Search/Insert), only pass mouse events to layout
+                // In input modes (Search/Insert), only pass mouse events to layout
                 // so that Esc can be handled by state to exit the mode
-                let is_input_mode =
-                    matches!(state.mode(), AppMode::Command | AppMode::Search | AppMode::Insert);
+                let is_input_mode = matches!(state.mode(), AppMode::Search | AppMode::Insert);
                 let is_mouse_event = matches!(event, Event::Mouse(_));
                 // Only *user input* is withheld from the layout behind an overlay or
                 // in an input mode. Everything else — focus changes and the results

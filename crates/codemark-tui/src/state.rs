@@ -35,8 +35,6 @@ pub enum AppMode {
     Normal,
     /// Insert mode - for entering text.
     Insert,
-    /// Command mode - for entering commands.
-    Command,
     /// Search mode - for searching.
     Search,
     /// Help mode - showing help.
@@ -48,7 +46,7 @@ pub enum AppMode {
 impl AppMode {
     /// Check if this is a mode that accepts text input.
     pub fn is_input_mode(&self) -> bool {
-        matches!(self, Self::Insert | Self::Command | Self::Search | Self::Confirm)
+        matches!(self, Self::Insert | Self::Search | Self::Confirm)
     }
 
     /// Get the mode indicator string for display in the UI.
@@ -56,7 +54,6 @@ impl AppMode {
         match self {
             Self::Normal => "NORMAL",
             Self::Insert => "INSERT",
-            Self::Command => "COMMAND",
             Self::Search => "SEARCH",
             Self::Help => "HELP",
             Self::Confirm => "CONFIRM",
@@ -273,10 +270,6 @@ impl AppState {
                         }
                         // Check for mode switches
                         match key.code {
-                            ratatui::crossterm::event::KeyCode::Char(':') => {
-                                self.set_mode(AppMode::Command);
-                                true
-                            }
                             ratatui::crossterm::event::KeyCode::Char('/') => {
                                 self.set_mode(AppMode::Search);
                                 // The filter target should be set by the caller (main.rs) before
@@ -309,7 +302,7 @@ impl AppState {
                             _ => false,
                         }
                     }
-                    AppMode::Command | AppMode::Search | AppMode::Insert => {
+                    AppMode::Search | AppMode::Insert => {
                         // In input modes, Esc returns to normal
                         if key.code == ratatui::crossterm::event::KeyCode::Esc {
                             if self.mode == AppMode::Search {
@@ -552,7 +545,6 @@ mod tests {
         assert!(!AppMode::Normal.is_input_mode());
         assert!(!AppMode::Help.is_input_mode());
         assert!(AppMode::Insert.is_input_mode());
-        assert!(AppMode::Command.is_input_mode());
         assert!(AppMode::Search.is_input_mode());
         assert!(AppMode::Confirm.is_input_mode());
     }
@@ -561,7 +553,6 @@ mod tests {
     fn test_app_mode_indicator() {
         assert_eq!(AppMode::Normal.indicator(), "NORMAL");
         assert_eq!(AppMode::Insert.indicator(), "INSERT");
-        assert_eq!(AppMode::Command.indicator(), "COMMAND");
     }
 
     #[test]
@@ -596,12 +587,27 @@ mod tests {
         assert!(state.is_running());
 
         // Ctrl+C also quits from input modes, where 'q' is suppressed.
-        for mode in [AppMode::Search, AppMode::Command, AppMode::Insert] {
+        for mode in [AppMode::Search, AppMode::Insert] {
             let mut state = AppState::new();
             state.set_mode(mode);
             assert!(state.handle_event(&ctrl_c));
             assert!(!state.is_running(), "Ctrl+C should quit from {mode:?}");
         }
+    }
+
+    #[test]
+    fn test_colon_does_not_trap_keys() {
+        // `:` used to enter an unimplemented Command mode that swallowed every
+        // key but Esc, so `:q` left the TUI looking frozen.
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let colon = Event::Key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        let q = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        let mut state = AppState::new();
+        assert!(!state.handle_event(&colon));
+        assert_eq!(state.mode(), AppMode::Normal);
+        assert!(state.handle_event(&q));
+        assert!(!state.is_running());
     }
 
     #[test]
