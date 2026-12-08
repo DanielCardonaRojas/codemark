@@ -70,10 +70,9 @@ gui = ["xed", "code", "idea", "subl", "typora"]
 `o` on the TUI's Repos tab runs the `repo` command for the selected repo, with
 the repo root as its working directory. `repo` is read from the global config
 only. A repo's own `.codemark/config.toml` can't set it, so a cloned repo can't
-choose the program that runs when you press `o`. When `repo` is unset, the TUI quits into
-your shell (`$SHELL`, falling back to `sh`) at the repo root, which is the
-closest a program can get to `cd`-ing its parent shell. Type `exit` to return to
-the shell you launched codemark from.
+choose the program that runs when you press `o`. When `repo` is unset, the TUI opens
+your shell (`$SHELL`, falling back to `sh`) at the repo root. Type `exit` to
+return to the TUI.
 
 Other common choices:
 
@@ -89,11 +88,13 @@ repo = "code {DIR}"
 ```
 
 Like the other `[open]` commands, known GUI editors run in the background while
-the TUI stays open; anything else takes over the terminal and the TUI exits.
+the TUI stays open; anything else takes over the terminal until it exits, and
+then the TUI comes back where you left it.
 
 Commands are tokenized with `shlex`. Codemark blocks (waits) for known terminal
 editors — and for unknown programs, to be safe — and returns immediately for
-known GUI editors.
+known GUI editors. When a terminal editor exits (e.g. `:x` in vim), the TUI
+redraws and reloads, so the preview shows any edits you saved.
 
 ### `[storage]`
 

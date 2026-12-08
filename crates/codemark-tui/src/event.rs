@@ -5,7 +5,8 @@
 
 use codemark_core::engine::bookmark::{Bookmark, Collection};
 use ratatui::crossterm::event::{Event as CrosstermEvent, KeyEvent, MouseEvent};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -297,6 +298,9 @@ impl EventHandlerConfig {
 #[derive(Debug)]
 pub struct EventHandler {
     _tx: Arc<mpsc::UnboundedSender<Event>>,
+    /// Lets the UI stop the terminal reader while a child program owns the
+    /// terminal (see [`InputGate`]).
+    input_gate: Arc<InputGate>,
     // Optional receiver for EventHandler::new() users
     // Using Arc<Mutex<>> to allow cloning while preserving receiver access
     rx: Option<Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Event>>>>,
@@ -308,6 +312,7 @@ impl Clone for EventHandler {
     fn clone(&self) -> Self {
         Self {
             _tx: Arc::clone(&self._tx),
+            input_gate: Arc::clone(&self.input_gate),
             rx: None, // Clones don't get the receiver
         }
     }
@@ -323,7 +328,11 @@ impl EventHandler {
             crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
         }
 
-        Ok(Self { _tx: Arc::new(tx), rx: Some(Arc::new(tokio::sync::Mutex::new(rx))) })
+        Ok(Self {
+            _tx: Arc::new(tx),
+            input_gate: Arc::new(InputGate::default()),
+            rx: Some(Arc::new(tokio::sync::Mutex::new(rx))),
+        })
     }
 
     /// Get the next event.
@@ -363,7 +372,13 @@ impl EventHandler {
         // Spawn the event loop task. Terminal input goes through the unbounded
         // channel so the reader never waits for room (see `event_loop_with_sender`);
         // only ticks go straight to the bounded channel, and are dropped when full.
-        tokio::spawn(event_loop_with_sender(config.tick_rate, tx.clone(), unbounded_tx.clone()));
+        let input_gate = Arc::new(InputGate::default());
+        tokio::spawn(event_loop_with_sender(
+            config.tick_rate,
+            tx.clone(),
+            unbounded_tx.clone(),
+            Arc::clone(&input_gate),
+        ));
 
         // Forward unbounded events to the main channel
         let tx_clone = tx.clone();
@@ -375,14 +390,69 @@ impl EventHandler {
             }
         });
 
-        let handler = Self { _tx: Arc::new(unbounded_tx), rx: None };
+        let handler = Self { _tx: Arc::new(unbounded_tx), input_gate, rx: None };
 
         Ok((rx, handler))
+    }
+
+    /// The gate that pauses the terminal reader (see [`InputGate`]).
+    pub fn input_gate(&self) -> Arc<InputGate> {
+        Arc::clone(&self.input_gate)
     }
 
     /// Send a custom event.
     pub fn send(&self, event: Event) -> anyhow::Result<()> {
         self._tx.send(event).map_err(|e| anyhow::anyhow!("Failed to send event: {}", e))
+    }
+}
+
+/// How long a paused reader sleeps between checks of the gate.
+const PAUSED_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Stops the terminal reader while a child program (a terminal editor) owns
+/// the terminal.
+///
+/// The reader polls stdin every tick. Left running while the editor runs, it
+/// would race the editor for keystrokes and swallow some of them.
+/// [`InputGate::pause`] returns once no read is in flight, and the reader
+/// stays off the terminal until the returned guard is dropped.
+#[derive(Debug, Default)]
+pub struct InputGate {
+    paused: AtomicBool,
+    /// Held by the reader for each poll/read.
+    reading: Mutex<()>,
+}
+
+impl InputGate {
+    /// Stop reading the terminal until the guard is dropped.
+    ///
+    /// Blocks for at most one reader poll (one tick).
+    pub fn pause(self: &Arc<Self>) -> InputPaused {
+        self.paused.store(true, Ordering::SeqCst);
+        // Any read that started before the flag was set finishes before this
+        // lock is granted; every later one sees the flag and backs off.
+        drop(self.reading.lock().unwrap_or_else(|e| e.into_inner()));
+        tracing::debug!(target: "codemark::shell", "terminal reader paused");
+        InputPaused { gate: Arc::clone(self) }
+    }
+
+    /// Whether the reader is paused.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+}
+
+/// Resumes the terminal reader when dropped (see [`InputGate::pause`]).
+#[derive(Debug)]
+#[must_use = "the reader resumes as soon as this guard is dropped"]
+pub struct InputPaused {
+    gate: Arc<InputGate>,
+}
+
+impl Drop for InputPaused {
+    fn drop(&mut self) {
+        self.gate.paused.store(false, Ordering::SeqCst);
+        tracing::debug!(target: "codemark::shell", "terminal reader resumed");
     }
 }
 
@@ -399,6 +469,7 @@ async fn event_loop_with_sender(
     tick_rate: Duration,
     tx: mpsc::Sender<Event>,
     input_tx: mpsc::UnboundedSender<Event>,
+    input_gate: Arc<InputGate>,
 ) {
     // Move blocking crossterm operations to a dedicated thread using spawn_blocking
     // This prevents blocking the async executor threads with terminal I/O
@@ -410,7 +481,17 @@ async fn event_loop_with_sender(
             tick_rate.checked_sub(last_tick.elapsed()).unwrap_or_else(|| Duration::from_secs(0));
 
         // Run the blocking crossterm poll/read in a separate thread
+        let gate = Arc::clone(&input_gate);
         let poll_result = tokio::task::spawn_blocking(move || {
+            // Held across the poll/read so `InputGate::pause` can wait out a
+            // read already in flight.
+            let _reading = gate.reading.lock().unwrap_or_else(|e| e.into_inner());
+            if gate.paused.load(Ordering::SeqCst) {
+                // A child program owns the terminal: leave its input alone.
+                drop(_reading);
+                std::thread::sleep(timeout.max(PAUSED_POLL_INTERVAL));
+                return None;
+            }
             // crossterm::event::poll and crossterm::event::read are blocking calls
             if crossterm::event::poll(timeout).unwrap_or(false) {
                 match crossterm::event::read().ok() {
@@ -645,5 +726,36 @@ mod tests {
         assert_eq!(config.tick_rate, Duration::from_millis(100));
         assert!(!config.enable_mouse);
         assert_eq!(config.channel_capacity, 500);
+    }
+
+    #[test]
+    fn pausing_waits_for_a_read_in_flight() {
+        let gate = Arc::new(InputGate::default());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let reader = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                let _reading = gate.reading.lock().unwrap();
+                started_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                std::time::Instant::now()
+            })
+        };
+        started_rx.recv().unwrap();
+        let paused = gate.pause();
+        let paused_at = std::time::Instant::now();
+        let read_done_at = reader.join().unwrap();
+        assert!(paused_at >= read_done_at, "pause returned while a read was in flight");
+        assert!(gate.is_paused());
+        drop(paused);
+        assert!(!gate.is_paused());
+    }
+
+    #[test]
+    fn handler_clones_share_one_gate() {
+        let handler = EventHandler::new(EventHandlerConfig::default()).unwrap();
+        let clone = handler.clone();
+        let _paused = handler.input_gate().pause();
+        assert!(clone.input_gate().is_paused());
     }
 }
