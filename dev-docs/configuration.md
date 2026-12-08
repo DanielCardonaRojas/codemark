@@ -59,6 +59,24 @@ model = "all-MiniLM-L6-v2"  # or "bge-small-en-v1.5"
 batch_size = 32
 ```
 
+## Dashboard Layout (`[tui]`)
+
+`layout` picks how the TUI arranges its two columns:
+
+```toml
+[tui]
+layout = "auto"   # "auto" (default), "portrait" or "landscape"
+```
+
+- `landscape` puts the lists column beside the preview column.
+- `portrait` stacks the lists above the preview and folds every unfocused
+  section to a one-line title bar. It's meant for narrow terminal splits.
+- `auto` uses portrait when the terminal is narrower than 100 columns and at
+  least 24 rows tall, and landscape otherwise. Unknown values count as `auto`.
+
+The side-by-side comments layout isn't available in portrait. Pressing `+` on
+the preview skips it.
+
 ## Environment Variables
 
 | Variable | Description |

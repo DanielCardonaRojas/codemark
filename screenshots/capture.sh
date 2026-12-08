@@ -109,6 +109,38 @@ echo "==> Capturing screenshots"
 RENDER_DIR="$SANDBOX/tapes"
 mkdir -p "$RENDER_DIR"
 
+# record_gif <tape-basename> <gif-name> [width]: render a GIF tape from the
+# fixture clone, then downscale + repalette it with ffmpeg (default 1280px wide)
+# into the images dir, like the hand-written blocks below. The tape writes
+# <gif-name> into __OUT__.
+record_gif() {
+  local tape="$1" gif="$2" width="${3:-1280}" rendered="$RENDER_DIR/$1.tape"
+  echo "    - $tape.tape (gif)"
+  if command -v ffmpeg >/dev/null; then
+    sed "s#__OUT__#$SANDBOX#g" "$SHOTS_DIR/$tape.tape" > "$rendered"
+    ( cd "$FIXTURE_REPO" && PATH="$BIN_DIR:$PATH" vhs "$rendered" )
+    local raw="$SANDBOX/${tape}_raw.gif" pal="$SANDBOX/${tape}_palette.png"
+    mv "$SANDBOX/$gif" "$raw"
+    ffmpeg -y -loglevel error -i "$raw" \
+      -vf "scale=$width:-1:flags=lanczos,palettegen=stats_mode=diff" "$pal"
+    ffmpeg -y -loglevel error -i "$raw" -i "$pal" \
+      -lavfi "scale=$width:-1:flags=lanczos[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=3" \
+      "$IMAGES_DIR/$gif"
+  else
+    echo "      warning: ffmpeg not found; recording GIF at full size (large file)."
+    sed "s#__OUT__#$IMAGES_DIR#g" "$SHOTS_DIR/$tape.tape" > "$rendered"
+    ( cd "$FIXTURE_REPO" && PATH="$BIN_DIR:$PATH" vhs "$rendered" )
+  fi
+}
+
+# record_png <tape-basename>: render a still (thumbnail) tape into the images dir.
+record_png() {
+  local tape="$1" rendered="$RENDER_DIR/$1.tape"
+  echo "    - $tape.tape (png)"
+  sed "s#__OUT__#$IMAGES_DIR#g" "$SHOTS_DIR/$tape.tape" > "$rendered"
+  ( cd "$FIXTURE_REPO" && PATH="$BIN_DIR:$PATH" vhs "$rendered" )
+}
+
 # Per-theme gallery: one main-view shot per base16/base24 scheme (the themes
 # that re-theme the whole TUI). The scheme list comes from the binary itself, so
 # the gallery grows automatically as schemes are added. CODEMARK_TUI_THEME
@@ -272,8 +304,13 @@ rendered="$RENDER_DIR/layout-thumb.tape"
 sed "s#__OUT__#$IMAGES_DIR#g" "$SHOTS_DIR/layout-thumb.tape" > "$rendered"
 ( cd "$FIXTURE_REPO" && PATH="$BIN_DIR:$PATH" vhs "$rendered" )
 
-# The comment tapes write comments into the fixture DB (an agent's comment via
-# the CLI, then replies/edits/deletes in the TUI). Snapshot the whole .codemark
+# Single-column demo GIF: the portrait layout a narrow, tall terminal gets.
+# Recorded in a narrow window, so keep it narrow (720px) instead of upscaling.
+record_gif single-column codemark_tui_single_column.gif 720
+record_png single-column-thumb
+
+# The comment and move tapes write to the fixture DB (comments via the CLI and
+# the TUI; collections moved or copied to another branch). Snapshot the whole .codemark
 # dir (the DB plus any -wal/-shm sidecars) and restore it around each, so every
 # comment tape starts from the same seed and the comments never leak into the
 # tapes above if they're reordered.
@@ -315,6 +352,19 @@ restore_fixture_db
 rendered="$RENDER_DIR/comments-thumb.tape"
 sed "s#__OUT__#$IMAGES_DIR#g" "$SHOTS_DIR/comments-thumb.tape" > "$rendered"
 ( cd "$FIXTURE_REPO" && PATH="$BIN_DIR:$PATH" vhs "$rendered" )
+restore_fixture_db
+
+# Side comments demo GIF: threads in a rail beside the code. Writes comments.
+record_gif side-comments codemark_tui_side_comments.gif
+restore_fixture_db
+record_png side-comments-thumb
+restore_fixture_db
+
+# Move-collection demo GIF: move / copy a collection to another branch with the
+# branch picker. Rewrites collections, so restore the seed around it too.
+record_gif move-collection codemark_tui_move_collection.gif
+restore_fixture_db
+record_png move-collection-thumb
 restore_fixture_db
 
 echo "==> Done. Updated:"

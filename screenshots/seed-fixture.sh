@@ -225,4 +225,16 @@ git -c user.name="codemark fixture" -c user.email="fixture@codemark.invalid" \
   -c commit.gpgsign=false commit -q -m "fixture: simulate later edits (drifted + broken bookmarks)" -- \
   crates/codemark-core/src/query/relaxer.rs crates/codemark-core/src/sync.rs
 
+# ---------------------------------------------------------------------------
+# Branches for the branch picker (move-collection.tape). The clone inherited a
+# remote-tracking ref for every branch of this repo, so drop them: the picker
+# would list our WIP branches, and their count would change every capture. Then
+# add two local branches to move a collection to.
+# ---------------------------------------------------------------------------
+git for-each-ref --format='%(refname)' refs/remotes | while read -r ref; do
+  git update-ref -d "$ref"
+done
+git branch feature/query-cache
+git branch release/0.9
+
 echo "Seeded fixture at $DEST (${FIXTURE_REV:0:12})"

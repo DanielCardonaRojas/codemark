@@ -150,6 +150,26 @@ codemark tui
       </a>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="240">
+      <a href="./dev-docs/guides/demo-gallery.md#comments-beside-the-code">
+        <img src="./screenshots/images/codemark_tui_side_comments_thumb.png" width="220" alt="Comment threads beside the code demo">
+        <br><sub><b>Comments beside the code</b></sub>
+      </a>
+    </td>
+    <td align="center" width="240">
+      <a href="./dev-docs/guides/demo-gallery.md#single-column-layout">
+        <img src="./screenshots/images/codemark_tui_single_column_thumb.png" width="220" alt="Single-column layout demo">
+        <br><sub><b>Single-column layout</b></sub>
+      </a>
+    </td>
+    <td align="center" width="240">
+      <a href="./dev-docs/guides/demo-gallery.md#moving-a-collection-to-another-branch">
+        <img src="./screenshots/images/codemark_tui_move_collection_thumb.png" width="220" alt="Move a collection to another branch demo">
+        <br><sub><b>Move to another branch</b></sub>
+      </a>
+    </td>
+  </tr>
 </table>
 
 See the [**Demo Gallery**](./dev-docs/guides/demo-gallery.md) for the full-size animated walkthroughs.
@@ -178,7 +198,32 @@ variable; run `codemark-tui --list-schemes` to see what's available.
   the preview). Agents comment too, from the CLI
   (`codemark comment add <bookmark> --range 24-25 --created-by claude --body "..."`),
   and their comments land in the same threads. Each comment is anchored with its
-  own structural query, so it follows its code as the file changes.
+  own structural query, so it follows its code as the file changes. Comment
+  bodies render as markdown.
+- **🗂️ Comments beside the code** The side-by-side layout puts threads in a
+  rail to the right of the code, each lined up with the lines it points at. The
+  code stays in one piece, and code and rail scroll together. Press `+` on the
+  preview to switch to it and `-` to go back to inline threads.
+- **📱 Single-column layout for narrow splits** In a narrow, tall terminal
+  (fewer than 100 columns, at least 24 rows), the dashboard stacks the lists
+  above the preview and folds the sections you're not using to a one-line title
+  bar. Force it either way with `[tui].layout = "portrait"` or `"landscape"`.
+- **🌿 Move or copy a collection to another branch** On the Collections tab,
+  `m` moves the selected collection to another branch and `c` copies it. Both
+  open a filterable branch picker. Codemark checks the collection against the
+  branch's latest commit, then shows how many steps match before it writes
+  anything. CLI: `codemark tour move` / `codemark tour copy`.
+- **🌳 Worktree aware** A collection whose branch is checked out in another
+  linked worktree is read from that worktree's files, so its health and previews
+  match the code on that branch. These collections are marked with lazygit's
+  worktree icon. See [Repository Registry & Worktrees](./docs/guide/repository-registry.md#git-worktrees).
+- **⚡ Live refresh** When the CLI or an agent writes to the database, the
+  dashboard rebuilds its lists within about a second, so you don't need to
+  reload.
+- **🖱️ Mouse & clipboard** Click to focus and select, and scroll to move
+  around. A horizontal swipe scrolls the code preview sideways. Drag across text
+  to select it, and it's copied when you release the button. Copying uses the
+  system clipboard, with an OSC 52 fallback that works over SSH and in tmux.
 - **🔄 Push / pull syncing** Publish collections and tours to a remote
   [codetours](./crates/codetours-server) server with `P` (push), and pull shared
   tours back down with `p`. Share curated walkthroughs across a team.
