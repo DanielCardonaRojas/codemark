@@ -691,8 +691,8 @@ impl OpenConfig {
     ///
     /// With a `repo` template, `{DIR}` becomes the repo root and `{NAME}` its
     /// folder name. Without one, the default is the user's shell (`$SHELL`,
-    /// falling back to `sh`; `%COMSPEC%` on Windows), which quits the TUI into
-    /// a shell at the repo root. Either way the command runs with the repo
+    /// falling back to `sh`; `%COMSPEC%` on Windows), which the TUI runs at
+    /// the repo root until it exits. Either way the command runs with the repo
     /// root as its working directory.
     ///
     /// Returns `None` if the template fails to tokenize or is empty.
@@ -702,7 +702,7 @@ impl OpenConfig {
             return Some(EditorCommand {
                 program: default_shell(),
                 args: Vec::new(),
-                // A shell takes over the terminal: always quit the TUI into it.
+                // A shell takes over the terminal: always wait for it.
                 should_wait: true,
                 cwd,
             });

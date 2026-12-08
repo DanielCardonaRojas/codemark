@@ -9,7 +9,10 @@
 
 use anyhow::Result;
 use crossterm::{
-    event::{self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture},
+    event::{
+        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -160,7 +163,7 @@ impl Drop for PanicHookGuard {
 /// Run the main application.
 ///
 /// Returns `Ok(None)` for normal exit, `Ok(Some(code))` when the process
-/// should terminate with a specific exit code (e.g. after spawning a terminal editor).
+/// should terminate with a specific exit code.
 async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>> {
     // Setup terminal
     enable_raw_mode()?;
@@ -214,6 +217,11 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
     let registry_client =
         codemark_core::grammar::registry_source::RegistryClient::from_config(&config.grammars)
             .map_err(|e| e.to_string());
+
+    // Paused while a terminal editor owns the terminal.
+    let input_gate = event_handler.input_gate();
+    // Turned back on after the editor exits (it may switch it off).
+    let bracketed_paste = event_handler.bracketed_paste();
 
     // Create the browser layout
     let mut layout = BrowserLayout::new(db, event_handler);
@@ -708,37 +716,41 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
                     );
 
                     if cmd.should_wait {
-                        // Terminal editor: exit TUI and replace process
-                        restore_terminal();
-
-                        #[cfg(unix)]
+                        // Terminal editor: lend it the terminal, then come
+                        // back to the dashboard where the user left it.
+                        match run_terminal_program(
+                            &cmd,
+                            &mut terminal,
+                            &input_gate,
+                            bracketed_paste,
+                        )
+                        .await?
                         {
-                            use std::os::unix::process::CommandExt;
-                            let err = external_command(&cmd).exec();
-
-                            // If exec returns, it failed
-                            tracing::error!(target: "codemark::shell", error = %err, "failed to exec editor");
-                            eprintln!("Failed to run editor: {}", err);
-                            return Ok(Some(1));
-                        }
-
-                        #[cfg(not(unix))]
-                        {
-                            match external_command(&cmd).status() {
-                                Ok(status) if status.success() => return Ok(Some(0)),
-                                Ok(status) => {
-                                    let code = status.code().unwrap_or(1);
-                                    tracing::error!(target: "codemark::shell", code, "editor exited with non-zero status");
-                                    eprintln!("Editor exited with status {}", code);
-                                    return Ok(Some(code));
-                                }
-                                Err(e) => {
-                                    tracing::error!(target: "codemark::shell", error = %e, "failed to spawn editor");
-                                    eprintln!("Failed to run editor: {}", e);
-                                    return Ok(Some(1));
-                                }
+                            Ok(status) if status.success() => {}
+                            Ok(status) => {
+                                let code = status
+                                    .code()
+                                    .map_or_else(|| status.to_string(), |c| c.to_string());
+                                tracing::warn!(target: "codemark::shell", %code, "editor exited with non-zero status");
+                                notification = Some((
+                                    format!("Editor exited with status {code}"),
+                                    NotificationType::Error,
+                                    Instant::now(),
+                                ));
+                            }
+                            Err(e) => {
+                                tracing::error!(target: "codemark::shell", error = %e, "failed to run editor");
+                                notification = Some((
+                                    format!("Failed to run editor: {e}"),
+                                    NotificationType::Error,
+                                    Instant::now(),
+                                ));
                             }
                         }
+                        // The file may have been edited: reload like a return
+                        // to the terminal does, so the preview and the
+                        // bookmarks' locations reflect what's on disk now.
+                        let _ = layout.event_sender().send(Event::FocusGained);
                     } else {
                         // GUI editor: spawn in background
                         // Detach stdio: the TUI owns the terminal, so anything the
@@ -790,6 +802,58 @@ fn external_command(cmd: &crate::browser::ExternalCommand) -> std::process::Comm
         command.current_dir(cwd);
     }
     command
+}
+
+/// Run `cmd` (a terminal editor) in the foreground and take the terminal back
+/// when it exits.
+///
+/// The TUI steps aside for the program: the terminal reader is paused so it
+/// doesn't steal the program's keystrokes, the terminal leaves raw mode and
+/// the alternate screen, and SIGINT/SIGQUIT are caught (as `system(3)` does)
+/// so a Ctrl+C meant for the program can't kill the dashboard. Afterwards the
+/// screen is set up again and fully repainted.
+///
+/// The outer `Result` is a failure to restore the terminal (fatal); the inner
+/// one is the program's outcome.
+async fn run_terminal_program(
+    cmd: &crate::browser::ExternalCommand,
+    terminal: &mut Terminal<crate::quiet_backend::QuietBackend<CrosstermBackend<io::Stdout>>>,
+    input_gate: &std::sync::Arc<crate::event::InputGate>,
+    bracketed_paste: bool,
+) -> Result<io::Result<std::process::ExitStatus>> {
+    let paused = input_gate.pause();
+    restore_terminal();
+
+    // Catching a signal (unlike ignoring it) is reset by exec, so the program
+    // still gets the default handling. Tokio keeps the handler installed once
+    // registered; outside this window the terminal is in raw mode, where
+    // Ctrl+C is a key press rather than a signal.
+    #[cfg(unix)]
+    let _signals = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (signal(SignalKind::interrupt()), signal(SignalKind::quit()))
+    };
+    #[cfg(windows)]
+    let _signals = tokio::signal::windows::ctrl_c();
+
+    let status = tokio::process::Command::from(external_command(cmd)).status().await;
+    tracing::info!(target: "codemark::shell", program = %cmd.program, status = ?status, "terminal program exited");
+
+    enable_raw_mode()?;
+    execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, EnableFocusChange)?;
+    // `restore_terminal` switched bracketed paste off (and the program may have
+    // too): without it pastes arrive as key presses and trigger shortcuts.
+    if bracketed_paste {
+        execute!(io::stdout(), EnableBracketedPaste)?;
+    }
+    // The program moved and showed the cursor behind the backend's back, and
+    // the screen no longer matches the last frame: forget both so the next
+    // draw repaints everything.
+    terminal.backend_mut().inner_mut();
+    terminal.hide_cursor()?;
+    terminal.clear()?;
+    drop(paused);
+    Ok(status)
 }
 
 /// Carry out what the settings overlay asked for.
@@ -866,7 +930,15 @@ fn run_settings_action(
 /// Restore terminal state.
 fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture, DisableFocusChange);
+    // Bracketed paste goes too: a program run afterwards (a shell, an editor)
+    // that doesn't expect it would see the paste markers as stray input.
+    let _ = execute!(
+        io::stdout(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        DisableFocusChange,
+        DisableBracketedPaste
+    );
 }
 
 /// Whether `event` is the Ctrl+C key press (the universal quit).
