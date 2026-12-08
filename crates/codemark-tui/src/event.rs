@@ -301,6 +301,9 @@ pub struct EventHandler {
     /// Lets the UI stop the terminal reader while a child program owns the
     /// terminal (see [`InputGate`]).
     input_gate: Arc<InputGate>,
+    /// Whether bracketed paste was turned on, so it can be turned back on
+    /// after a child program (which may switch it off) exits.
+    bracketed_paste: bool,
     // Optional receiver for EventHandler::new() users
     // Using Arc<Mutex<>> to allow cloning while preserving receiver access
     rx: Option<Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Event>>>>,
@@ -313,6 +316,7 @@ impl Clone for EventHandler {
         Self {
             _tx: Arc::clone(&self._tx),
             input_gate: Arc::clone(&self.input_gate),
+            bracketed_paste: self.bracketed_paste,
             rx: None, // Clones don't get the receiver
         }
     }
@@ -331,6 +335,7 @@ impl EventHandler {
         Ok(Self {
             _tx: Arc::new(tx),
             input_gate: Arc::new(InputGate::default()),
+            bracketed_paste: false,
             rx: Some(Arc::new(tokio::sync::Mutex::new(rx))),
         })
     }
@@ -390,7 +395,12 @@ impl EventHandler {
             }
         });
 
-        let handler = Self { _tx: Arc::new(unbounded_tx), input_gate, rx: None };
+        let handler = Self {
+            _tx: Arc::new(unbounded_tx),
+            input_gate,
+            bracketed_paste: config.enable_paste,
+            rx: None,
+        };
 
         Ok((rx, handler))
     }
@@ -398,6 +408,11 @@ impl EventHandler {
     /// The gate that pauses the terminal reader (see [`InputGate`]).
     pub fn input_gate(&self) -> Arc<InputGate> {
         Arc::clone(&self.input_gate)
+    }
+
+    /// Whether this handler turned on bracketed paste.
+    pub fn bracketed_paste(&self) -> bool {
+        self.bracketed_paste
     }
 
     /// Send a custom event.

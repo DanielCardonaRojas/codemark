@@ -9,7 +9,10 @@
 
 use anyhow::Result;
 use crossterm::{
-    event::{self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture},
+    event::{
+        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -217,6 +220,8 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
 
     // Paused while a terminal editor owns the terminal.
     let input_gate = event_handler.input_gate();
+    // Turned back on after the editor exits (it may switch it off).
+    let bracketed_paste = event_handler.bracketed_paste();
 
     // Create the browser layout
     let mut layout = BrowserLayout::new(db, event_handler);
@@ -713,7 +718,14 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
                     if cmd.should_wait {
                         // Terminal editor: lend it the terminal, then come
                         // back to the dashboard where the user left it.
-                        match run_terminal_program(&cmd, &mut terminal, &input_gate).await? {
+                        match run_terminal_program(
+                            &cmd,
+                            &mut terminal,
+                            &input_gate,
+                            bracketed_paste,
+                        )
+                        .await?
+                        {
                             Ok(status) if status.success() => {}
                             Ok(status) => {
                                 let code = status
@@ -807,6 +819,7 @@ async fn run_terminal_program(
     cmd: &crate::browser::ExternalCommand,
     terminal: &mut Terminal<crate::quiet_backend::QuietBackend<CrosstermBackend<io::Stdout>>>,
     input_gate: &std::sync::Arc<crate::event::InputGate>,
+    bracketed_paste: bool,
 ) -> Result<io::Result<std::process::ExitStatus>> {
     let paused = input_gate.pause();
     restore_terminal();
@@ -828,6 +841,11 @@ async fn run_terminal_program(
 
     enable_raw_mode()?;
     execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, EnableFocusChange)?;
+    // `restore_terminal` switched bracketed paste off (and the program may have
+    // too): without it pastes arrive as key presses and trigger shortcuts.
+    if bracketed_paste {
+        execute!(io::stdout(), EnableBracketedPaste)?;
+    }
     // The program moved and showed the cursor behind the backend's back, and
     // the screen no longer matches the last frame: forget both so the next
     // draw repaints everything.
@@ -912,7 +930,15 @@ fn run_settings_action(
 /// Restore terminal state.
 fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture, DisableFocusChange);
+    // Bracketed paste goes too: a program run afterwards (a shell, an editor)
+    // that doesn't expect it would see the paste markers as stray input.
+    let _ = execute!(
+        io::stdout(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        DisableFocusChange,
+        DisableBracketedPaste
+    );
 }
 
 /// Whether `event` is the Ctrl+C key press (the universal quit).
