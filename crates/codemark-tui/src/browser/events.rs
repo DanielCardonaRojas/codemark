@@ -80,6 +80,8 @@ impl BrowserLayout {
                         picker.push_str(text);
                     } else if let Some(input) = self.tag_input.as_mut() {
                         input.push_str(text);
+                    } else if let Some(picker) = self.tag_picker.as_mut() {
+                        picker.push_str(text);
                     } else {
                         self.paste_into_comment_draft(text);
                     }
@@ -1724,6 +1726,14 @@ impl BrowserLayout {
                     && self.focus == FocusArea::ContentPanel =>
             {
                 return self.open_branch_picker(super::TransferKind::Move);
+            }
+            // `t` tags the selected collection.
+            ratatui::crossterm::event::KeyCode::Char('t')
+                if key.modifiers.is_empty()
+                    && self.should_handle_keybindings()
+                    && self.focus == FocusArea::ContentPanel =>
+            {
+                return self.open_tag_picker();
             }
             ratatui::crossterm::event::KeyCode::Char('P')
                 if self.should_handle_keybindings()
