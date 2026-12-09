@@ -1,0 +1,400 @@
+//! The tag registry: create, rename, delete and list tags, and apply or remove
+//! them on collections.
+//!
+//! Tags are one case-insensitive namespace shared by bookmarks and
+//! collections (see [`crate::engine::tag`]). The `tags` table lets a tag exist
+//! with nothing using it, so removing a tag from a collection keeps the tag;
+//! only [`Database::delete_tag`] removes it everywhere.
+
+use chrono::Utc;
+use rusqlite::Connection;
+
+use crate::engine::tag::{TagInfo, validate_tag_name};
+use crate::error::{Error, Result};
+use crate::storage::db::Database;
+
+/// Move every bookmark and collection use of tag `old` to `new`, merging with
+/// rows that already carry `new` (the primary keys are `(owner, tag)`).
+/// Touches only the join tables; the registry is the caller's business.
+pub(crate) fn retag_rows_on(conn: &Connection, old: &str, new: &str) -> Result<()> {
+    for (table, owner) in [("bookmark_tags", "bookmark_id"), ("collection_tags", "collection_id")] {
+        conn.execute(
+            &format!(
+                "INSERT OR IGNORE INTO {table} ({owner}, tag, added_at, added_by)
+                 SELECT {owner}, ?2, added_at, added_by FROM {table} WHERE tag = ?1"
+            ),
+            [old, new],
+        )?;
+        conn.execute(&format!("DELETE FROM {table} WHERE tag = ?1"), [old])?;
+    }
+    Ok(())
+}
+
+/// Run `body` in a transaction, or inside the caller's if one is already open
+/// (SQLite can't nest `BEGIN`), mirroring `insert_bookmark`.
+pub(crate) fn in_txn<T>(conn: &Connection, body: impl FnOnce() -> Result<T>) -> Result<T> {
+    let owns_txn = conn.is_autocommit();
+    if owns_txn {
+        conn.execute_batch("BEGIN")?;
+    }
+    let result = body();
+    if owns_txn {
+        match &result {
+            Ok(_) => conn.execute_batch("COMMIT")?,
+            Err(_) => {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+        }
+    }
+    result
+}
+
+impl Database {
+    /// Register a tag without applying it to anything. Returns the stored
+    /// (normalized) name and whether it was newly created.
+    pub fn create_tag(&self, raw: &str, created_by: Option<&str>) -> Result<(String, bool)> {
+        let name = validate_tag_name(raw)?;
+        let inserted = self.conn().execute(
+            "INSERT OR IGNORE INTO tags (name, created_at, created_by) VALUES (?1, ?2, ?3)",
+            rusqlite::params![name, Utc::now().to_rfc3339(), created_by],
+        )? > 0;
+        tracing::debug!(target: "codemark::db", tag = %name, inserted, "create tag");
+        Ok((name, inserted))
+    }
+
+    /// Whether a tag is registered.
+    pub fn tag_exists(&self, raw: &str) -> Result<bool> {
+        let name = crate::engine::tag::normalize_tag(raw);
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM tags WHERE name = ?1)",
+            [name],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Rename a tag everywhere it is used. Renaming onto an existing tag
+    /// merges the two. Returns the stored new name.
+    pub fn rename_tag(&self, old: &str, new: &str) -> Result<String> {
+        let old = crate::engine::tag::normalize_tag(old);
+        let new = validate_tag_name(new)?;
+        if !self.tag_exists(&old)? {
+            return Err(Error::Input(format!("tag '{old}' not found")));
+        }
+        if old == new {
+            return Ok(new);
+        }
+        let conn = self.conn();
+        in_txn(conn, || {
+            // Register the target first (keeping the old tag's creation
+            // metadata) so the retag triggers find it already present.
+            conn.execute(
+                "INSERT OR IGNORE INTO tags (name, created_at, created_by)
+                 SELECT ?2, created_at, created_by FROM tags WHERE name = ?1",
+                [&old, &new],
+            )?;
+            retag_rows_on(conn, &old, &new)?;
+            conn.execute("DELETE FROM tags WHERE name = ?1", [&old])?;
+            Ok(())
+        })?;
+        tracing::debug!(target: "codemark::db", %old, %new, "renamed tag");
+        Ok(new)
+    }
+
+    /// Delete a tag: unregister it and remove it from every bookmark and
+    /// collection. Returns whether the tag existed.
+    pub fn delete_tag(&self, raw: &str) -> Result<bool> {
+        let name = crate::engine::tag::normalize_tag(raw);
+        let conn = self.conn();
+        let existed = in_txn(conn, || {
+            let mut removed = conn.execute("DELETE FROM tags WHERE name = ?1", [&name])?;
+            removed += conn.execute("DELETE FROM bookmark_tags WHERE tag = ?1", [&name])?;
+            removed += conn.execute("DELETE FROM collection_tags WHERE tag = ?1", [&name])?;
+            Ok(removed > 0)
+        })?;
+        tracing::debug!(target: "codemark::db", tag = %name, existed, "deleted tag");
+        Ok(existed)
+    }
+
+    /// Every registered tag with how many collections and bookmarks use it,
+    /// sorted by name. Unused tags are included with zero counts.
+    pub fn list_tags_with_usage(&self) -> Result<Vec<TagInfo>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT t.name, t.created_at, t.created_by,
+                    (SELECT COUNT(*) FROM collection_tags ct WHERE ct.tag = t.name),
+                    (SELECT COUNT(*) FROM bookmark_tags bt WHERE bt.tag = t.name)
+             FROM tags t
+             ORDER BY t.name",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(TagInfo {
+                name: row.get(0)?,
+                created_at: row.get(1)?,
+                created_by: row.get(2)?,
+                collections: row.get::<_, i64>(3)? as usize,
+                bookmarks: row.get::<_, i64>(4)? as usize,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Ids of the collections a tag is applied to (auto-populated rows
+    /// included), e.g. to refresh their embeddings after a rename or delete.
+    pub fn collection_ids_with_tag(&self, raw: &str) -> Result<Vec<String>> {
+        let name = crate::engine::tag::normalize_tag(raw);
+        let mut stmt =
+            self.conn().prepare("SELECT collection_id FROM collection_tags WHERE tag = ?1")?;
+        let rows = stmt.query_map([name], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Apply a tag to a collection, registering it if it's new. Returns the
+    /// stored name and whether the collection didn't already have it.
+    pub fn apply_collection_tag(
+        &self,
+        collection_id: &str,
+        raw: &str,
+        added_by: Option<&str>,
+    ) -> Result<(String, bool)> {
+        let name = validate_tag_name(raw)?;
+        let added = self.conn().execute(
+            "INSERT OR IGNORE INTO collection_tags (collection_id, tag, added_at, added_by)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![collection_id, name, Utc::now().to_rfc3339(), added_by],
+        )? > 0;
+        tracing::debug!(target: "codemark::db", collection_id, tag = %name, added, "apply collection tag");
+        Ok((name, added))
+    }
+
+    /// Remove a tag from a collection. The tag itself stays registered.
+    /// Returns whether the collection had it.
+    pub fn unapply_collection_tag(&self, collection_id: &str, raw: &str) -> Result<bool> {
+        let removed = self.delete_collection_tag(collection_id, raw)?;
+        tracing::debug!(target: "codemark::db", collection_id, tag = raw, removed, "unapply collection tag");
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::bookmark::{
+        Bookmark, BookmarkHealth, Collection, CollectionTag, ResolutionMethod, Tag,
+    };
+
+    fn db() -> Database {
+        Database::open_in_memory().unwrap()
+    }
+
+    fn collection(db: &Database, name: &str) -> String {
+        let c = Collection {
+            id: format!("col-{name}"),
+            name: name.to_string(),
+            description: None,
+            visibility: crate::engine::bookmark::Visibility::Private,
+            created_at: "2026-04-01T00:00:00Z".to_string(),
+            created_by: None,
+            created_branch: None,
+            published_at: None,
+            published_commit_sha: None,
+            repo_url: None,
+            repo_id: None,
+            status: None,
+            health: None,
+            health_computed_at: None,
+            updated_at: None,
+            imported_from_url: None,
+            prompt: None,
+        };
+        db.insert_collection(&c).unwrap();
+        c.id
+    }
+
+    fn bookmark(db: &Database, file: &str) -> String {
+        let bm = Bookmark {
+            id: format!("bm-{file}"),
+            query: format!("(function_declaration) @target /* {file} */"),
+            language: "swift".to_string(),
+            grammar_source: None,
+            forked_from: None,
+            branch: None,
+            file_path: file.to_string(),
+            content_hash: Some("sha256:abcd1234abcd1234".to_string()),
+            commit_hash: Some("abc123".to_string()),
+            health: BookmarkHealth::Active,
+            resolution_method: Some(ResolutionMethod::Exact),
+            last_resolved_at: None,
+            stale_since: None,
+            created_at: "2024-01-01T00:00:00Z".to_string(),
+            created_by: None,
+            current_resolution_id: None,
+            repo_id: None,
+            tags: Vec::new(),
+            annotations: Vec::new(),
+            comments: vec![],
+        };
+        db.insert_bookmark(&bm).unwrap()
+    }
+
+    fn names(db: &Database) -> Vec<String> {
+        db.list_tags_with_usage().unwrap().into_iter().map(|t| t.name).collect()
+    }
+
+    fn usage(db: &Database, name: &str) -> (usize, usize) {
+        let t = db.list_tags_with_usage().unwrap().into_iter().find(|t| t.name == name).unwrap();
+        (t.collections, t.bookmarks)
+    }
+
+    #[test]
+    fn create_tag_normalizes_and_is_idempotent() {
+        let db = db();
+        assert_eq!(db.create_tag(" Auth ", Some("user")).unwrap(), ("auth".into(), true));
+        assert_eq!(db.create_tag("AUTH", None).unwrap(), ("auth".into(), false));
+        assert!(db.create_tag("two words", None).is_err());
+        assert_eq!(names(&db), ["auth"]);
+        assert!(db.list_tags_with_usage().unwrap()[0].is_unused());
+    }
+
+    #[test]
+    fn unapplying_the_last_use_keeps_the_tag() {
+        let db = db();
+        let c = collection(&db, "c");
+        assert_eq!(
+            db.apply_collection_tag(&c, "Auth", Some("user")).unwrap(),
+            ("auth".into(), true)
+        );
+        assert_eq!(usage(&db, "auth"), (1, 0));
+        assert!(db.unapply_collection_tag(&c, "AUTH").unwrap());
+        assert_eq!(names(&db), ["auth"]);
+        assert_eq!(usage(&db, "auth"), (0, 0));
+    }
+
+    #[test]
+    fn applying_registers_through_every_write_path() {
+        let db = db();
+        let c = collection(&db, "c");
+        let b = bookmark(&db, "a.rs");
+        db.insert_collection_tag(&CollectionTag {
+            collection_id: c.clone(),
+            tag: "Api".into(),
+            added_at: "2026-01-01T00:00:00Z".into(),
+            added_by: None,
+        })
+        .unwrap();
+        db.insert_tag(&Tag {
+            bookmark_id: b,
+            tag: " DB".into(),
+            added_at: "2026-01-01T00:00:00Z".into(),
+            added_by: None,
+        })
+        .unwrap();
+        // Auto-populated collection tags are derived, never registered.
+        db.insert_collection_tag(&CollectionTag {
+            collection_id: c,
+            tag: "derived".into(),
+            added_at: "2026-01-01T00:00:00Z".into(),
+            added_by: Some(crate::engine::tag::AUTO_TAG_AUTHOR.into()),
+        })
+        .unwrap();
+        assert_eq!(names(&db), ["api", "db"]);
+    }
+
+    #[test]
+    fn delete_removes_the_tag_everywhere() {
+        let db = db();
+        let c = collection(&db, "c");
+        let b = bookmark(&db, "a.rs");
+        db.apply_collection_tag(&c, "auth", None).unwrap();
+        db.insert_tag(&Tag {
+            bookmark_id: b.clone(),
+            tag: "auth".into(),
+            added_at: "2026-01-01T00:00:00Z".into(),
+            added_by: None,
+        })
+        .unwrap();
+        assert!(db.delete_tag("Auth").unwrap());
+        assert!(names(&db).is_empty());
+        assert!(db.list_tags_for_collection(&c).unwrap().is_empty());
+        assert!(db.list_tags_for_bookmark(&b).unwrap().is_empty());
+        assert!(!db.delete_tag("auth").unwrap());
+    }
+
+    #[test]
+    fn rename_moves_every_use_and_merges_into_an_existing_tag() {
+        let db = db();
+        let c1 = collection(&db, "c1");
+        let c2 = collection(&db, "c2");
+        let b = bookmark(&db, "a.rs");
+        db.apply_collection_tag(&c1, "authn", None).unwrap();
+        db.apply_collection_tag(&c2, "authn", None).unwrap();
+        db.apply_collection_tag(&c2, "auth", None).unwrap();
+        db.insert_tag(&Tag {
+            bookmark_id: b.clone(),
+            tag: "authn".into(),
+            added_at: "2026-01-01T00:00:00Z".into(),
+            added_by: None,
+        })
+        .unwrap();
+
+        assert_eq!(db.rename_tag("AUTHN", "Auth").unwrap(), "auth");
+        assert_eq!(names(&db), ["auth"]);
+        // c2 had both: merged into one row.
+        assert_eq!(usage(&db, "auth"), (2, 1));
+        assert!(db.rename_tag("missing", "x").is_err());
+        assert!(db.rename_tag("auth", "bad name").is_err());
+    }
+
+    #[test]
+    fn rename_to_a_new_name_keeps_unused_tags() {
+        let db = db();
+        db.create_tag("draft", Some("user")).unwrap();
+        db.rename_tag("draft", "wip").unwrap();
+        let tags = db.list_tags_with_usage().unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].name, "wip");
+        assert_eq!(tags[0].created_by.as_deref(), Some("user"));
+    }
+
+    /// Upgrading a database to V29 folds stored tags to one case (merging
+    /// collisions), drops pull's `imported:` provenance tags, and the registry
+    /// installed on open then lists every tag in use. Opening again is a no-op.
+    #[test]
+    fn upgrade_normalizes_existing_tags_and_fills_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codemark.db");
+        {
+            let db = Database::open(&path).unwrap();
+            let c = collection(&db, "c");
+            let b = bookmark(&db, "a.rs");
+            // Rewind to a pre-V29, pre-registry database holding raw tags.
+            let conn = db.conn();
+            Database::drop_tag_registry_on(conn).unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO collection_tags (collection_id, tag, added_at) VALUES
+                     ('{c}', 'Auth', '2026-02-01T00:00:00Z'),
+                     ('{c}', 'auth', '2026-01-01T00:00:00Z'),
+                     ('{c}', 'ÑANDÚ', '2026-01-01T00:00:00Z');
+                 INSERT INTO bookmark_tags (bookmark_id, tag, added_at) VALUES
+                     ('{b}', ' API ', '2026-01-01T00:00:00Z'),
+                     ('{b}', 'imported:http://x/tours/1', '2026-01-01T00:00:00Z');
+                 PRAGMA user_version = 28;"
+            ))
+            .unwrap();
+        }
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(names(&db), ["api", "auth", "ñandú"]);
+        assert_eq!(usage(&db, "auth"), (1, 0));
+        assert_eq!(usage(&db, "api"), (0, 1));
+        // The registry dates a tag by its first use.
+        let auth = db.list_tags_with_usage().unwrap().into_iter().find(|t| t.name == "auth");
+        assert_eq!(auth.unwrap().created_at, "2026-01-01T00:00:00Z");
+        let version = db.content_version().unwrap();
+        drop(db);
+
+        // Reopening finds the registry in place and writes nothing, so it
+        // doesn't look like a change to a live TUI.
+        let db = Database::open(&path).unwrap();
+        assert_eq!(names(&db), ["api", "auth", "ñandú"]);
+        assert_eq!(db.content_version().unwrap(), version);
+    }
+}

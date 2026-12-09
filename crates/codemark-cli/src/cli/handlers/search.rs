@@ -513,6 +513,7 @@ async fn collection_semantic_search(
                 continue;
             };
             if let Some(tag) = args.tag.as_deref() {
+                let tag = codemark_core::engine::tag::normalize_tag(tag);
                 let has_tag = db
                     .list_tags_for_collection(&c.id)
                     .map(|tags| tags.iter().any(|t| t.tag == tag))

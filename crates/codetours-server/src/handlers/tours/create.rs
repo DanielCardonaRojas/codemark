@@ -591,9 +591,14 @@ pub async fn handler(
                 [&collection_id]
             )?;
 
+            // Tags are one case-insensitive namespace. Packs are already
+            // normalized (by the client, or by the V29 migration above for
+            // older packs); folding here too keeps `Auth`/`auth` from ever
+            // landing as two tags. lower() is ASCII-only, which is all the
+            // migration can leave behind.
             tx.execute(
-                "INSERT INTO main.collection_tags (collection_id, tag, added_at, added_by)
-                 SELECT collection_id, tag, added_at, added_by 
+                "INSERT OR IGNORE INTO main.collection_tags (collection_id, tag, added_at, added_by)
+                 SELECT collection_id, lower(trim(tag)), added_at, added_by
                  FROM pack.collection_tags
                  WHERE collection_id = ?1",
                 [&collection_id]
@@ -626,7 +631,7 @@ pub async fn handler(
 
             tx.execute(
                 "INSERT OR IGNORE INTO main.bookmark_tags (bookmark_id, tag, added_at, added_by)
-                 SELECT bookmark_id, tag, added_at, added_by 
+                 SELECT bookmark_id, lower(trim(tag)), added_at, added_by
                  FROM pack.bookmark_tags
                  WHERE bookmark_id IN (SELECT bookmark_id FROM pack.collection_bookmarks WHERE collection_id = ?1)",
                 [&collection_id]

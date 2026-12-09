@@ -44,6 +44,7 @@ const MIGRATION_025: &str =
 const MIGRATION_026: &str = include_str!("../../../../migrations/V26__add_artifact_link_kind.sql");
 const MIGRATION_027: &str = include_str!("../../../../migrations/V27__add_bookmark_forks.sql");
 const MIGRATION_028: &str = include_str!("../../../../migrations/V28__add_comment_anchor.sql");
+const MIGRATION_029: &str = include_str!("../../../../migrations/V29__normalize_tags.sql");
 
 /// Whether `schema.table` has a column named `column`. Used to read packs and
 /// databases written by older versions, which lack columns added since.
@@ -69,6 +70,13 @@ pub struct Database {
     path: PathBuf,
 }
 
+/// Triggers that register a tag in the `tags` table whenever it is applied:
+/// `(trigger name, join table)`. Auto-populated collection tags are skipped.
+const TAG_REGISTRY_TRIGGERS: &[(&str, &str)] = &[
+    ("tags_register_bookmark_tag", "bookmark_tags"),
+    ("tags_register_collection_tag", "collection_tags"),
+];
+
 /// Tables whose writes bump `content_version`: everything a list, preview or
 /// comment view shows. Bookkeeping tables (agent sessions/deliveries,
 /// embeddings, schema metadata) are deliberately left out.
@@ -82,13 +90,14 @@ const CONTENT_TABLES: &[&str] = &[
     "collection_links",
     "collection_tags",
     "resolutions",
+    "tags",
     "repos",
     "published_tours",
 ];
 
 impl Database {
     /// Current schema version supported by this crate.
-    pub const CURRENT_VERSION: i64 = 28;
+    pub const CURRENT_VERSION: i64 = 29;
 
     /// Open the database at the given path, run migrations.
     /// Returns an error if the parent directory does not exist.
@@ -157,6 +166,8 @@ impl Database {
         self.run_migrations()?;
         // Local databases only: packs are migrated with `run_migrations_on`
         // and must stay free of triggers (see the pack schema allowlist).
+        // The registry goes first so `content_version` also tracks `tags`.
+        Self::ensure_tag_registry_on(&self.conn)?;
         Self::ensure_content_version_on(&self.conn)?;
         Ok(())
     }
@@ -197,6 +208,7 @@ impl Database {
             (26, MIGRATION_026),
             (27, MIGRATION_027),
             (28, MIGRATION_028),
+            (29, MIGRATION_029),
         ];
 
         for (version, sql) in migrations {
@@ -230,6 +242,14 @@ impl Database {
                         [],
                     );
                     res?;
+                } else if version == 29 {
+                    // Tag normalization: the SQL drops junk rows, then case
+                    // folding runs in Rust so it matches `normalize_tag`.
+                    let tx = conn.transaction()?;
+                    tx.execute_batch(sql)?;
+                    Self::normalize_stored_tags_on(&tx)?;
+                    Self::set_schema_version(&tx, version)?;
+                    tx.commit()?;
                 } else if version == 28 {
                     // Pure `ADD COLUMN` migrations, replayed idempotently: a
                     // database rewound to an older `user_version` (old packs,
@@ -310,6 +330,104 @@ impl Database {
             tx.execute_batch(&sql)?;
             tx.commit()?;
         }
+        Ok(())
+    }
+
+    /// Rewrite every stored tag to its [`normalize_tag`] form, merging rows
+    /// that collide once folded (`Auth` and `auth` on the same bookmark).
+    ///
+    /// [`normalize_tag`]: crate::engine::tag::normalize_tag
+    fn normalize_stored_tags_on(conn: &Connection) -> Result<()> {
+        let mut stmt =
+            conn.prepare("SELECT tag FROM bookmark_tags UNION SELECT tag FROM collection_tags")?;
+        let tags: Vec<String> =
+            stmt.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        for old in tags {
+            let new = crate::engine::tag::normalize_tag(&old);
+            if new != old {
+                tracing::debug!(target: "codemark::db", %old, %new, "normalizing stored tag");
+                crate::storage::tag_repo::retag_rows_on(conn, &old, &new)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Install (or repair) the tag registry: the `tags` table, which lets a
+    /// tag exist with nothing using it, and the triggers that register a tag
+    /// whenever it is applied to a bookmark or collection. Because every write
+    /// path goes through the join tables, the triggers keep the registry
+    /// complete without each caller having to remember it.
+    ///
+    /// Local-only, like `content_version`, and for the same reason: packs are
+    /// migrated in place *before* the pack schema check, which rejects any
+    /// trigger or unknown table, so this can't be a numbered migration. The
+    /// pack writer strips it with [`Self::drop_tag_registry_on`]. Read-only
+    /// when everything is already in place.
+    pub(crate) fn ensure_tag_registry_on(conn: &Connection) -> Result<()> {
+        let mut stmt =
+            conn.prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger')")?;
+        let present: std::collections::HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<_, _>>()?;
+
+        let auto = crate::engine::tag::AUTO_TAG_AUTHOR;
+        let mut sql = String::new();
+        if !present.contains("tags") {
+            sql.push_str(
+                "CREATE TABLE IF NOT EXISTS tags (
+                     name       TEXT PRIMARY KEY,
+                     created_at TEXT NOT NULL,
+                     created_by TEXT
+                 );\n",
+            );
+            // Register every tag already in use, dated by its first use.
+            let sources: Vec<String> = [
+                ("bookmark_tags", "1"),
+                ("collection_tags", &*format!("added_by IS NOT '{auto}'")),
+            ]
+            .iter()
+            .filter(|(table, _)| present.contains(*table))
+            .map(|(table, cond)| format!("SELECT tag, added_at FROM {table} WHERE {cond}"))
+            .collect();
+            if !sources.is_empty() {
+                sql.push_str(&format!(
+                    "INSERT OR IGNORE INTO tags (name, created_at)
+                     SELECT tag, MIN(added_at) FROM ({}) GROUP BY tag;\n",
+                    sources.join(" UNION ALL ")
+                ));
+            }
+        }
+        for (name, table) in TAG_REGISTRY_TRIGGERS {
+            if present.contains(*table) && !present.contains(*name) {
+                sql.push_str(&format!(
+                    "CREATE TRIGGER IF NOT EXISTS {name} AFTER INSERT ON {table}
+                     WHEN NEW.added_by IS NOT '{auto}'
+                     BEGIN
+                         INSERT OR IGNORE INTO tags (name, created_at, created_by)
+                         VALUES (NEW.tag, NEW.added_at, NEW.added_by);
+                     END;\n"
+                ));
+            }
+        }
+        if !sql.is_empty() {
+            tracing::debug!(target: "codemark::db", "installing tag registry");
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(&sql)?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Remove the tag registry (table and triggers). The pack writer calls
+    /// this: a pack carries the tags applied to its contents, not the
+    /// author's list of unused tags, and must contain no triggers.
+    pub fn drop_tag_registry_on(conn: &Connection) -> Result<()> {
+        let mut sql = String::new();
+        for (name, _) in TAG_REGISTRY_TRIGGERS {
+            sql.push_str(&format!("DROP TRIGGER IF EXISTS {name};\n"));
+        }
+        sql.push_str("DROP TABLE IF EXISTS tags;");
+        conn.execute_batch(&sql)?;
         Ok(())
     }
 

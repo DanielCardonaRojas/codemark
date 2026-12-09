@@ -184,27 +184,35 @@ impl Database {
         Ok(())
     }
 
-    /// Insert a tag for a bookmark.
+    /// Insert a tag for a bookmark. The tag is stored in its
+    /// [`normalize_tag`](crate::engine::tag::normalize_tag) form (blank tags
+    /// are skipped) and registered by the tag-registry trigger.
     pub fn insert_tag(&self, tag: &Tag) -> Result<()> {
-        self.conn().execute(
-            "INSERT OR IGNORE INTO bookmark_tags (bookmark_id, tag, added_at, added_by)
-             VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![tag.bookmark_id, tag.tag, tag.added_at, tag.added_by],
-        )?;
-        Ok(())
+        Self::insert_tag_on(self.conn(), tag)
     }
 
-    /// Insert multiple tags for a bookmark.
+    /// Insert multiple tags for a bookmark, atomically. Runs inside the
+    /// caller's transaction when one is open.
     pub fn insert_tags(&self, tags: &[Tag]) -> Result<()> {
-        let tx = self.conn().unchecked_transaction()?;
-        for tag in tags {
-            tx.execute(
-                "INSERT OR IGNORE INTO bookmark_tags (bookmark_id, tag, added_at, added_by)
-                 VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![tag.bookmark_id, tag.tag, tag.added_at, tag.added_by],
-            )?;
+        let conn = self.conn();
+        crate::storage::tag_repo::in_txn(conn, || {
+            for tag in tags {
+                Self::insert_tag_on(conn, tag)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn insert_tag_on(conn: &rusqlite::Connection, tag: &Tag) -> Result<()> {
+        let name = crate::engine::tag::normalize_tag(&tag.tag);
+        if name.is_empty() {
+            return Ok(());
         }
-        tx.commit()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO bookmark_tags (bookmark_id, tag, added_at, added_by)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![tag.bookmark_id, name, tag.added_at, tag.added_by],
+        )?;
         Ok(())
     }
 
@@ -343,7 +351,7 @@ impl Database {
         if let Some(ref tag) = filter.tag {
             sql.push_str(" JOIN bookmark_tags bt ON b.id = bt.bookmark_id");
             conditions.push("bt.tag = ?".to_string());
-            params.push(Box::new(tag.clone()));
+            params.push(Box::new(crate::engine::tag::normalize_tag(tag)));
         }
 
         if let Some(ref healths) = filter.health {

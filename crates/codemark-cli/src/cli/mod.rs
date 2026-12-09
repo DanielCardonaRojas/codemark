@@ -129,6 +129,9 @@ pub enum Command {
     /// Manage supported languages (list built-ins, add dynamic WASM grammars)
     Languages(LanguagesArgs),
 
+    /// Manage tags: list, create, rename and delete them across collections and bookmarks
+    Tag(TagArgs),
+
     /// Update metadata for an existing bookmark
     Edit(EditArgs),
 
@@ -890,6 +893,76 @@ pub struct CollectionResolveArgs {
     pub global: GlobalArgs,
     /// Collection name
     pub name: String,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct TagArgs {
+    #[command(subcommand)]
+    pub command: TagCommand,
+}
+
+/// Tags are one case-insensitive namespace shared by collections and
+/// bookmarks. A tag can exist with nothing using it, so removing it from a
+/// collection (`collection tag rm`) never deletes it; `tag delete` does.
+#[derive(Debug, Subcommand)]
+pub enum TagCommand {
+    /// List every tag with how many collections and bookmarks use it
+    List(TagListArgs),
+
+    /// Create tags without applying them to anything
+    Create(TagCreateArgs),
+
+    /// Rename a tag everywhere it is used (renaming onto an existing tag merges them)
+    Rename(TagRenameArgs),
+
+    /// Delete tags and remove them from every collection and bookmark
+    Delete(TagDeleteArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct TagListArgs {
+    #[command(flatten)]
+    pub global: GlobalArgs,
+
+    /// Only list tags nothing uses
+    #[arg(long)]
+    pub unused: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct TagCreateArgs {
+    #[command(flatten)]
+    pub global: GlobalArgs,
+
+    /// Tag names (stored lowercase; no whitespace)
+    #[arg(required = true)]
+    pub names: Vec<String>,
+
+    /// Who created the tags: "user" (default) or the agent slug (e.g. claude)
+    #[arg(long, default_value = "user")]
+    pub created_by: String,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct TagRenameArgs {
+    #[command(flatten)]
+    pub global: GlobalArgs,
+
+    /// Current tag name
+    pub old: String,
+
+    /// New tag name
+    pub new: String,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct TagDeleteArgs {
+    #[command(flatten)]
+    pub global: GlobalArgs,
+
+    /// Tag names to delete
+    #[arg(required = true)]
+    pub names: Vec<String>,
 }
 
 #[derive(Debug, clap::Args)]
