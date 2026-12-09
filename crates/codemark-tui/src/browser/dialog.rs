@@ -22,6 +22,7 @@ impl BrowserLayout {
             || self.branch_picker.is_some()
             || self.agent_picker.is_some()
             || self.tag_input.is_some()
+            || self.tag_picker.is_some()
             || self.comment_draft.is_some()
     }
 
@@ -50,6 +51,9 @@ impl BrowserLayout {
         }
         if self.tag_input.is_some() {
             return self.handle_tag_input_key(key);
+        }
+        if self.tag_picker.is_some() {
+            return self.handle_tag_picker_key(key);
         }
         if self.comment_draft.is_some() {
             self.handle_comment_draft_key(key);
