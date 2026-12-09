@@ -169,13 +169,15 @@ impl BrowserLayout {
         // The thread's latest comment by a person carries the question (an
         // agent's own answer is no question for an agent); the rest of the
         // thread rides along as context.
-        let agent_names: Vec<String> = db
-            .list_agent_sessions(true)
-            .unwrap_or_default()
-            .iter()
-            .flat_map(|s| [s.display_name().to_string(), s.kind.clone()])
-            .chain(["claude".to_string()])
-            .collect();
+        // Agent-written comments are the recorded answers to deliveries, and
+        // comments by the agent that owns the thread (the thread it started).
+        // Matching every session label would skip a person who shares a name
+        // with one.
+        let answers = db.agent_answer_ids(&root_id).unwrap_or_default();
+        let owner = db.agent_session_for_thread(&root_id).ok().flatten();
+        let by_agent = |c: &codemark_core::engine::bookmark::BookmarkComment| {
+            answers.contains(&c.id) || owner.as_ref().is_some_and(|o| o.display_name() == c.author)
+        };
         let comment_id = db
             .get_comment(&root_id)
             .ok()
@@ -185,7 +187,7 @@ impl BrowserLayout {
                 comments
                     .into_iter()
                     .filter(|c| c.id == root.id || c.parent_id.as_deref() == Some(&root.id))
-                    .filter(|c| !agent_names.contains(&c.author))
+                    .filter(|c| !by_agent(c))
                     .max_by(|a, b| a.created_at.cmp(&b.created_at))
                     .map(|c| c.id)
             })
@@ -239,12 +241,14 @@ impl BrowserLayout {
             return;
         }
         let name = target.session.display_name().to_string();
+        // One transaction: if the comment vanished meanwhile, the thread
+        // isn't left bound to a session that got nothing.
         let queued = (|| -> codemark_core::error::Result<Delivery> {
-            if db.agent_session_for_thread(&picker.root_id)?.is_none() {
-                db.bind_agent_thread(&picker.root_id, &target.session.id)?;
-            }
+            let tx = db.conn().unchecked_transaction()?;
+            db.bind_agent_thread_if_unowned(&picker.root_id, &target.session.id)?;
             let d = Delivery::new(&picker.comment_id, &picker.root_id, &target.session.id);
             db.insert_delivery(&d)?;
+            tx.commit()?;
             Ok(d)
         })();
         let delivery = match queued {

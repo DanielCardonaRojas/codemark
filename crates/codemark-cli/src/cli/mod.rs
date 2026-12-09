@@ -1244,7 +1244,7 @@ pub struct CommentAddArgs {
     pub bookmark_id: String,
 
     /// Markdown body of the comment
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub body: String,
 
     /// Code to comment on, in the bookmark's file: a line range (42, 42-67,
@@ -1271,7 +1271,7 @@ pub struct CommentReplyArgs {
     pub comment_id: String,
 
     /// Markdown body of the reply
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub body: String,
 
     /// Author: "user" (default) or the agent slug (claude, codex, ...)

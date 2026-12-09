@@ -161,7 +161,8 @@ impl AgentServer {
         let bookmark = arg_str(args, "bookmark_id")?;
         let body = arg_str(args, "body")?;
         let mut cmd = std::process::Command::new(exe);
-        cmd.args(["comment", "add", bookmark, "--body", body])
+        // `--body=…` keeps a body that starts with `-` a value.
+        cmd.args(["comment", "add", bookmark, &format!("--body={body}")])
             .arg("--created-by")
             .arg(self.session.display_name())
             .arg("--session")

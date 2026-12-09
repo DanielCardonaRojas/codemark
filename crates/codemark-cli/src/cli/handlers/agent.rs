@@ -115,10 +115,9 @@ fn send(cli: &Cli, mode: &OutputMode, args: &AgentSendArgs) -> Result<()> {
         .get_comment_by_prefix(&args.comment_id)?
         .ok_or_else(|| Error::Input(format!("no comment with id {}", args.comment_id)))?;
     let root = runtime::thread_root(&db, &comment.id)?;
+    // Atomic: two concurrent sends can't both take an unowned thread.
+    db.bind_agent_thread_if_unowned(&root.id, &session.id)?;
     let owner = db.agent_session_for_thread(&root.id)?;
-    if owner.is_none() {
-        db.bind_agent_thread(&root.id, &session.id)?;
-    }
     let delivery = codemark_core::engine::agent::Delivery::new(&comment.id, &root.id, &session.id);
     db.insert_delivery(&delivery)?;
     tracing::info!(target: "codemark::agent", delivery = %delivery.id, session = %session.display_name(), thread = %root.id, "comment sent to agent session");

@@ -119,7 +119,8 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_id, params, signal) {
       const delivery = params.delivery_id ? ["--delivery", params.delivery_id] : [];
-      return run(["comment", "reply", params.thread_id, "--body", params.body, ...delivery], signal);
+      // `--body=…` keeps a body that starts with `-` a value.
+      return run(["comment", "reply", params.thread_id, `--body=${params.body}`, ...delivery], signal);
     },
   });
 
@@ -135,7 +136,7 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_id, params, signal) {
       const range = params.range ? ["--range", params.range] : [];
-      return run(["comment", "add", params.bookmark_id, "--body", params.body, ...range], signal);
+      return run(["comment", "add", params.bookmark_id, `--body=${params.body}`, ...range], signal);
     },
   });
 }

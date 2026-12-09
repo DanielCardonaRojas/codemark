@@ -240,6 +240,34 @@ impl Database {
         Ok(())
     }
 
+    /// Give the thread rooted at `root_id` to `session_id` unless an agent
+    /// already owns it. One statement, so two concurrent sends can't both
+    /// see it unowned and overwrite each other. Returns whether it bound.
+    pub fn bind_agent_thread_if_unowned(&self, root_id: &str, session_id: &str) -> Result<bool> {
+        let n = self.conn().execute(
+            "INSERT INTO agent_threads (comment_id, session_id, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(comment_id) DO NOTHING",
+            params![root_id, session_id, now_rfc3339()],
+        )?;
+        if n > 0 {
+            tracing::debug!(target: "codemark::agent", thread = root_id, session = session_id, "thread bound");
+        }
+        Ok(n > 0)
+    }
+
+    /// Ids of the comments in the thread rooted at `root_id` that were an
+    /// agent's answer to a delivery.
+    pub fn agent_answer_ids(&self, root_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT DISTINCT answer_comment_id FROM agent_deliveries
+              WHERE thread_id = ?1 AND answer_comment_id IS NOT NULL",
+        )?;
+        let ids = stmt
+            .query_map(params![root_id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
+    }
+
     /// The session that owns the thread rooted at `root_id`, if any.
     pub fn agent_session_for_thread(&self, root_id: &str) -> Result<Option<AgentSession>> {
         Ok(self

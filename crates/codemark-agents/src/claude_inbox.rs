@@ -425,11 +425,17 @@ pub fn dispatch(db: &Database, via: &ReplyVia) -> Result<Vec<Dispatched>> {
                     tracing::info!(target: "codemark::agent", delivery = %event.delivery_id, session = %session.display_name(), socket = %address, bytes = text.len(), "delivered to claude inbox");
                 }
                 Some(e) => {
-                    tracing::warn!(target: "codemark::agent", delivery = %event.delivery_id, socket = %address, error = %e, "claude inbox send failed");
+                    // The socket still there means a passing failure (a busy
+                    // or paused process): put the delivery back so the
+                    // session's own adapter (which can fall back to its
+                    // channel) or the next run picks it up. A vanished
+                    // socket is a session gone; that one fails.
+                    let retry = socket.exists();
+                    tracing::warn!(target: "codemark::agent", delivery = %event.delivery_id, socket = %address, error = %e, retry, "claude inbox send failed");
                     db.transition_delivery(
                         &event.delivery_id,
                         DeliveryStatus::Delivered,
-                        DeliveryStatus::Failed,
+                        if retry { DeliveryStatus::Queued } else { DeliveryStatus::Failed },
                         Some(&format!("inbox send failed: {e}")),
                     )?;
                 }
@@ -593,6 +599,35 @@ mod tests {
             "'/opt/code mark/codemark' --db /r/.codemark/codemark.db comment reply {} --session {}",
             root.id, session.id
         )), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_send_requeues_while_the_socket_exists_and_fails_once_it_is_gone() {
+        let (db, session, root) = seeded();
+        let tmp = tempfile::tempdir().unwrap();
+        // A plain file where the socket should be: connect fails, path exists.
+        let not_a_socket = tmp.path().join("4.sock");
+        std::fs::write(&not_a_socket, "").unwrap();
+        db.update_agent_session_address(
+            &session.id,
+            Some(&not_a_socket.to_string_lossy()),
+            None,
+            None,
+        )
+        .unwrap();
+        let reply = BookmarkComment {
+            parent_id: Some(root.id.clone()),
+            ..BookmarkComment::new(&root.bookmark_id, "daniel", "ping")
+        };
+        let d = db.insert_reply_with_delivery(&reply, &root.id).unwrap().unwrap();
+        let via = ReplyVia { exe: "codemark".into(), db: "x.db".into() };
+        assert!(dispatch(&db, &via).unwrap()[0].error.is_some());
+        assert_eq!(db.get_delivery(&d.id).unwrap().unwrap().status, DeliveryStatus::Queued);
+
+        std::fs::remove_file(&not_a_socket).unwrap();
+        dispatch(&db, &via).unwrap();
+        assert_eq!(db.get_delivery(&d.id).unwrap().unwrap().status, DeliveryStatus::Failed);
     }
 
     #[test]

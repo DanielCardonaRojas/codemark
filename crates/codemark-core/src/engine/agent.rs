@@ -123,13 +123,27 @@ impl AgentSession {
 /// inside a backtick code span or fence.
 pub fn mentions(body: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let mut in_code = false;
+    // A code span opens with a run of backticks and closes at the next run
+    // of the same length (CommonMark), so ``@claude`` and `` `x` `` stay code.
+    let mut fence: Option<usize> = None;
     let mut prev: Option<char> = None;
-    for (i, c) in body.char_indices() {
+    let mut chars = body.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
         if c == '`' {
-            in_code = !in_code;
-        } else if c == '@'
-            && !in_code
+            let mut run = 1;
+            while chars.next_if(|&(_, ch)| ch == '`').is_some() {
+                run += 1;
+            }
+            fence = match fence {
+                None => Some(run),
+                Some(open) if open == run => None,
+                open => open,
+            };
+            prev = Some('`');
+            continue;
+        }
+        if c == '@'
+            && fence.is_none()
             && !prev.is_some_and(|p| p.is_alphanumeric() || matches!(p, '_' | '.' | '-'))
         {
             let rest = &body[i + 1..];
@@ -330,5 +344,13 @@ mod tests {
         assert!(!d.is_overdue());
         d.delivered_at = Some("2020-01-01T00:00:00.000Z".into());
         assert!(d.is_overdue());
+    }
+
+    #[test]
+    fn mentions_skip_code_spans_of_any_fence_length() {
+        assert!(mentions("Use ``@claude`` as a literal.").is_empty());
+        assert!(mentions("Use `` `@claude` `` as a literal.").is_empty());
+        assert_eq!(mentions("`code` then @pi"), vec!["pi"]);
+        assert_eq!(mentions("``a`b`` @codex"), vec!["codex"]);
     }
 }
