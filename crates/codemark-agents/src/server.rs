@@ -225,7 +225,11 @@ pub fn run_pull(
     codemark_exe: Option<PathBuf>,
 ) -> Result<()> {
     let db = Database::open(db_path)?;
-    let claude = ClaudeEnv::from_env();
+    // Only a server Claude Code itself spawned (`agent mcp claude`) is the
+    // Claude session's: any agent started from a Claude Code terminal (an
+    // opencode or pi launched by Claude, a pane it opened) inherits
+    // CLAUDE_CODE_SESSION_ID too, and must not take over that session's row.
+    let claude = if is_claude_kind(kind) { ClaudeEnv::from_env() } else { ClaudeEnv::default() };
     let session = match &claude.session_id {
         Some(id) => {
             let mut fresh = AgentSession::new(claude_inbox::KIND, label.or(Some("claude".into())));
@@ -261,6 +265,11 @@ pub fn run_pull(
     }
     tracing::info!(target: "codemark::agent", session = %server.session.id, "mcp server stopped");
     served.map_err(|e| Error::Operation(e.to_string()))
+}
+
+/// Whether `kind` names Claude Code (`agent mcp claude`).
+fn is_claude_kind(kind: &str) -> bool {
+    matches!(kind.to_ascii_lowercase().as_str(), "claude" | "claude-code")
 }
 
 /// Keep `session_id` live until `stop` is set.
@@ -318,6 +327,15 @@ mod tests {
         let text = s.instructions().unwrap();
         assert!(text.contains("Message from @codemark"), "{text}");
         assert!(!text.contains("not pushed"), "{text}");
+    }
+
+    #[test]
+    fn only_a_claude_server_claims_the_claude_session() {
+        assert!(is_claude_kind("claude"));
+        assert!(is_claude_kind("Claude-Code"));
+        for other in ["opencode", "codex", "gemini", "pi", "pull"] {
+            assert!(!is_claude_kind(other), "{other}");
+        }
     }
 
     #[test]
