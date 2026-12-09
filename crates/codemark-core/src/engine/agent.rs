@@ -122,10 +122,37 @@ impl AgentSession {
 /// preceded by a word character (so `me@example.com` is not one), and not
 /// inside a backtick code span or fence.
 pub fn mentions(body: &str) -> Vec<String> {
+    #[derive(Clone, Copy)]
+    enum Code {
+        /// An inline span: closes at the next run of exactly this length.
+        Span(usize),
+        /// A fenced block (a run of 3+ at a line start): closes at a line
+        /// start with a run at least this long, or runs to the end.
+        Block(usize),
+    }
+    // Whether the backtick run at byte `at` starts its line (after at most
+    // three spaces), as a fence must.
+    let at_line_start = |at: usize| {
+        let line = &body[body[..at].rfind('\n').map_or(0, |n| n + 1)..at];
+        line.len() <= 3 && line.chars().all(|c| c == ' ')
+    };
+    // A run of `run` backticks right at byte `from` or later, alone.
+    let has_closing_run = |from: usize, run: usize| {
+        let rest = &body[from..];
+        let mut k = 0;
+        while let Some(p) = rest[k..].find('`') {
+            let start = k + p;
+            let len = rest[start..].chars().take_while(|&c| c == '`').count();
+            if len == run {
+                return true;
+            }
+            k = start + len;
+        }
+        false
+    };
+
     let mut out: Vec<String> = Vec::new();
-    // A code span opens with a run of backticks and closes at the next run
-    // of the same length (CommonMark), so ``@claude`` and `` `x` `` stay code.
-    let mut fence: Option<usize> = None;
+    let mut code: Option<Code> = None;
     let mut prev: Option<char> = None;
     let mut chars = body.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
@@ -134,16 +161,21 @@ pub fn mentions(body: &str) -> Vec<String> {
             while chars.next_if(|&(_, ch)| ch == '`').is_some() {
                 run += 1;
             }
-            fence = match fence {
-                None => Some(run),
-                Some(open) if open == run => None,
+            let after = i + run;
+            code = match code {
+                None if run >= 3 && at_line_start(i) => Some(Code::Block(run)),
+                // An opening run with no matching close is literal text.
+                None if has_closing_run(after, run) => Some(Code::Span(run)),
+                None => None,
+                Some(Code::Span(open)) if open == run => None,
+                Some(Code::Block(open)) if run >= open && at_line_start(i) => None,
                 open => open,
             };
             prev = Some('`');
             continue;
         }
         if c == '@'
-            && fence.is_none()
+            && code.is_none()
             && !prev.is_some_and(|p| p.is_alphanumeric() || matches!(p, '_' | '.' | '-'))
         {
             let rest = &body[i + 1..];
@@ -352,5 +384,17 @@ mod tests {
         assert!(mentions("Use `` `@claude` `` as a literal.").is_empty());
         assert_eq!(mentions("`code` then @pi"), vec!["pi"]);
         assert_eq!(mentions("``a`b`` @codex"), vec!["codex"]);
+    }
+
+    #[test]
+    fn mentions_follow_markdown_code_blocks_and_literal_backticks() {
+        // A fenced block may close with a longer fence.
+        assert_eq!(mentions("```\n@claude\n`````\nthen @pi"), vec!["pi"]);
+        // An unclosed block runs to the end.
+        assert!(mentions("```\n@claude").is_empty());
+        // A lone backtick is literal text, not the start of code.
+        assert_eq!(mentions("it's ` odd, @pi"), vec!["pi"]);
+        // Backticks inside a block don't end it.
+        assert!(mentions("```\nlet x = `@claude`;\n@codex\n```").is_empty());
     }
 }

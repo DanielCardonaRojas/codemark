@@ -228,15 +228,37 @@ fn hex(bytes: &[u8]) -> String {
 /// How long a send may wait to connect, and then to write.
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Sockets with a connection attempt still running. A stalled receiver
+/// (full backlog) blocks `connect`; retries must not pile up one helper
+/// thread per attempt.
+#[cfg(unix)]
+static CONNECTING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 /// Connect to `socket`, giving up after `timeout`. `UnixStream::connect`
 /// has no timeout of its own and blocks while a stalled listener's backlog
-/// is full; the attempt runs on a helper thread that is left to finish.
+/// is full; the attempt runs on a helper thread that is left to finish, and
+/// while it is still running further attempts on that socket fail at once.
 #[cfg(unix)]
 fn connect(socket: &Path, timeout: Duration) -> std::io::Result<std::os::unix::net::UnixStream> {
+    {
+        let mut busy =
+            CONNECTING.lock().map_err(|_| std::io::Error::other("connect lock poisoned"))?;
+        if busy.iter().any(|p| p == socket) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!("an earlier connection to {} is still pending", socket.display()),
+            ));
+        }
+        busy.push(socket.to_path_buf());
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let path = socket.to_path_buf();
     std::thread::spawn(move || {
-        let _ = tx.send(std::os::unix::net::UnixStream::connect(&path));
+        let result = std::os::unix::net::UnixStream::connect(&path);
+        if let Ok(mut busy) = CONNECTING.lock() {
+            busy.retain(|p| p != &path);
+        }
+        let _ = tx.send(result);
     });
     rx.recv_timeout(timeout).unwrap_or_else(|_| {
         Err(std::io::Error::new(
