@@ -59,6 +59,9 @@ impl Packer {
             let _ = conn.execute("DROP TRIGGER IF EXISTS bookmarks_au", []);
             // Local-only change tracking for live TUI refresh.
             Database::drop_content_version_on(conn)?;
+            // Local-only tag registry: a pack carries the tags applied to its
+            // contents, never the author's unused tags, and no triggers.
+            Database::drop_tag_registry_on(conn)?;
 
             conn.execute("VACUUM", [])?;
         }
@@ -416,5 +419,56 @@ mod tests {
         assert_eq!(bookmarks[0].grammar_source, None, "migrated rows stay unknown");
 
         let _ = std::fs::remove_file(&pack_db);
+    }
+
+    /// A published pack carries the tags applied to its contents but none of
+    /// the local tag registry (no `tags` table, no triggers), so it passes the
+    /// pack schema check, including on servers that predate the registry.
+    #[test]
+    fn a_published_pack_has_no_tag_registry_and_passes_inspection() {
+        use crate::engine::bookmark::{CollectionTag, Tag};
+        use crate::storage::pack::inspector::{inspect, pre_inspect};
+
+        let mut payload = payload_with(vec![bookmark("b1", None)]);
+        payload.tags = vec![Tag {
+            bookmark_id: "b1".into(),
+            tag: "api".into(),
+            added_at: "2026-01-01T00:00:00Z".into(),
+            added_by: None,
+        }];
+        payload.collection_tags = vec![CollectionTag {
+            collection_id: "c1".into(),
+            tag: "feature".into(),
+            added_at: "2026-01-01T00:00:00Z".into(),
+            added_by: Some("user".into()),
+        }];
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let compressed =
+            Packer::new(&db).create_pack_from_snapshot(&payload, &dir.path().join("p")).unwrap();
+        let bytes = zstd::decode_all(std::fs::File::open(&compressed).unwrap()).unwrap();
+        let pack = dir.path().join("pack.sqlite");
+        std::fs::write(&pack, bytes).unwrap();
+
+        pre_inspect(&pack).unwrap();
+        inspect(&pack).unwrap();
+        let conn = rusqlite::Connection::open(&pack).unwrap();
+        let registry: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'tags' OR type = 'trigger'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(registry, 0);
+        let tags: Vec<String> = conn
+            .prepare("SELECT tag FROM bookmark_tags UNION ALL SELECT tag FROM collection_tags")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(tags, ["api", "feature"]);
     }
 }

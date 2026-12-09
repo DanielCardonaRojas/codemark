@@ -40,6 +40,7 @@ pub mod pull;
 pub mod repo;
 pub mod search;
 pub mod skill;
+pub mod tag;
 pub mod tour;
 pub mod transfer;
 
@@ -209,6 +210,12 @@ fn merge_globals(cli: &mut Cli) {
             crate::cli::AuthCommand::Logout(a) => g_output(&a.output),
             crate::cli::AuthCommand::List(a) => g_output(&a.output),
         },
+        Command::Tag(args) => match &args.command {
+            crate::cli::TagCommand::List(a) => g_global(&a.global),
+            crate::cli::TagCommand::Create(a) => g_global(&a.global),
+            crate::cli::TagCommand::Rename(a) => g_global(&a.global),
+            crate::cli::TagCommand::Delete(a) => g_global(&a.global),
+        },
         Command::Languages(args) => match &args.command {
             Some(crate::cli::LanguagesCommand::Add(a)) => g_output(&a.output),
             Some(crate::cli::LanguagesCommand::List(a)) => g_output(&a.output),
@@ -261,6 +268,7 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
         Command::List(args) => handle_list(cli, &mode, args).await,
         Command::Search(args) => search::handle_search(cli, &mode, args).await,
         Command::Languages(args) => languages::handle_languages(cli, &mode, args).await,
+        Command::Tag(args) => tag::handle_tag(cli, &mode, args).await,
         #[cfg(feature = "semantic")]
         Command::Reindex(args) => search::handle_reindex(cli, &mode, args).await,
         Command::Collection(args) => dispatch_collection(cli, &mode, args).await,

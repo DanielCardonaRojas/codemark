@@ -10,6 +10,7 @@ pub mod repo_repo;
 pub mod resolution_repo;
 #[cfg(feature = "semantic")]
 pub mod semantic_repo;
+pub mod tag_repo;
 pub mod workspace;
 
 pub use pack::Packer;

@@ -340,6 +340,25 @@ async fn import_pack(
 
     db.insert_collection(&collection)?;
 
+    // The tour's authored tags. Auto-populated ones (derived from bookmark
+    // tags when the tour was published) are left out: the bookmark tags come
+    // along below, and publishing again derives them afresh.
+    let mut ctag_stmt = reader.conn().prepare(
+        "SELECT tag, added_at, added_by FROM collection_tags
+         WHERE collection_id = ?1 AND added_by IS NOT ?2",
+    )?;
+    let collection_tags = ctag_stmt
+        .query_map(rusqlite::params![tour.id, crate::engine::tag::AUTO_TAG_AUTHOR], |row| {
+            Ok(crate::engine::bookmark::CollectionTag {
+                collection_id: collection_id.clone(),
+                tag: row.get(0)?,
+                added_at: row.get(1)?,
+                added_by: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    db.insert_collection_tags(&collection_tags)?;
+
     // Merge bookmarks for this specific collection
     let bookmarks = reader.bookmarks_for_collection(&tour.id)?;
     for mut bm in bookmarks {
@@ -352,8 +371,6 @@ async fn import_pack(
         // fork would bypass dedup and pile up a new row on every re-pull.
         bm.forked_from = None;
         bm.branch = None;
-        // Tag with source URL
-        bm.tags.push(format!("imported:{}", source_url));
 
         let bookmark_id = db.insert_bookmark(&bm)?;
         db.add_to_collection(&collection_id, std::slice::from_ref(&bookmark_id))?;
@@ -823,6 +840,7 @@ mod tests {
             )
             .unwrap();
             Database::drop_content_version_on(&conn).unwrap();
+            Database::drop_tag_registry_on(&conn).unwrap();
         }
 
         // Reading it as-is fails, which is what an old pack looks like.
@@ -1029,5 +1047,107 @@ mod tests {
         let (server_url, token) = resolve_server_and_token(&config).expect("resolve");
         assert_eq!(server_url, "http://example.com");
         assert_eq!(token.as_deref(), Some("tok"));
+    }
+
+    /// Shape a test pack like a published one at schema `version`: add the
+    /// `_pack_meta` the packer writes and strip every local-only table and
+    /// trigger, so the pull path's inspectors accept it.
+    fn shape_as_published(pack_path: &std::path::Path, version: i64) {
+        let conn = rusqlite::Connection::open(pack_path).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE _pack_meta (
+                 pack_id TEXT PRIMARY KEY,
+                 protocol_version INTEGER NOT NULL,
+                 purpose TEXT NOT NULL CHECK (purpose IN ('publish', 'mirror', 'export')),
+                 source_client TEXT NOT NULL,
+                 generated_at TEXT NOT NULL,
+                 notes TEXT
+             );
+             INSERT INTO _pack_meta
+                 (pack_id, protocol_version, purpose, source_client, generated_at)
+             VALUES ('pack-1', {version}, 'publish', 'codemark@test', '2026-01-01T00:00:00Z');
+             DROP TABLE IF EXISTS bookmark_embeddings;
+             DROP TABLE IF EXISTS collection_embeddings;
+             DROP TABLE IF EXISTS bookmarks_fts;
+             DROP TABLE IF EXISTS published_tours;
+             DROP TRIGGER IF EXISTS bookmarks_ai;
+             DROP TRIGGER IF EXISTS bookmarks_ad;
+             DROP TRIGGER IF EXISTS bookmarks_au;
+             PRAGMA user_version = {version};"
+        ))
+        .unwrap();
+        Database::drop_content_version_on(&conn).unwrap();
+        Database::drop_tag_registry_on(&conn).unwrap();
+    }
+
+    fn imported_tags(db: &Database) -> (Vec<String>, Vec<String>) {
+        let collection = &db.list_collections().unwrap()[0].0;
+        let ctags = db
+            .list_tags_for_collection(&collection.id)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.tag)
+            .collect();
+        let bm = &db.list_bookmarks_in_collection(&collection.id).unwrap()[0];
+        let btags = db.list_tags_for_bookmark(&bm.id).unwrap().into_iter().map(|t| t.tag).collect();
+        (ctags, btags)
+    }
+
+    // Pull keeps the tour's authored tags (it used to drop collection tags
+    // entirely), leaves out auto-populated ones, and no longer stamps every
+    // bookmark with an `imported:<url>` tag.
+    #[tokio::test]
+    async fn pull_keeps_collection_tags_and_adds_no_provenance_tag() {
+        let (pack_path, source_url) = write_test_pack();
+        {
+            let conn = rusqlite::Connection::open(&pack_path).unwrap();
+            conn.execute_batch(
+                "INSERT INTO collection_tags (collection_id, tag, added_at, added_by) VALUES
+                     ('pack-collection', 'feature', '2026-01-01T00:00:00Z', 'author'),
+                     ('pack-collection', 'derived', '2026-01-01T00:00:00Z', '__auto__');
+                 INSERT INTO bookmark_tags (bookmark_id, tag, added_at, added_by)
+                     VALUES ('pack-bookmark', 'api', '2026-01-01T00:00:00Z', 'author');",
+            )
+            .unwrap();
+        }
+        let db = Database::open_in_memory().unwrap();
+        import_pack(&db, &pack_path, None, &source_url).await.unwrap();
+
+        assert_eq!(imported_tags(&db), (vec!["feature".to_string()], vec!["api".to_string()]));
+        let registered: Vec<_> =
+            db.list_tags_with_usage().unwrap().into_iter().map(|t| t.name).collect();
+        assert_eq!(registered, ["api", "feature"]);
+
+        let _ = std::fs::remove_file(&pack_path);
+    }
+
+    // A pack published before tags were normalized (V29) still survives the
+    // real pull sequence: the in-place migration only rewrites data, so the
+    // pack passes the schema check, and its mixed-case tags fold together.
+    #[tokio::test]
+    async fn pull_path_imports_a_pre_v29_pack_with_mixed_case_tags() {
+        let (pack_path, source_url) = write_test_pack();
+        {
+            // Raw SQL, as an older client wrote it: no normalization.
+            let conn = rusqlite::Connection::open(&pack_path).unwrap();
+            conn.execute_batch(
+                "INSERT INTO collection_tags (collection_id, tag, added_at, added_by) VALUES
+                     ('pack-collection', 'Auth', '2026-01-01T00:00:00Z', 'author'),
+                     ('pack-collection', 'auth', '2026-01-01T00:00:00Z', 'author');
+                 INSERT INTO bookmark_tags (bookmark_id, tag, added_at, added_by) VALUES
+                     ('pack-bookmark', 'API', '2026-01-01T00:00:00Z', 'author'),
+                     ('pack-bookmark', 'imported:http://old.example/tours/1', '2026-01-01T00:00:00Z', NULL);",
+            )
+            .unwrap();
+        }
+        shape_as_published(&pack_path, 28);
+
+        let db = Database::open_in_memory().unwrap();
+        prepare_downloaded_pack(&pack_path).await.unwrap();
+        import_pack(&db, &pack_path, None, &source_url).await.unwrap();
+
+        assert_eq!(imported_tags(&db), (vec!["auth".to_string()], vec!["api".to_string()]));
+
+        let _ = std::fs::remove_file(&pack_path);
     }
 }

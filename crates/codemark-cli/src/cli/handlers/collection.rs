@@ -624,13 +624,15 @@ pub async fn handle_collection_tag(
             let tags: Vec<CollectionTag> = add_args
                 .tags
                 .iter()
-                .map(|t| CollectionTag {
-                    collection_id: collection.id.clone(),
-                    tag: t.clone(),
-                    added_at: now.clone(),
-                    added_by: None,
+                .map(|t| {
+                    Ok(CollectionTag {
+                        collection_id: collection.id.clone(),
+                        tag: codemark_core::engine::tag::validate_tag_name(t)?,
+                        added_at: now.clone(),
+                        added_by: None,
+                    })
                 })
-                .collect();
+                .collect::<Result<_>>()?;
 
             db.insert_collection_tags(&tags)?;
 
