@@ -136,6 +136,11 @@ pub fn mentions(body: &str) -> Vec<String> {
         let line = &body[body[..at].rfind('\n').map_or(0, |n| n + 1)..at];
         line.len() <= 3 && line.chars().all(|c| c == ' ')
     };
+    // Whether the rest of the line from byte `from` holds a backtick.
+    let opening_line_has_backtick = |from: usize| {
+        let rest = &body[from..];
+        rest[..rest.find('\n').unwrap_or(rest.len())].contains('`')
+    };
     // A run of `run` backticks right at byte `from` or later, alone.
     let has_closing_run = |from: usize, run: usize| {
         let rest = &body[from..];
@@ -163,7 +168,11 @@ pub fn mentions(body: &str) -> Vec<String> {
             }
             let after = i + run;
             code = match code {
-                None if run >= 3 && at_line_start(i) => Some(Code::Block(run)),
+                // A fence's opening line holds no other backtick
+                // (CommonMark); "```code``` @pi" is an inline span.
+                None if run >= 3 && at_line_start(i) && !opening_line_has_backtick(after) => {
+                    Some(Code::Block(run))
+                }
                 // An opening run with no matching close is literal text.
                 None if has_closing_run(after, run) => Some(Code::Span(run)),
                 None => None,
@@ -394,6 +403,9 @@ mod tests {
         assert!(mentions("```\n@claude").is_empty());
         // A lone backtick is literal text, not the start of code.
         assert_eq!(mentions("it's ` odd, @pi"), vec!["pi"]);
+        // Backticks on the opening line make it inline code, not a fence.
+        assert_eq!(mentions("```code``` @pi"), vec!["pi"]);
+        assert_eq!(mentions("```rust `x`\n@claude"), vec!["claude"]);
         // Backticks inside a block don't end it.
         assert!(mentions("```\nlet x = `@claude`;\n@codex\n```").is_empty());
     }
