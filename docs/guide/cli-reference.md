@@ -149,6 +149,28 @@ Options for `copy` and `move`:
 The JSON report includes the collection's `prompt`, so an agent can rebuild
 unmatched steps on the target branch.
 
+### `collection tag add|rm|list <name>`
+Apply tags to a collection or remove them. Removing a tag from a collection
+keeps the tag; use `tag delete` to delete it everywhere.
+
+---
+
+## Tags
+
+Collections and bookmarks share one set of tags. Names are case-insensitive:
+they're stored lowercase and can't contain whitespace. A tag can exist with
+nothing using it.
+
+```bash
+codemark tag list [--unused]        # name, collections, bookmarks
+codemark tag create needs-review wip
+codemark tag rename authn auth      # renaming onto an existing tag merges them
+codemark tag delete wip             # also removes it from every collection and bookmark
+```
+
+Pulling a tour brings its tags along. A tag you delete or rename on a
+pulled bookmark comes back the next time you pull that tour.
+
 ---
 
 ## Advanced

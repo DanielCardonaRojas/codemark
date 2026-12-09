@@ -299,6 +299,8 @@ view), the installed dashboard predates this feature: update `codemark`, or
 
 Use structured, colon-prefixed tags for powerful filtering. Combine multiple tags to create precise filters.
 
+Tags are case-insensitive (stored lowercase, no whitespace) and shared by bookmarks and collections. Before inventing a tag, run `codemark tag list` to reuse an existing one. Only rename or delete tags (`codemark tag rename|delete`) when the user asks: both change every bookmark and collection that uses the tag.
+
 ### Feature/Domain Tags
 Identify which feature or domain area the bookmark belongs to.
 - `feature:<name>` — e.g., `feature:auth`, `feature:logging`, `feature:payments`
