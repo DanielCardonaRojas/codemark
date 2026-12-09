@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use crate::cli::output::{OutputMode, write_json_success};
 use crate::cli::*;
-use codemark_agents::{claude, runtime, server};
+use codemark_agents::{claude, claude_inbox, runtime, server};
 use codemark_core::engine::agent::AgentSession;
 use codemark_core::error::{Error, Result};
 use codemark_core::storage::Workspace;
@@ -25,6 +25,8 @@ use super::open_db;
 pub async fn handle_agent(cli: &Cli, mode: &OutputMode, args: &AgentArgs) -> Result<()> {
     match &args.command {
         AgentCommand::Sessions(a) => sessions(cli, mode, a),
+        AgentCommand::Send(a) => send(cli, mode, a),
+        AgentCommand::Dispatch(_) => dispatch(cli, mode),
         AgentCommand::Register(a) => register(cli, a),
         AgentCommand::Watch(a) => watch(cli, a),
         AgentCommand::Inbox(a) => inbox(cli, a),
@@ -39,24 +41,131 @@ struct SessionView<'a> {
     #[serde(flatten)]
     session: &'a AgentSession,
     live: bool,
+    /// For a Claude Code session with an inbox: `idle` or `busy`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claude_status: Option<String>,
+}
+
+/// The repo's running Claude Code sessions, mirrored into `agent_sessions`
+/// (see [`claude_inbox::sync`]), each with its row.
+fn synced_claude_sessions(
+    db: &codemark_core::storage::db::Database,
+) -> Result<Vec<(claude_inbox::ClaudeSession, AgentSession)>> {
+    let root = Workspace::project_root(db);
+    let found = claude_inbox::sessions_for_repo(claude_inbox::list_sessions(), &root);
+    let rows = claude_inbox::sync(db, &found)?;
+    Ok(found.into_iter().zip(rows).collect())
 }
 
 fn sessions(cli: &Cli, mode: &OutputMode, args: &AgentSessionsArgs) -> Result<()> {
     let db = open_db(cli)?;
+    let claude = synced_claude_sessions(&db)?;
     let sessions = db.list_agent_sessions(args.all)?;
-    let views: Vec<SessionView> =
-        sessions.iter().map(|s| SessionView { session: s, live: s.is_live() }).collect();
+    let views: Vec<SessionView> = sessions
+        .iter()
+        .map(|s| SessionView {
+            session: s,
+            live: s.is_live(),
+            claude_status: claude
+                .iter()
+                .find(|(_, row)| row.id == s.id)
+                .and_then(|(c, _)| c.status.clone()),
+        })
+        .collect();
     match mode {
         OutputMode::Json => write_json_success(&views)?,
         _ => {
             for v in &views {
+                let via = match (&v.session.address, &v.claude_status) {
+                    (Some(_), Some(status)) => format!("inbox, {status}"),
+                    (Some(_), None) => "inbox".into(),
+                    (None, _) if v.session.push => "push".into(),
+                    (None, _) => "pull".into(),
+                };
                 println!(
-                    "{}  {:<12} {:<10} {}",
+                    "{}  {:<12} {:<16} {:<8} {}",
                     v.session.id,
                     v.session.kind,
                     v.session.display_name(),
-                    if v.live { "live" } else { "offline" }
+                    if v.live { "live" } else { "offline" },
+                    via,
                 );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Queue `comment` for the session `--to` names and dispatch it at once.
+fn send(cli: &Cli, mode: &OutputMode, args: &AgentSendArgs) -> Result<()> {
+    let db = open_db(cli)?;
+    let claude = synced_claude_sessions(&db)?;
+    let session = match claude_inbox::find_session(&claude, &args.to) {
+        Ok((_, row)) => row.clone(),
+        // Not a Claude Code session here: any agent session by label or id.
+        Err(not_claude) => match db
+            .mentioned_session(args.to.trim_start_matches('@'))?
+            .or(db.get_agent_session(&args.to)?)
+        {
+            Some(s) => s,
+            None => return Err(not_claude),
+        },
+    };
+    let comment = db
+        .get_comment_by_prefix(&args.comment_id)?
+        .ok_or_else(|| Error::Input(format!("no comment with id {}", args.comment_id)))?;
+    let root = runtime::thread_root(&db, &comment.id)?;
+    let owner = db.agent_session_for_thread(&root.id)?;
+    if owner.is_none() {
+        db.bind_agent_thread(&root.id, &session.id)?;
+    }
+    let delivery = codemark_core::engine::agent::Delivery::new(&comment.id, &root.id, &session.id);
+    db.insert_delivery(&delivery)?;
+    tracing::info!(target: "codemark::agent", delivery = %delivery.id, session = %session.display_name(), thread = %root.id, "comment sent to agent session");
+
+    let sent = claude_inbox::dispatch(&db, &claude_inbox::ReplyVia::current(db.path()))?;
+    let outcome = sent.iter().find(|d| d.delivery_id == delivery.id);
+    let status = match (outcome, &session.address) {
+        (Some(d), _) if d.error.is_some() => "failed",
+        (Some(_), _) => "delivered",
+        (None, Some(_)) => "queued",
+        (None, None) if session.push => "queued",
+        (None, None) => "waiting for its next turn",
+    };
+    match mode {
+        OutputMode::Json => write_json_success(&serde_json::json!({
+            "delivery_id": delivery.id,
+            "session": session,
+            "thread_id": root.id,
+            "owner": owner.map(|o| o.id).unwrap_or_else(|| session.id.clone()),
+            "status": status,
+            "error": outcome.and_then(|d| d.error.clone()),
+        }))?,
+        _ => {
+            println!("{status}: comment {} -> {}", &comment.id[..8], session.display_name());
+            if let Some(e) = outcome.and_then(|d| d.error.as_deref()) {
+                println!("  {e}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dispatch(cli: &Cli, mode: &OutputMode) -> Result<()> {
+    let db = open_db(cli)?;
+    let root = Workspace::project_root(&db);
+    let sent = claude_inbox::sync_and_dispatch(&db, &root)?;
+    match mode {
+        OutputMode::Json => write_json_success(&sent)?,
+        _ => {
+            for d in &sent {
+                match &d.error {
+                    None => println!("delivered {} -> {}", &d.delivery_id[..8], d.session),
+                    Some(e) => println!("failed {} -> {}: {e}", &d.delivery_id[..8], d.session),
+                }
+            }
+            if sent.is_empty() {
+                println!("nothing queued for a Claude Code inbox");
             }
         }
     }

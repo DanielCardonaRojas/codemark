@@ -364,6 +364,18 @@ impl BrowserLayout {
             return;
         }
         let db = self.workspace.db_for(draft.repo_root.as_deref());
+        // Mirror the repo's Claude Code sessions first, so `@codemark-47`
+        // reaches one; what the save queues for one is written right after.
+        if !matches!(draft.kind, DraftKind::Edit { .. }) {
+            let root = codemark_core::storage::Workspace::project_root(db);
+            let found = codemark_agents::claude_inbox::sessions_for_repo(
+                codemark_agents::claude_inbox::list_sessions(),
+                &root,
+            );
+            if let Err(e) = codemark_agents::claude_inbox::sync(db, &found) {
+                tracing::warn!(target: "codemark::agent", error = %e, "claude session sync failed");
+            }
+        }
         let new_comment = || BookmarkComment::new(&draft.bookmark_id, comment_author(), &body);
         // `(success, message)` once written; the modal then closes.
         let written = match &draft.kind {
@@ -395,6 +407,17 @@ impl BrowserLayout {
         };
         match written {
             Ok((success, message)) => {
+                let via = codemark_agents::claude_inbox::ReplyVia::current(db.path());
+                match codemark_agents::claude_inbox::dispatch(db, &via) {
+                    Ok(sent) => {
+                        for d in sent.iter().filter(|d| d.error.is_some()) {
+                            tracing::warn!(target: "codemark::agent", session = %d.session, error = ?d.error, "inbox send failed");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "codemark::agent", error = %e, "inbox dispatch failed")
+                    }
+                }
                 self.right_pane.reload_step_comments(db);
                 self.close_comment_draft();
                 self.notify(success, message);

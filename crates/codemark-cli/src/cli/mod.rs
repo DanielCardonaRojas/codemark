@@ -1292,8 +1292,17 @@ pub struct AgentArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum AgentCommand {
-    /// List agent sessions and whether each is live
+    /// List agent sessions and whether each is live, including the repo's
+    /// running Claude Code sessions (found through their inbox)
     Sessions(AgentSessionsArgs),
+
+    /// Send a comment to a running agent session: a Claude Code session in
+    /// this repo (by name, pid or session id prefix) or any agent session.
+    /// The thread becomes the session's when no agent owns it yet.
+    Send(AgentSendArgs),
+
+    /// Write every queued reply for a Claude Code session to its inbox
+    Dispatch(AgentDispatchArgs),
 
     /// Register a session for an agent that pulls replies itself; prints its id
     Register(AgentRegisterArgs),
@@ -1323,6 +1332,25 @@ pub struct AgentSessionsArgs {
     /// Include sessions that ended
     #[arg(long)]
     pub all: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct AgentSendArgs {
+    #[command(flatten)]
+    pub db: DbFormatArgs,
+    /// Comment to send (full id or unambiguous prefix); a reply sends its
+    /// thread's context too
+    pub comment_id: String,
+    /// The session: a Claude Code session's name (`codemark-47`), pid or
+    /// session id prefix, or an agent session's label or id
+    #[arg(long)]
+    pub to: String,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct AgentDispatchArgs {
+    #[command(flatten)]
+    pub db: DbFormatArgs,
 }
 
 #[derive(Debug, clap::Args)]

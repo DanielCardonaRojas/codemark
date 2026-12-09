@@ -3,6 +3,7 @@
 //! This module provides the main browser layout with a left sidebar
 //! containing search, repos, and tours, and a right main content area.
 
+mod agent_picker;
 mod bindings;
 mod comment_draft;
 mod config_info;
@@ -297,6 +298,8 @@ pub struct BrowserLayout {
     /// Branch picker for copying/moving a collection (`c` / `m`). Modal like
     /// `dialog`; the two are never open at once.
     branch_picker: Option<BranchPicker>,
+    /// `a` on a thread: the agent session list (see [`agent_picker`]).
+    agent_picker: Option<agent_picker::AgentPicker>,
     /// Comment being written from the code preview (`c` / `r`). Modal like
     /// `dialog`.
     comment_draft: Option<comment_draft::CommentDraft>,
@@ -460,6 +463,7 @@ impl BrowserLayout {
             last_step_move_tick: None,
             dialog: None,
             branch_picker: None,
+            agent_picker: None,
             comment_draft: None,
             transfer_planning: false,
             queued_dialog: None,
@@ -3624,6 +3628,7 @@ impl BrowserLayout {
         // Modal dialogs draw last so they overlay every pane.
         self.render_dialog(area, buf);
         self.render_branch_picker(area, buf);
+        self.render_agent_picker(area, buf);
         self.render_comment_draft(area, buf);
     }
 }

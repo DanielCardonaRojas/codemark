@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use codemark_core::storage::db::Database;
 
+use crate::claude_inbox::{self, ReplyVia};
 use crate::mcp::{self, Outbound};
 use crate::runtime::{self, DeliveryEvent};
 use crate::server::{AgentServer, Delivery};
@@ -43,43 +44,100 @@ pub fn channel_params(event: &DeliveryEvent) -> Value {
     })
 }
 
+/// The Claude Code session this adapter runs under, from the environment
+/// Claude Code gives its MCP servers: the session id (the registry's
+/// `sessionId`) and, with cross-session messaging, its inbox socket and token.
+#[derive(Debug, Clone, Default)]
+pub struct ClaudeEnv {
+    pub session_id: Option<String>,
+    pub socket: Option<PathBuf>,
+    pub token: Option<String>,
+}
+
+impl ClaudeEnv {
+    pub fn from_env() -> Self {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        Self {
+            // CLAUDE_SESSION_ID was never set; Claude Code exports this one.
+            session_id: var("CLAUDE_CODE_SESSION_ID").or_else(|| var("CLAUDE_SESSION_ID")),
+            socket: var("CLAUDE_CODE_MESSAGING_SOCKET").map(PathBuf::from),
+            token: var("CLAUDE_CODE_MESSAGING_TOKEN"),
+        }
+    }
+}
+
 /// Run the channel on stdio until Claude Code closes stdin.
+///
+/// With an inbox socket in the environment, replies are written to it (they
+/// arrive as messages from `@codemark`, and as this process is the session's
+/// own child they pass its inbound controls); otherwise they are pushed as
+/// channel events, with the Monitor-run watcher as the fallback.
 pub fn run(
     db_path: &Path,
     label: Option<String>,
     codemark_exe: Option<PathBuf>,
 ) -> codemark_core::error::Result<()> {
+    let env = ClaudeEnv::from_env();
     let db = Database::open(db_path)?;
-    let session = runtime::register_session(
+    let mut session = runtime::register_session(
         &db,
         KIND,
         Some(label.unwrap_or_else(|| "claude".into())),
-        std::env::var("CLAUDE_SESSION_ID").ok(),
+        env.session_id.clone(),
         true,
     )?;
+    if let Some(socket) = &env.socket {
+        db.update_agent_session_address(&session.id, Some(&socket.to_string_lossy()), None, None)?;
+        session.address = Some(socket.to_string_lossy().into_owned());
+    }
     drop(db);
-    tracing::info!(target: "codemark::agent", session = %session.id, db = %db_path.display(), "claude channel started");
+    let delivery =
+        if env.socket.is_some() { Delivery::ClaudeInbox } else { Delivery::ClaudeChannel };
+    tracing::info!(target: "codemark::agent", session = %session.id, claude = ?env.session_id, ?delivery, db = %db_path.display(), "claude channel started");
 
+    let via = ReplyVia {
+        exe: codemark_exe.clone().unwrap_or_else(|| PathBuf::from("codemark")),
+        db: db_path.to_path_buf(),
+    };
     let out = Outbound::new(std::io::stdout());
     let stop = Arc::new(AtomicBool::new(false));
     let watcher = {
-        let (out, stop, path, sid) =
-            (out.clone(), stop.clone(), db_path.to_path_buf(), session.id.clone());
+        let (out, stop, path, row) =
+            (out.clone(), stop.clone(), db_path.to_path_buf(), session.clone());
+        let env = env.clone();
         std::thread::spawn(move || {
-            let res = runtime::watch_loop(&path, &sid, runtime::WatchRole::Owner, stop, |events| {
-                for e in &events {
-                    out.notify("notifications/claude/channel", channel_params(e))
-                        .map_err(|e| codemark_core::error::Error::Operation(e.to_string()))?;
-                }
-                Ok(())
-            });
+            let res = runtime::watch_loop(
+                &path,
+                &row.id,
+                runtime::WatchRole::Owner,
+                stop,
+                |events| {
+                    for e in &events {
+                        if let Some(socket) = &env.socket {
+                            let text = claude_inbox::envelope(e, &row, &via);
+                            match claude_inbox::send(socket, env.token.as_deref(), &text) {
+                                Ok(()) => {
+                                    tracing::info!(target: "codemark::agent", delivery = %e.delivery_id, "reply written to own claude inbox");
+                                    continue;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(target: "codemark::agent", delivery = %e.delivery_id, error = %err, "own inbox send failed; using the channel");
+                                }
+                            }
+                        }
+                        out.notify("notifications/claude/channel", channel_params(e))
+                            .map_err(|e| codemark_core::error::Error::Operation(e.to_string()))?;
+                    }
+                    Ok(())
+                },
+            );
             if let Err(e) = res {
                 tracing::error!(target: "codemark::agent", error = %e, "channel watcher stopped");
             }
         })
     };
 
-    let server = AgentServer::new(db_path, session.clone(), codemark_exe, Delivery::ClaudeChannel)?;
+    let server = AgentServer::new(db_path, session.clone(), codemark_exe, delivery)?;
     let served = mcp::serve(std::io::stdin().lock(), &out, &server);
     stop.store(true, Ordering::Relaxed);
     let _ = watcher.join();

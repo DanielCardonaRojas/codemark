@@ -24,7 +24,7 @@ pub struct Routed {
     pub unmatched: Vec<String>,
 }
 
-const SESSION_COLS: &str = "id, kind, label, external_ref, pid, started_at, heartbeat_at, ended_at, watcher_heartbeat_at, push";
+const SESSION_COLS: &str = "id, kind, label, external_ref, pid, started_at, heartbeat_at, ended_at, watcher_heartbeat_at, push, address";
 const DELIVERY_COLS: &str = "id, comment_id, thread_id, session_id, status, created_at, \
      delivered_at, answered_at, answer_comment_id, error";
 
@@ -40,6 +40,7 @@ fn session_from_row(row: &Row<'_>) -> rusqlite::Result<AgentSession> {
         ended_at: row.get(7)?,
         watcher_heartbeat_at: row.get(8)?,
         push: row.get(9)?,
+        address: row.get(10)?,
     })
 }
 
@@ -67,7 +68,7 @@ impl Database {
     pub fn insert_agent_session(&self, s: &AgentSession) -> Result<()> {
         self.conn().execute(
             &format!(
-                "INSERT INTO agent_sessions ({SESSION_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
+                "INSERT INTO agent_sessions ({SESSION_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"
             ),
             params![
                 s.id,
@@ -79,7 +80,8 @@ impl Database {
                 s.heartbeat_at,
                 s.ended_at,
                 s.watcher_heartbeat_at,
-                s.push
+                s.push,
+                s.address
             ],
         )?;
         tracing::debug!(target: "codemark::agent", id = %s.id, kind = %s.kind, "session registered");
@@ -106,6 +108,49 @@ impl Database {
             params![id, active.then(now_rfc3339)],
         )?;
         Ok(())
+    }
+
+    /// Record where `id` can be messaged directly (`None` clears it), and
+    /// refresh its label, pid and heartbeat: a Claude Code session seen in its
+    /// registry is live by that sighting, with no adapter process beating.
+    pub fn update_agent_session_address(
+        &self,
+        id: &str,
+        address: Option<&str>,
+        label: Option<&str>,
+        pid: Option<i64>,
+    ) -> Result<()> {
+        self.conn().execute(
+            "UPDATE agent_sessions
+                SET address = ?2,
+                    label = COALESCE(?3, label),
+                    pid = COALESCE(?4, pid),
+                    heartbeat_at = ?5,
+                    ended_at = NULL
+              WHERE id = ?1",
+            params![id, address, label, pid, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// The newest session of `kind` whose agent-side id is `external_ref`.
+    pub fn agent_session_by_external_ref(
+        &self,
+        kind: &str,
+        external_ref: &str,
+    ) -> Result<Option<AgentSession>> {
+        Ok(self
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT {SESSION_COLS} FROM agent_sessions
+                      WHERE kind = ?1 AND external_ref = ?2
+                      ORDER BY started_at DESC LIMIT 1"
+                ),
+                params![kind, external_ref],
+                session_from_row,
+            )
+            .optional()?)
     }
 
     pub fn end_agent_session(&self, id: &str) -> Result<()> {

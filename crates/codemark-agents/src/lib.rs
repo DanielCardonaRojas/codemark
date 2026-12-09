@@ -13,10 +13,16 @@
 //! - [`claude`]: the Claude Code channel: the server plus a `claude/channel`
 //!   push of each reply as `notifications/claude/channel`.
 //!
+//! - [`claude_inbox`]: Claude Code's cross-session inbox socket as a
+//!   transport: find the repo's running sessions in Claude Code's registry,
+//!   mirror them as agent sessions, and write queued replies to their inbox.
+//!   The TUI links this crate for it, and dispatches in-process.
+//!
 //! Adapters in other languages (the pi extension) wrap the CLI's
 //! `codemark agent watch`, which streams [`runtime::DeliveryEvent`]s.
 
 pub mod claude;
+pub mod claude_inbox;
 pub mod mcp;
 pub mod runtime;
 pub mod server;

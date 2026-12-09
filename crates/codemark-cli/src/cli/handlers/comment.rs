@@ -112,7 +112,11 @@ async fn handle_add(cli: &Cli, mode: &OutputMode, args: &CommentAddArgs) -> Resu
             db.bind_agent_thread(&comment.id, &session.id)?;
         }
         // A person: an @mention hands the new thread to that agent.
-        None => report_routing(&db.insert_comment_routed(&comment, &comment.id)?),
+        None => {
+            sync_claude_sessions(db);
+            report_routing(&db.insert_comment_routed(&comment, &comment.id)?);
+            dispatch_to_inboxes(db);
+        }
     }
     tracing::debug!(target: "codemark::comments", id = %comment.id, anchored = comment.is_anchored(), "comment added");
 
@@ -142,7 +146,9 @@ async fn handle_reply(cli: &Cli, mode: &OutputMode, args: &CommentReplyArgs) -> 
         // and any agent it @mentions.
         None => {
             let root = reply.parent_id.clone().unwrap_or_default();
+            sync_claude_sessions(db);
             report_routing(&db.insert_comment_routed(&reply, &root)?);
+            dispatch_to_inboxes(db);
         }
     }
     let view = CommentView::fresh(&reply);
@@ -294,6 +300,35 @@ fn report_routing(routed: &codemark_core::storage::agent_repo::Routed) {
     }
     for name in &routed.unmatched {
         eprintln!("codemark: no running agent answers to @{name}");
+    }
+}
+
+/// Mirror the repo's running Claude Code sessions before routing, so an
+/// `@name` can reach one. Best effort: Claude Code's files are not ours.
+fn sync_claude_sessions(db: &Database) {
+    let root = Workspace::project_root(db);
+    let found = codemark_agents::claude_inbox::sessions_for_repo(
+        codemark_agents::claude_inbox::list_sessions(),
+        &root,
+    );
+    if let Err(e) = codemark_agents::claude_inbox::sync(db, &found) {
+        tracing::warn!(target: "codemark::agent", error = %e, "claude session sync failed");
+    }
+}
+
+/// Write what was just queued for a Claude Code session to its inbox.
+fn dispatch_to_inboxes(db: &Database) {
+    let via = codemark_agents::claude_inbox::ReplyVia::current(db.path());
+    match codemark_agents::claude_inbox::dispatch(db, &via) {
+        Ok(sent) => {
+            for d in sent {
+                match d.error {
+                    None => eprintln!("codemark: written to {}'s inbox", d.session),
+                    Some(e) => eprintln!("codemark: could not reach {}: {e}", d.session),
+                }
+            }
+        }
+        Err(e) => tracing::warn!(target: "codemark::agent", error = %e, "inbox dispatch failed"),
     }
 }
 

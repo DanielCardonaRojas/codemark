@@ -52,6 +52,11 @@ pub struct AgentSession {
     /// plain MCP client calling `codemark_inbox`.
     #[serde(default = "default_push")]
     pub push: bool,
+    /// Where the session can be messaged directly: for Claude Code, its
+    /// cross-session inbox socket. A session with an address gets replies
+    /// written to that socket by whichever codemark process dispatches them.
+    #[serde(default)]
+    pub address: Option<String>,
 }
 
 fn default_push() -> bool {
@@ -75,6 +80,7 @@ impl AgentSession {
             heartbeat_at: now,
             ended_at: None,
             watcher_heartbeat_at: None,
+            address: None,
         }
     }
 

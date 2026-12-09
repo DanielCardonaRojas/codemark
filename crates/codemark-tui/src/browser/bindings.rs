@@ -16,6 +16,9 @@ impl BrowserLayout {
         if self.branch_picker.is_some() {
             return Self::branch_picker_bindings().to_vec();
         }
+        if self.agent_picker.is_some() {
+            return Self::agent_picker_bindings().to_vec();
+        }
         // A modal dialog only accepts button navigation/activation.
         if self.has_active_dialog() {
             return vec![("←/→", "Select button"), ("Enter", "Activate"), ("Esc", "Cancel")];
@@ -198,6 +201,12 @@ impl BrowserLayout {
     fn get_context_bindings(&self) -> Vec<KeyBinding> {
         if self.branch_picker.is_some() {
             return Self::branch_picker_bindings()
+                .into_iter()
+                .map(|(k, d)| KeyBinding::new(k, d))
+                .collect();
+        }
+        if self.agent_picker.is_some() {
+            return Self::agent_picker_bindings()
                 .into_iter()
                 .map(|(k, d)| KeyBinding::new(k, d))
                 .collect();

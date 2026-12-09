@@ -531,8 +531,11 @@ name = "codemark-agents"
 version = "0.8.0"
 dependencies = [
  "codemark-core",
+ "libc",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tracing",
  "uuid",
 ]
@@ -622,6 +625,7 @@ version = "0.9.5"
 dependencies = [
  "anyhow",
  "chrono",
+ "codemark-agents",
  "codemark-core",
  "copypasta",
  "crossterm 0.28.1",

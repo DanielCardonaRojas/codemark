@@ -8,6 +8,9 @@
 //!   `claude/channel` and pushes replies (see [`crate::claude`]), and the
 //!   instructions have Claude run `codemark agent watch` under its Monitor
 //!   tool, since channels can be inactive and drop pushes silently.
+//! - [`Delivery::ClaudeInbox`]: Claude Code with cross-session messaging
+//!   (v2.1.224+). Replies are written to the session's inbox socket and
+//!   arrive as messages from `@codemark`; no channel or Monitor is needed.
 //! - [`Delivery::Pull`]: any other MCP client (Codex, Gemini CLI, Cursor…).
 //!   Nothing is pushed: the agent calls `codemark_inbox`, and the TUI says
 //!   "waiting for its next turn" until it does.
@@ -30,6 +33,8 @@ use crate::runtime;
 pub enum Delivery {
     /// Pushed over Claude Code's channel, or streamed by a Monitor watcher.
     ClaudeChannel,
+    /// Written to Claude Code's cross-session inbox socket.
+    ClaudeInbox,
     /// Fetched by the agent with `codemark_inbox`.
     Pull,
 }
@@ -69,6 +74,11 @@ meanwhile are delivered on restart. Do this even if replies also arrive as \
 so you never get a reply twice. If you cannot start a Monitor, call codemark_inbox \
 whenever the user mentions a reply."
         ),
+        Delivery::ClaudeInbox => "Receiving replies: they arrive on their own as messages from \
+another session named @codemark (\"Message from @codemark\"), each with the thread_id and the \
+command that answers it. You don't need to start a Monitor or poll; call codemark_inbox only if \
+the user says a reply went missing."
+            .to_string(),
         Delivery::Pull => format!(
             "Receiving replies: replies are not pushed to you. Call codemark_inbox when you \
 start working in this repository, and again whenever the user mentions a codemark comment, \
@@ -170,7 +180,10 @@ impl AgentServer {
 impl Handler for AgentServer {
     fn capabilities(&self) -> Value {
         match self.delivery {
-            Delivery::ClaudeChannel => json!({"experimental": {"claude/channel": {}}, "tools": {}}),
+            // The inbox session keeps the channel as its fallback push.
+            Delivery::ClaudeChannel | Delivery::ClaudeInbox => {
+                json!({"experimental": {"claude/channel": {}}, "tools": {}})
+            }
             Delivery::Pull => json!({"tools": {}}),
         }
     }

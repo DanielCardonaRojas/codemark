@@ -48,6 +48,8 @@ const MIGRATION_029: &str = include_str!("../../../../migrations/V29__add_agent_
 const MIGRATION_030: &str =
     include_str!("../../../../migrations/V30__add_agent_session_watcher.sql");
 const MIGRATION_031: &str = include_str!("../../../../migrations/V31__add_agent_session_push.sql");
+const MIGRATION_032: &str =
+    include_str!("../../../../migrations/V32__add_agent_session_address.sql");
 
 /// Whether `schema.table` has a column named `column`. Used to read packs and
 /// databases written by older versions, which lack columns added since.
@@ -92,7 +94,7 @@ const CONTENT_TABLES: &[&str] = &[
 
 impl Database {
     /// Current schema version supported by this crate.
-    pub const CURRENT_VERSION: i64 = 31;
+    pub const CURRENT_VERSION: i64 = 32;
 
     /// Open the database at the given path, run migrations.
     /// Returns an error if the parent directory does not exist.
@@ -204,6 +206,7 @@ impl Database {
             (29, MIGRATION_029),
             (30, MIGRATION_030),
             (31, MIGRATION_031),
+            (32, MIGRATION_032),
         ];
 
         for (version, sql) in migrations {
@@ -237,7 +240,7 @@ impl Database {
                         [],
                     );
                     res?;
-                } else if version == 28 || version == 30 || version == 31 {
+                } else if version == 28 || version == 30 || version == 31 || version == 32 {
                     // Pure `ADD COLUMN` migrations, replayed idempotently: a
                     // database rewound to an older `user_version` (old packs,
                     // migration tests) may already hold these columns.

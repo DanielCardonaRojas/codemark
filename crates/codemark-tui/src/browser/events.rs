@@ -439,6 +439,22 @@ impl BrowserLayout {
     /// "offline" and "no answer yet" appear without a write. Returns whether
     /// anything was reloaded.
     fn poll_agent_bridge(&mut self) -> bool {
+        // Every 5 s: mirror the repo's Claude Code sessions (so they read as
+        // live and @mentions reach them) and write any reply still queued for
+        // one to its inbox. Reads a few small files; writes only heartbeats.
+        if self.tick_count.is_multiple_of(20) {
+            let db = self.workspace.db_for(self.right_pane.active_repo_root.as_deref());
+            let root = codemark_core::storage::Workspace::project_root(db);
+            match codemark_agents::claude_inbox::sync_and_dispatch(db, &root) {
+                Ok(sent) if !sent.is_empty() => {
+                    tracing::debug!(target: "codemark::agent", n = sent.len(), "queued replies written to claude inboxes");
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::debug!(target: "codemark::agent", error = %e, "claude inbox tick failed")
+                }
+            }
+        }
         if self.right_pane.current_step_bookmark_id().is_none() {
             return false;
         }
@@ -1703,6 +1719,16 @@ impl BrowserLayout {
                     && self.should_handle_keybindings()
                     && self.comment_thread_focused()
                     && self.open_reply_draft() =>
+            {
+                return Some(true);
+            }
+            // `a` on a thread in the code preview sends it to a running agent
+            // session (Claude Code through its inbox, or any agent session).
+            ratatui::crossterm::event::KeyCode::Char('a')
+                if key.modifiers.is_empty()
+                    && self.should_handle_keybindings()
+                    && self.comment_thread_focused()
+                    && self.open_agent_picker() =>
             {
                 return Some(true);
             }
