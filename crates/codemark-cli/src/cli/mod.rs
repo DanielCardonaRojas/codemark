@@ -1318,9 +1318,6 @@ pub enum AgentCommand {
     /// Print and claim the replies waiting for a session, then exit
     Inbox(AgentInboxArgs),
 
-    /// Run an agent's channel adapter on stdio (spawned by the agent)
-    Channel(AgentChannelArgs),
-
     /// Run the codemark MCP server for any MCP client (Codex, Gemini CLI, ...)
     /// on stdio. Replies are not pushed: the agent fetches them with
     /// codemark_inbox
@@ -1374,19 +1371,12 @@ pub struct AgentRegisterArgs {
 pub struct AgentWatchArgs {
     #[command(flatten)]
     pub db: DbFormatArgs,
-    /// Session to watch; omit to register a new one (printed first)
-    #[arg(long)]
-    pub session: Option<String>,
-    /// Kind for a newly registered session
+    /// Kind for the session
     #[arg(long, default_value = "pull")]
     pub kind: String,
-    /// Label for a newly registered session
+    /// Label for the session (shown in the TUI, and its @name)
     #[arg(long)]
     pub label: Option<String>,
-    /// One plain line per reply instead of JSON (for line-oriented consumers
-    /// such as Claude Code's Monitor tool)
-    #[arg(long)]
-    pub oneline: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -1396,23 +1386,6 @@ pub struct AgentInboxArgs {
     /// Session whose replies to fetch
     #[arg(long)]
     pub session: String,
-}
-
-#[derive(Debug, clap::Args)]
-pub struct AgentChannelArgs {
-    #[command(flatten)]
-    pub db: DbFormatArgs,
-    /// Which agent: claude
-    #[arg(value_enum)]
-    pub agent: ChannelAgent,
-    /// Name shown in the TUI
-    #[arg(long)]
-    pub label: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
-pub enum ChannelAgent {
-    Claude,
 }
 
 #[derive(Debug, clap::Args)]
@@ -1439,12 +1412,12 @@ pub struct AgentSetupArgs {
 /// Agents `codemark agent setup` can configure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum SetupAgent {
-    /// Claude Code: the channel server in the repo's .mcp.json
-    Claude,
     /// Codex CLI: an MCP server in ~/.codex/config.toml ($CODEX_HOME)
     Codex,
     /// Gemini CLI: an MCP server in the repo's .gemini/settings.json
     Gemini,
+    /// opencode: an MCP server in the repo's opencode.json
+    Opencode,
 }
 
 #[derive(Debug, clap::Args)]

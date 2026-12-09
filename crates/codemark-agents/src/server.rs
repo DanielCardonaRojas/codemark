@@ -2,18 +2,16 @@
 //! learns about replies.
 //!
 //! Every agent gets the same tools (`codemark_comment`, `codemark_reply`,
-//! `codemark_bind_thread`, `codemark_inbox`). What differs is delivery:
+//! `codemark_bind_thread`, `codemark_inbox`). How replies reach it depends on
+//! the session:
 //!
-//! - [`Delivery::ClaudeChannel`]: Claude Code. The server declares
-//!   `claude/channel` and pushes replies (see [`crate::claude`]), and the
-//!   instructions have Claude run `codemark agent watch` under its Monitor
-//!   tool, since channels can be inactive and drop pushes silently.
-//! - [`Delivery::ClaudeInbox`]: Claude Code with cross-session messaging
-//!   (v2.1.224+). Replies are written to the session's inbox socket and
-//!   arrive as messages from `@codemark`; no channel or Monitor is needed.
-//! - [`Delivery::Pull`]: any other MCP client (Codex, Gemini CLI, Cursor…).
-//!   Nothing is pushed: the agent calls `codemark_inbox`, and the TUI says
-//!   "waiting for its next turn" until it does.
+//! - Claude Code (v2.1.224+): the server joins the session's row (keyed by
+//!   `CLAUDE_CODE_SESSION_ID`, shared with registry discovery) and records
+//!   its inbox socket. Replies are written to that inbox by whichever codemark
+//!   process dispatches them, and arrive as messages from `@codemark`.
+//! - Any other MCP client (Codex, Gemini CLI, opencode, Cursor…): nothing is
+//!   pushed. The agent calls `codemark_inbox`, and the TUI says "waiting for
+//!   its next turn" until it does.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,31 +23,13 @@ use codemark_core::engine::agent::AgentSession;
 use codemark_core::error::{Error, Result};
 use codemark_core::storage::db::Database;
 
+use crate::claude_inbox::{self, ClaudeEnv};
 use crate::mcp::{self, Handler, Outbound, arg_str};
 use crate::runtime;
 
-/// How replies reach the agent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Delivery {
-    /// Pushed over Claude Code's channel, or streamed by a Monitor watcher.
-    ClaudeChannel,
-    /// Written to Claude Code's cross-session inbox socket.
-    ClaudeInbox,
-    /// Fetched by the agent with `codemark_inbox`.
-    Pull,
-}
-
-/// The shell command that streams `session_id`'s replies one per line, for
-/// tools such as Claude Code's Monitor. Paths are single-quoted for the shell.
-pub fn watch_command(exe: Option<&Path>, db_path: &Path, session_id: &str) -> String {
-    let quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', r"'\''"));
-    let exe = exe.map(quote).unwrap_or_else(|| "codemark".into());
-    format!("{exe} agent watch --session {session_id} --oneline --db {}", quote(db_path))
-}
-
 const ANSWERING: &str = "Each one is a person answering a comment you left on bookmarked \
 code, or a comment that @mentions you by name. Read the code at that location if you need to, then answer with the codemark_reply \
-tool, passing the thread_id and, when the reply carries one, its delivery_id. Keep answers short, like a code-review reply. If you change \
+tool, passing the thread_id and its delivery_id. Keep answers short, like a code-review reply. If you change \
 code because of a reply, say so in your answer.";
 
 fn starting_threads(session_id: &str) -> String {
@@ -61,32 +41,19 @@ existing thread (say, one the user started for you)."
     )
 }
 
-fn instructions(delivery: Delivery, session: &AgentSession, watch: &str) -> String {
-    let receiving = match delivery {
-        Delivery::ClaudeChannel => format!(
-            "Receiving replies: as soon as the session starts, before anything else, start a \
-background Monitor (timeout_ms 1800000, description \"codemark replies\") running \
-exactly:\n  {watch}\n\
-Each line it prints is one comment for you (`codemark reply thread_id=... | author: text`, or `codemark mention ...` when the user @mentioned you). \
-When the monitor expires, start it again with the same command: replies that arrived \
-meanwhile are delivered on restart. Do this even if replies also arrive as \
-<channel source=\"codemark\"> events: while the monitor runs, the channel stays quiet, \
-so you never get a reply twice. If you cannot start a Monitor, call codemark_inbox \
-whenever the user mentions a reply."
-        ),
-        Delivery::ClaudeInbox => "Receiving replies: they arrive on their own as messages from \
-another session named @codemark (\"Message from @codemark\"), each with the thread_id and the \
-command that answers it. You don't need to start a Monitor or poll; call codemark_inbox only if \
-the user says a reply went missing."
-            .to_string(),
-        Delivery::Pull => format!(
+fn instructions(session: &AgentSession) -> String {
+    let receiving = if session.address.is_some() {
+        "Receiving replies: they arrive on their own as messages from another session named \
+@codemark (\"Message from @codemark\"), each with the thread_id and delivery_id. You don't \
+need to poll; call codemark_inbox only if the user says a reply went missing."
+            .to_string()
+    } else {
+        format!(
             "Receiving replies: replies are not pushed to you. Call codemark_inbox when you \
 start working in this repository, and again whenever the user mentions a codemark comment, \
-thread or reply; until you do, the user sees \"waiting for {name}'s next turn\". If you can \
-run a long-lived background command whose output lines are shown to you as they arrive, you \
-may run this instead, and restart it if it stops; each line is one reply:\n  {watch}",
+thread or reply; until you do, the user sees \"waiting for {name}'s next turn\".",
             name = session.display_name()
-        ),
+        )
     };
     format!(
         "Codemark delivers replies to code comments you wrote in this session. {ANSWERING}\n\n\
@@ -103,7 +70,6 @@ pub struct AgentServer {
     /// The codemark binary, for `codemark_comment` (anchoring lives in the
     /// CLI). `None` disables the tool.
     codemark_exe: Option<PathBuf>,
-    delivery: Delivery,
 }
 
 impl AgentServer {
@@ -111,14 +77,12 @@ impl AgentServer {
         db_path: &Path,
         session: AgentSession,
         codemark_exe: Option<PathBuf>,
-        delivery: Delivery,
     ) -> Result<Self> {
         Ok(Self {
             db: Database::open(db_path)?,
             db_path: db_path.to_path_buf(),
             session,
             codemark_exe,
-            delivery,
         })
     }
 
@@ -151,7 +115,14 @@ impl AgentServer {
         }
         let parts: Vec<String> = events
             .iter()
-            .map(|e| format!("[thread_id={}]\n{}", e.thread_id, runtime::describe_event(e)))
+            .map(|e| {
+                format!(
+                    "[thread_id={} delivery_id={}]\n{}",
+                    e.thread_id,
+                    e.delivery_id,
+                    runtime::describe_event(e)
+                )
+            })
             .collect();
         Ok(parts.join("\n\n---\n\n"))
     }
@@ -181,18 +152,11 @@ impl AgentServer {
 
 impl Handler for AgentServer {
     fn capabilities(&self) -> Value {
-        match self.delivery {
-            // The inbox session keeps the channel as its fallback push.
-            Delivery::ClaudeChannel | Delivery::ClaudeInbox => {
-                json!({"experimental": {"claude/channel": {}}, "tools": {}})
-            }
-            Delivery::Pull => json!({"tools": {}}),
-        }
+        json!({"tools": {}})
     }
 
     fn instructions(&self) -> Option<String> {
-        let watch = watch_command(self.codemark_exe.as_deref(), &self.db_path, &self.session.id);
-        Some(instructions(self.delivery, &self.session, &watch))
+        Some(instructions(&self.session))
     }
 
     fn server_name(&self) -> &str {
@@ -203,7 +167,7 @@ impl Handler for AgentServer {
         let mut tools = vec![
             json!({
                 "name": "codemark_reply",
-                "description": "Answer a codemark comment thread, using the thread_id of a reply you received (from codemark_inbox, a watcher line or a channel event).",
+                "description": "Answer a codemark comment thread, using the thread_id and delivery_id of a reply you received (from codemark_inbox or a message from @codemark).",
                 "inputSchema": {"type": "object", "properties": {
                     "thread_id": {"type": "string", "description": "Thread (root comment) id"},
                     "body": {"type": "string", "description": "Markdown answer"},
@@ -238,7 +202,7 @@ impl Handler for AgentServer {
     }
 
     fn call_tool(&self, name: &str, args: &Value) -> std::result::Result<String, String> {
-        tracing::debug!(target: "codemark::agent", tool = name, delivery = ?self.delivery, "tool call");
+        tracing::debug!(target: "codemark::agent", tool = name, session = %self.session.id, "tool call");
         match name {
             "codemark_reply" => self.reply(args),
             "codemark_bind_thread" => self.bind(args),
@@ -249,9 +213,11 @@ impl Handler for AgentServer {
     }
 }
 
-/// Run a pull-only MCP server for an agent of `kind` on stdio until the
-/// client closes stdin. The session stays live while the server runs, and
-/// ends with it.
+/// Run the MCP server for an agent of `kind` on stdio until the client
+/// closes stdin. The session stays live while the server runs, and ends with
+/// it. Under Claude Code the session is the Claude session's own row (shared
+/// with registry discovery), with its inbox socket, so replies are pushed
+/// there; anywhere else the agent pulls them with `codemark_inbox`.
 pub fn run_pull(
     db_path: &Path,
     kind: &str,
@@ -259,9 +225,23 @@ pub fn run_pull(
     codemark_exe: Option<PathBuf>,
 ) -> Result<()> {
     let db = Database::open(db_path)?;
-    let session = runtime::register_session(&db, kind, label, None, false)?;
+    let claude = ClaudeEnv::from_env();
+    let session = match &claude.session_id {
+        Some(id) => {
+            let mut fresh = AgentSession::new(claude_inbox::KIND, label.or(Some("claude".into())));
+            fresh.external_ref = Some(id.clone());
+            let mut row = db.get_or_insert_agent_session_by_external_ref(&fresh)?;
+            let socket = claude.socket.as_ref().map(|s| s.to_string_lossy().into_owned());
+            db.update_agent_session_address(&row.id, socket.as_deref(), None, None)?;
+            row.push = socket.is_some();
+            row.address = socket;
+            row.ended_at = None;
+            row
+        }
+        None => runtime::register_session(&db, kind, label, None, false)?,
+    };
     drop(db);
-    tracing::info!(target: "codemark::agent", session = %session.id, kind, db = %db_path.display(), "mcp server started");
+    tracing::info!(target: "codemark::agent", session = %session.id, kind = %session.kind, inbox = session.address.is_some(), db = %db_path.display(), "mcp server started");
 
     let stop = Arc::new(AtomicBool::new(false));
     let heartbeat = {
@@ -269,12 +249,16 @@ pub fn run_pull(
         std::thread::spawn(move || heartbeat_loop(&path, &sid, &stop))
     };
 
-    let server = AgentServer::new(db_path, session, codemark_exe, Delivery::Pull)?;
+    let server = AgentServer::new(db_path, session, codemark_exe)?;
     let out = Outbound::new(std::io::stdout());
     let served = mcp::serve(std::io::stdin().lock(), &out, &server);
     stop.store(true, Ordering::Relaxed);
     let _ = heartbeat.join();
-    server.db.end_agent_session(&server.session.id)?;
+    // A Claude session outlives its MCP server (it can be restarted);
+    // registry discovery ends that row when the Claude session itself goes.
+    if server.session.address.is_none() {
+        server.db.end_agent_session(&server.session.id)?;
+    }
     tracing::info!(target: "codemark::agent", session = %server.session.id, "mcp server stopped");
     served.map_err(|e| Error::Operation(e.to_string()))
 }
@@ -306,59 +290,47 @@ mod tests {
     use crate::runtime::tests::seeded;
     use codemark_core::engine::bookmark::BookmarkComment;
 
-    fn server(delivery: Delivery, exe: Option<&str>) -> (AgentServer, AgentSession) {
+    fn server(exe: Option<&str>) -> (AgentServer, AgentSession) {
         let (db, session, _) = seeded();
         let s = AgentServer {
             db,
             db_path: PathBuf::from("/repo it/.codemark/codemark.db"),
             session: session.clone(),
             codemark_exe: exe.map(PathBuf::from),
-            delivery,
         };
         (s, session)
     }
 
     #[test]
-    fn claude_instructions_name_the_monitor_command() {
-        let (s, session) = server(Delivery::ClaudeChannel, Some("/bin/codemark"));
-        let text = s.instructions().unwrap();
-        let cmd = format!(
-            "'/bin/codemark' agent watch --session {} --oneline --db '/repo it/.codemark/codemark.db'",
-            session.id
-        );
-        assert!(text.contains(&cmd), "{text}");
-        assert!(text.contains("Monitor"), "{text}");
-    }
-
-    #[test]
-    fn only_the_claude_server_declares_the_channel() {
-        let (claude, _) = server(Delivery::ClaudeChannel, None);
-        assert!(claude.capabilities()["experimental"]["claude/channel"].is_object());
-        let (pull, _) = server(Delivery::Pull, None);
-        assert!(pull.capabilities().get("experimental").is_none());
-        assert!(pull.capabilities()["tools"].is_object());
-    }
-
-    #[test]
-    fn pull_instructions_point_at_the_inbox_not_a_monitor() {
-        let (s, _) = server(Delivery::Pull, Some("/bin/codemark"));
+    fn pull_instructions_point_at_the_inbox() {
+        let (mut s, _) = server(Some("/bin/codemark"));
+        s.session.address = None;
         let text = s.instructions().unwrap();
         assert!(text.contains("codemark_inbox"), "{text}");
         assert!(text.contains("not pushed"), "{text}");
-        assert!(!text.contains("Monitor"), "{text}");
+        assert!(s.capabilities().get("experimental").is_none());
+    }
+
+    #[test]
+    fn an_inbox_session_is_told_replies_arrive_on_their_own() {
+        let (mut s, _) = server(None);
+        s.session.address = Some("/tmp/cc-socks/1.sock".into());
+        let text = s.instructions().unwrap();
+        assert!(text.contains("Message from @codemark"), "{text}");
+        assert!(!text.contains("not pushed"), "{text}");
     }
 
     #[test]
     fn comment_tool_needs_the_binary() {
-        let (s, _) = server(Delivery::Pull, None);
+        let (s, _) = server(None);
         assert!(s.tools().iter().all(|t| t["name"] != "codemark_comment"));
-        let (s, _) = server(Delivery::Pull, Some("/bin/codemark"));
+        let (s, _) = server(Some("/bin/codemark"));
         assert!(s.tools().iter().any(|t| t["name"] == "codemark_comment"));
     }
 
     #[test]
     fn inbox_claims_a_reply_and_reply_answers_it() {
-        let (s, session) = server(Delivery::Pull, None);
+        let (s, session) = server(None);
         let root = s.db.list_comments_for_bookmark("bm-1").unwrap().remove(0);
         let reply = BookmarkComment {
             parent_id: Some(root.id.clone()),
@@ -367,7 +339,7 @@ mod tests {
         s.db.insert_reply_with_delivery(&reply, &root.id).unwrap();
 
         let text = s.call_tool("codemark_inbox", &json!({})).unwrap();
-        assert!(text.contains(&format!("[thread_id={}]", root.id)), "{text}");
+        assert!(text.contains(&format!("[thread_id={} delivery_id=", root.id)), "{text}");
         assert!(text.contains("Why not the lexer?"), "{text}");
 
         s.call_tool("codemark_reply", &json!({"thread_id": root.id, "body": "It can't see EOF."}))

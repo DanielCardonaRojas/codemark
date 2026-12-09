@@ -1,11 +1,11 @@
 //! `codemark agent`: live agent sessions that answer comment replies.
 //!
-//! The bus is the repo database (see `codemark_core::engine::agent`). These
-//! commands are the shared core adapters wrap: `watch` streams replies as
-//! JSON lines, `inbox` hands them over once, `channel claude` is the Claude
-//! Code adapter itself, and `mcp <kind>` serves the same tools to any other
-//! MCP client, which pulls its replies. Experimental while Claude channels are
-//! a preview.
+//! The bus is the repo database (see `codemark_core::engine::agent`). Claude
+//! Code sessions are found through their cross-session inbox and need no
+//! setup (`sessions`, `send`, `dispatch`). For other agents: `watch` streams
+//! replies as JSON lines (the pi extension wraps it), `inbox` hands them over
+//! once, and `mcp <kind>` serves the codemark tools to any MCP client, which
+//! pulls its replies.
 
 use std::io::Write;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use crate::cli::output::{OutputMode, write_json_success};
 use crate::cli::*;
-use codemark_agents::{claude, claude_inbox, runtime, server};
+use codemark_agents::{claude_inbox, runtime, server};
 use codemark_core::engine::agent::AgentSession;
 use codemark_core::error::{Error, Result};
 use codemark_core::storage::Workspace;
@@ -30,7 +30,6 @@ pub async fn handle_agent(cli: &Cli, mode: &OutputMode, args: &AgentArgs) -> Res
         AgentCommand::Register(a) => register(cli, a),
         AgentCommand::Watch(a) => watch(cli, a),
         AgentCommand::Inbox(a) => inbox(cli, a),
-        AgentCommand::Channel(a) => channel(cli, a),
         AgentCommand::Mcp(a) => mcp(cli, a),
         AgentCommand::Setup(a) => setup(cli, a),
     }
@@ -179,72 +178,30 @@ fn register(cli: &Cli, args: &AgentRegisterArgs) -> Result<()> {
     Ok(())
 }
 
-/// Stream replies for a session as JSON lines until stdout closes. With no
-/// `--session`, registers one and prints `{"type":"session",...}` first.
+/// Register a session and stream its replies as JSON lines until stdout
+/// closes: `{"type":"session",...}` first, then one event per line. The
+/// agent wrapping this process (the pi extension) gets them as they arrive;
+/// the session ends with it.
 fn watch(cli: &Cli, args: &AgentWatchArgs) -> Result<()> {
     let db = open_db(cli)?;
-    // Attaching to an existing session (e.g. Claude Code's Monitor watching
-    // its channel session) makes this a watcher: the session's own adapter
-    // yields to it, and the session outlives it. Without --session this
-    // process registers, owns and ends the session.
-    let (session, role) = match &args.session {
-        Some(id) => (
-            db.get_agent_session(id)?
-                .ok_or_else(|| Error::Input(format!("no agent session {id}")))?,
-            runtime::WatchRole::Watcher,
-        ),
-        None => (
-            // This process streams the replies: the agent wrapping it (the pi
-            // extension) gets them as they arrive.
-            runtime::register_session(&db, &args.kind, args.label.clone(), None, true)?,
-            runtime::WatchRole::Owner,
-        ),
-    };
+    let session = runtime::register_session(&db, &args.kind, args.label.clone(), None, true)?;
     let path = db.path().to_path_buf();
-
-    let mut out = std::io::stdout().lock();
-    let emit = |out: &mut std::io::StdoutLock, e: &runtime::DeliveryEvent| -> Result<()> {
-        let line = if args.oneline {
-            runtime::format_oneline(e)
-        } else {
-            serde_json::to_string(e).map_err(|e| Error::Operation(e.to_string()))?
-        };
-        // A closed stdout means the consumer went away: stop watching.
-        writeln!(out, "{line}").and_then(|_| out.flush())?;
-        Ok(())
-    };
-
-    // One-line mode feeds notifications (every stdout line wakes the agent),
-    // so the session greeting goes to stderr there.
-    let hello = serde_json::json!({"type": "session", "session": &session});
-    if args.oneline {
-        eprintln!("{hello}");
-    } else {
-        writeln!(out, "{hello}")?;
-        out.flush()?;
-    }
-
-    // A watcher (re)starting re-sends replies still waiting on the session,
-    // including ones pushed while no watcher ran, which a channel may have
-    // dropped.
-    if role == runtime::WatchRole::Watcher {
-        db.set_agent_session_watcher(&session.id, true)?;
-        for e in runtime::open_events(&db, &session.id)? {
-            emit(&mut out, &e)?;
-        }
-    }
     drop(db);
 
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{}", serde_json::json!({"type": "session", "session": &session}))?;
+    out.flush()?;
+
     let stop = Arc::new(AtomicBool::new(false));
-    let res = runtime::watch_loop(&path, &session.id, role, stop, |events| {
+    let res = runtime::watch_loop(&path, &session.id, stop, |events| {
         for e in &events {
-            emit(&mut out, e)?;
+            let line = serde_json::to_string(e).map_err(|e| Error::Operation(e.to_string()))?;
+            // A closed stdout means the consumer went away: stop watching.
+            writeln!(out, "{line}").and_then(|_| out.flush())?;
         }
         Ok(())
     });
-    if role == runtime::WatchRole::Owner
-        && let Ok(db) = codemark_core::storage::db::Database::open(&path)
-    {
+    if let Ok(db) = codemark_core::storage::db::Database::open(&path) {
         let _ = db.end_agent_session(&session.id);
     }
     res
@@ -259,15 +216,6 @@ fn inbox(cli: &Cli, args: &AgentInboxArgs) -> Result<()> {
     let events = runtime::claim_pending(&db, &args.session)?;
     write_json_success(&events)?;
     Ok(())
-}
-
-fn channel(cli: &Cli, args: &AgentChannelArgs) -> Result<()> {
-    let path = runtime::current_db_path(cli.db.first().map(|p| p.as_path()))?;
-    match args.agent {
-        ChannelAgent::Claude => {
-            claude::run(&path, args.label.clone(), std::env::current_exe().ok())
-        }
-    }
 }
 
 fn mcp(cli: &Cli, args: &AgentMcpArgs) -> Result<()> {
@@ -311,7 +259,13 @@ fn config_root(cli: &Cli) -> Result<std::path::PathBuf> {
 
 /// Set `mcpServers.codemark` to `entry` in the JSON file at `path`, keeping
 /// everything else in it.
-fn write_mcp_json(path: &std::path::Path, entry: serde_json::Value) -> Result<()> {
+/// Set `<servers_key>.codemark` to `entry` in the JSON config at `path`,
+/// keeping everything else in the file.
+fn write_mcp_json(
+    path: &std::path::Path,
+    servers_key: &str,
+    entry: serde_json::Value,
+) -> Result<()> {
     let mut cfg: serde_json::Value = match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text)
             .map_err(|e| Error::Input(format!("{} is not valid JSON: {e}", path.display())))?,
@@ -320,10 +274,10 @@ fn write_mcp_json(path: &std::path::Path, entry: serde_json::Value) -> Result<()
     if !cfg.is_object() {
         return Err(Error::Input(format!("{} is not a JSON object", path.display())));
     }
-    if !cfg["mcpServers"].is_object() {
-        cfg["mcpServers"] = serde_json::json!({});
+    if !cfg[servers_key].is_object() {
+        cfg[servers_key] = serde_json::json!({});
     }
-    cfg["mcpServers"]["codemark"] = entry;
+    cfg[servers_key]["codemark"] = entry;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -333,7 +287,6 @@ fn write_mcp_json(path: &std::path::Path, entry: serde_json::Value) -> Result<()
     Ok(())
 }
 
-/// Codex's config file: `$CODEX_HOME/config.toml`, else `~/.codex/config.toml`.
 /// Whether Codex's config already defines `mcp_servers.codemark`, in any
 /// spelling TOML allows (`[mcp_servers.codemark]`, a quoted key, a trailing
 /// comment, an inline table). A file that isn't valid TOML is not touched:
@@ -351,6 +304,7 @@ fn codex_has_codemark_server(path: &std::path::Path, existing: &str) -> Result<b
         .is_some_and(|servers| servers.contains_key("codemark")))
 }
 
+/// Codex's config file: `$CODEX_HOME/config.toml`, else `~/.codex/config.toml`.
 fn codex_config_path() -> Result<std::path::PathBuf> {
     if let Some(home) = std::env::var_os("CODEX_HOME").filter(|h| !h.is_empty()) {
         return Ok(std::path::PathBuf::from(home).join("config.toml"));
@@ -362,24 +316,6 @@ fn codex_config_path() -> Result<std::path::PathBuf> {
 
 fn setup(cli: &Cli, args: &AgentSetupArgs) -> Result<()> {
     match args.agent {
-        SetupAgent::Claude => {
-            let entry = mcp_entry(&["agent", "channel", "claude"]);
-            let launch = "claude --dangerously-load-development-channels server:codemark";
-            if args.print {
-                let cfg = serde_json::json!({"mcpServers": {"codemark": entry}});
-                println!("{}", serde_json::to_string_pretty(&cfg).unwrap_or_default());
-                eprintln!("\nThen start Claude Code with:\n  {launch}");
-                return Ok(());
-            }
-            let path = config_root(cli)?.join(".mcp.json");
-            write_mcp_json(&path, entry)?;
-            println!("Wrote the codemark channel to {}", path.display());
-            println!(
-                "Start Claude Code with:\n  {launch}\n\
-                 Channels are a research preview; the flag is needed until codemark is allowlisted."
-            );
-            Ok(())
-        }
         SetupAgent::Gemini => {
             let entry = mcp_entry(&["agent", "mcp", "gemini"]);
             if args.print {
@@ -388,9 +324,27 @@ fn setup(cli: &Cli, args: &AgentSetupArgs) -> Result<()> {
                 return Ok(());
             }
             let path = config_root(cli)?.join(".gemini").join("settings.json");
-            write_mcp_json(&path, entry)?;
+            write_mcp_json(&path, "mcpServers", entry)?;
             println!("Wrote the codemark MCP server to {}", path.display());
             println!("Start Gemini CLI in this repo; it fetches replies with codemark_inbox.");
+            Ok(())
+        }
+        SetupAgent::Opencode => {
+            // opencode's local servers: a command array under `mcp`.
+            let entry = serde_json::json!({
+                "type": "local",
+                "command": [exe_path(), "agent", "mcp", "opencode"],
+                "enabled": true,
+            });
+            if args.print {
+                let cfg = serde_json::json!({"mcp": {"codemark": entry}});
+                println!("{}", serde_json::to_string_pretty(&cfg).unwrap_or_default());
+                return Ok(());
+            }
+            let path = config_root(cli)?.join("opencode.json");
+            write_mcp_json(&path, "mcp", entry)?;
+            println!("Wrote the codemark MCP server to {}", path.display());
+            println!("Start opencode in this repo; it fetches replies with codemark_inbox.");
             Ok(())
         }
         SetupAgent::Codex => {

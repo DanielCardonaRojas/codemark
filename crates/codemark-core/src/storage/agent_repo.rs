@@ -24,7 +24,8 @@ pub struct Routed {
     pub unmatched: Vec<String>,
 }
 
-const SESSION_COLS: &str = "id, kind, label, external_ref, pid, started_at, heartbeat_at, ended_at, watcher_heartbeat_at, push, address";
+const SESSION_COLS: &str =
+    "id, kind, label, external_ref, pid, started_at, heartbeat_at, ended_at, push, address";
 const DELIVERY_COLS: &str = "id, comment_id, thread_id, session_id, status, created_at, \
      delivered_at, answered_at, answer_comment_id, error";
 
@@ -38,9 +39,8 @@ fn session_from_row(row: &Row<'_>) -> rusqlite::Result<AgentSession> {
         started_at: row.get(5)?,
         heartbeat_at: row.get(6)?,
         ended_at: row.get(7)?,
-        watcher_heartbeat_at: row.get(8)?,
-        push: row.get(9)?,
-        address: row.get(10)?,
+        push: row.get(8)?,
+        address: row.get(9)?,
     })
 }
 
@@ -68,7 +68,7 @@ impl Database {
     pub fn insert_agent_session(&self, s: &AgentSession) -> Result<()> {
         self.conn().execute(
             &format!(
-                "INSERT INTO agent_sessions ({SESSION_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"
+                "INSERT INTO agent_sessions ({SESSION_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
             ),
             params![
                 s.id,
@@ -79,7 +79,6 @@ impl Database {
                 s.started_at,
                 s.heartbeat_at,
                 s.ended_at,
-                s.watcher_heartbeat_at,
                 s.push,
                 s.address
             ],
@@ -97,16 +96,6 @@ impl Database {
         if n == 0 {
             return Err(Error::Input(format!("agent session {id} not found")));
         }
-        Ok(())
-    }
-
-    /// Mark a `codemark agent watch` as delivering `id`'s replies (`true`,
-    /// refreshed as a heartbeat) or as gone (`false`).
-    pub fn set_agent_session_watcher(&self, id: &str, active: bool) -> Result<()> {
-        self.conn().execute(
-            "UPDATE agent_sessions SET watcher_heartbeat_at = ?2 WHERE id = ?1",
-            params![id, active.then(now_rfc3339)],
-        )?;
         Ok(())
     }
 
@@ -150,7 +139,7 @@ impl Database {
         let inserted = self.conn().execute(
             &format!(
                 "INSERT INTO agent_sessions ({SESSION_COLS})
-                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11
+                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10
                   WHERE NOT EXISTS (
                         SELECT 1 FROM agent_sessions WHERE kind = ?2 AND external_ref = ?4)"
             ),
@@ -163,7 +152,6 @@ impl Database {
                 s.started_at,
                 s.heartbeat_at,
                 s.ended_at,
-                s.watcher_heartbeat_at,
                 s.push,
                 s.address
             ],

@@ -225,88 +225,33 @@ pub fn answer(
     Ok(comment)
 }
 
-/// Who is running a [`watch_loop`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WatchRole {
-    /// The adapter that owns the session (the Claude channel server). It
-    /// keeps the session alive and yields deliveries to a live
-    /// [`WatchRole::Watcher`].
-    Owner,
-    /// A `codemark agent watch` attached to the session (for example under
-    /// Claude Code's Monitor). It refreshes the session's watcher heartbeat so
-    /// the owner yields, and clears it when it stops.
-    Watcher,
-}
-
-/// Run `on_events` with each batch of newly claimed deliveries until `stop`
-/// is set, refreshing the session's heartbeats as it goes. Opens its own
-/// connection, so it can run on a background thread.
+/// Run `on_events` with each batch of newly claimed deliveries for
+/// `session_id` until `stop` is set, keeping the session's heartbeat fresh.
+/// Used by `codemark agent watch`, which streams them to an adapter (the pi
+/// extension). Opens its own connection, so it can run on a background
+/// thread.
 pub fn watch_loop(
     db_path: &Path,
     session_id: &str,
-    role: WatchRole,
     stop: Arc<AtomicBool>,
     mut on_events: impl FnMut(Vec<DeliveryEvent>) -> Result<()>,
 ) -> Result<()> {
     let db = Database::open(db_path)?;
-    let beat = |db: &Database| -> Result<()> {
-        db.heartbeat_agent_session(session_id)?;
-        if role == WatchRole::Watcher {
-            db.set_agent_session_watcher(session_id, true)?;
-        }
-        Ok(())
-    };
-    beat(&db)?;
+    db.heartbeat_agent_session(session_id)?;
     let mut last_beat = Instant::now();
-    let result = (|| {
-        while !stop.load(Ordering::Relaxed) {
-            if last_beat.elapsed() >= HEARTBEAT_INTERVAL {
-                beat(&db)?;
-                last_beat = Instant::now();
-            }
-            // The owner leaves deliveries to a live watcher: a channel push
-            // can be dropped silently, a watcher's line can't.
-            let yield_to_watcher = role == WatchRole::Owner
-                && db.get_agent_session(session_id)?.is_some_and(|s| s.has_live_watcher());
-            if !yield_to_watcher {
-                let events = claim_pending(&db, session_id)?;
-                if !events.is_empty() {
-                    tracing::debug!(target: "codemark::agent", session = session_id, n = events.len(), ?role, "deliveries claimed");
-                    on_events(events)?;
-                }
-            }
-            std::thread::sleep(POLL_INTERVAL);
+    while !stop.load(Ordering::Relaxed) {
+        if last_beat.elapsed() >= HEARTBEAT_INTERVAL {
+            db.heartbeat_agent_session(session_id)?;
+            last_beat = Instant::now();
         }
-        Ok(())
-    })();
-    if role == WatchRole::Watcher {
-        let _ = db.set_agent_session_watcher(session_id, false);
-    }
-    result
-}
-
-/// One line for `event`, for line-oriented consumers such as Claude Code's
-/// Monitor tool, where every stdout line becomes a notification. Newlines in
-/// the body are flattened so one reply is one line.
-pub fn format_oneline(event: &DeliveryEvent) -> String {
-    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut line = format!(
-        "codemark {} thread_id={} file={}",
-        event.kind, event.thread_id, event.bookmark.file
-    );
-    if let Some(hint) = &event.anchor_hint {
-        line.push_str(&format!(" at=\"{}\"", flat(hint).replace('"', "'")));
-    }
-    line.push_str(&format!(" | {}: {}", event.author, flat(&event.body)));
-    if let Some(root) = event.thread.first() {
-        let mut quoted = flat(&root.body);
-        if quoted.chars().count() > 160 {
-            quoted = quoted.chars().take(159).collect::<String>() + "…";
+        let events = claim_pending(&db, session_id)?;
+        if !events.is_empty() {
+            tracing::debug!(target: "codemark::agent", session = session_id, n = events.len(), "deliveries claimed");
+            on_events(events)?;
         }
-        line.push_str(&format!(" | thread started by {}: {}", root.author, quoted));
+        std::thread::sleep(POLL_INTERVAL);
     }
-    line.push_str(&format!(" | answer with codemark_reply (delivery_id={})", event.delivery_id));
-    line
+    Ok(())
 }
 
 /// The database the current directory's repo uses.
@@ -388,22 +333,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn oneline_is_one_line_with_the_thread_id() {
-        let (db, session, root) = seeded();
-        let reply = BookmarkComment {
-            parent_id: Some(root.id.clone()),
-            ..BookmarkComment::new(&root.bookmark_id, "daniel", "two\nlines")
-        };
-        db.insert_reply_with_delivery(&reply, &root.id).unwrap();
-        let e = claim_pending(&db, &session.id).unwrap().remove(0);
-        let line = format_oneline(&e);
-        assert!(!line.contains('\n'), "{line}");
-        assert!(line.contains(&format!("thread_id={}", root.id)), "{line}");
-        assert!(line.contains("daniel: two lines"), "{line}");
-        assert!(line.starts_with("codemark reply "), "{line}");
-    }
-
-    #[test]
     fn a_new_thread_that_mentions_the_agent_arrives_as_a_mention() {
         let (db, session, root) = seeded();
         let ask = BookmarkComment::new(&root.bookmark_id, "daniel", "@claude is this O(n)?");
@@ -412,20 +341,9 @@ pub(crate) mod tests {
         let e = claim_pending(&db, &session.id).unwrap().remove(0);
         assert_eq!(e.kind, "mention");
         assert_eq!(e.thread_id, ask.id);
-        assert!(format_oneline(&e).starts_with("codemark mention "));
         let text = describe_event(&e);
         assert!(text.contains("daniel mentioned you in a new codemark thread"), "{text}");
         assert!(text.contains("is this O(n)?"), "{text}");
-    }
-
-    #[test]
-    fn owner_yields_to_a_live_watcher() {
-        let (db, session, root) = seeded();
-        db.set_agent_session_watcher(&session.id, true).unwrap();
-        assert!(db.get_agent_session(&session.id).unwrap().unwrap().has_live_watcher());
-        db.set_agent_session_watcher(&session.id, false).unwrap();
-        assert!(!db.get_agent_session(&session.id).unwrap().unwrap().has_live_watcher());
-        let _ = root;
     }
 
     #[test]

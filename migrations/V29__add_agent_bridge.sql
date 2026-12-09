@@ -21,7 +21,14 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
     pid          INTEGER,           -- adapter process id
     started_at   TEXT NOT NULL,
     heartbeat_at TEXT NOT NULL,     -- live while recent (see AgentSession::is_live)
-    ended_at     TEXT               -- set on clean shutdown
+    ended_at     TEXT,              -- set on clean shutdown
+    -- Whether replies are pushed to the session (Claude Code's inbox, the pi
+    -- extension) or wait for the agent to pull them on its next turn (an
+    -- MCP client calling codemark_inbox, `codemark agent register`).
+    push         INTEGER NOT NULL DEFAULT 1,
+    -- Where the session can be messaged directly: for Claude Code, its
+    -- cross-session inbox socket (`/tmp/cc-socks/<pid>.sock`).
+    address      TEXT
 );
 
 -- Threads an agent session owns: replies to them are delivered to it.
@@ -50,3 +57,4 @@ CREATE TABLE IF NOT EXISTS agent_deliveries (
 CREATE INDEX IF NOT EXISTS idx_agent_deliveries_session_status ON agent_deliveries(session_id, status);
 CREATE INDEX IF NOT EXISTS idx_agent_deliveries_thread ON agent_deliveries(thread_id);
 CREATE INDEX IF NOT EXISTS idx_agent_threads_session ON agent_threads(session_id);
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_external_ref ON agent_sessions(external_ref);

@@ -37,8 +37,27 @@ use codemark_core::storage::db::Database;
 
 use crate::runtime::{self, DeliveryEvent};
 
-/// Session kind recorded for Claude Code (shared with the channel adapter).
-pub const KIND: &str = crate::claude::KIND;
+/// Session kind recorded for Claude Code.
+pub const KIND: &str = "claude-code";
+
+/// The Claude Code session a process runs under, from the environment
+/// Claude Code gives its children (an MCP server, a hook, a Bash command):
+/// the session id (the registry's `sessionId`) and its inbox socket.
+#[derive(Debug, Clone, Default)]
+pub struct ClaudeEnv {
+    pub session_id: Option<String>,
+    pub socket: Option<PathBuf>,
+}
+
+impl ClaudeEnv {
+    pub fn from_env() -> Self {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        Self {
+            session_id: var("CLAUDE_CODE_SESSION_ID"),
+            socket: var("CLAUDE_CODE_MESSAGING_SOCKET").map(PathBuf::from),
+        }
+    }
+}
 /// The registry protocol this module speaks (`peerProtocol` in the registry).
 const PEER_PROTOCOL: u64 = 1;
 /// The name a delivered message shows as its sender (`Message from @codemark`).

@@ -45,11 +45,6 @@ const MIGRATION_026: &str = include_str!("../../../../migrations/V26__add_artifa
 const MIGRATION_027: &str = include_str!("../../../../migrations/V27__add_bookmark_forks.sql");
 const MIGRATION_028: &str = include_str!("../../../../migrations/V28__add_comment_anchor.sql");
 const MIGRATION_029: &str = include_str!("../../../../migrations/V29__add_agent_bridge.sql");
-const MIGRATION_030: &str =
-    include_str!("../../../../migrations/V30__add_agent_session_watcher.sql");
-const MIGRATION_031: &str = include_str!("../../../../migrations/V31__add_agent_session_push.sql");
-const MIGRATION_032: &str =
-    include_str!("../../../../migrations/V32__add_agent_session_address.sql");
 
 /// Whether `schema.table` has a column named `column`. Used to read packs and
 /// databases written by older versions, which lack columns added since.
@@ -94,7 +89,7 @@ const CONTENT_TABLES: &[&str] = &[
 
 impl Database {
     /// Current schema version supported by this crate.
-    pub const CURRENT_VERSION: i64 = 32;
+    pub const CURRENT_VERSION: i64 = 29;
 
     /// Open the database at the given path, run migrations.
     /// Returns an error if the parent directory does not exist.
@@ -204,9 +199,6 @@ impl Database {
             (27, MIGRATION_027),
             (28, MIGRATION_028),
             (29, MIGRATION_029),
-            (30, MIGRATION_030),
-            (31, MIGRATION_031),
-            (32, MIGRATION_032),
         ];
 
         for (version, sql) in migrations {
@@ -240,7 +232,7 @@ impl Database {
                         [],
                     );
                     res?;
-                } else if version == 28 || version == 30 || version == 31 || version == 32 {
+                } else if version == 28 {
                     // Pure `ADD COLUMN` migrations, replayed idempotently: a
                     // database rewound to an older `user_version` (old packs,
                     // migration tests) may already hold these columns.
@@ -258,6 +250,22 @@ impl Database {
                 // Post-migration hooks
                 if version == 5 {
                     Self::init_embeddings_table_on(conn)?;
+                }
+            }
+        }
+
+        // Databases migrated by pre-release builds of the agent bridge (which
+        // split V29 across V29-V32) may lack the columns V29 now creates.
+        // Packs drop the agent tables entirely; nothing to repair there.
+        if Self::get_schema_version(conn) >= 29 && has_column(conn, "main", "agent_sessions", "id")
+        {
+            for (column, ddl) in [
+                ("push", "ALTER TABLE agent_sessions ADD COLUMN push INTEGER NOT NULL DEFAULT 1"),
+                ("address", "ALTER TABLE agent_sessions ADD COLUMN address TEXT"),
+            ] {
+                if !has_column(conn, "main", "agent_sessions", column) {
+                    tracing::debug!(target: "codemark::db", column, "adding agent_sessions column");
+                    conn.execute_batch(ddl)?;
                 }
             }
         }

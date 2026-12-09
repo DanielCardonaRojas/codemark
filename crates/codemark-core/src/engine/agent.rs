@@ -42,11 +42,6 @@ pub struct AgentSession {
     pub started_at: String,
     pub heartbeat_at: String,
     pub ended_at: Option<String>,
-    /// Heartbeat of a `codemark agent watch` delivering this session's
-    /// replies (for example under Claude Code's Monitor tool). While it is
-    /// fresh, the channel adapter leaves deliveries to the watcher.
-    #[serde(default)]
-    pub watcher_heartbeat_at: Option<String>,
     /// Whether replies are pushed to the agent (a channel, an extension).
     /// `false` for agents that fetch them on their next turn, such as a
     /// plain MCP client calling `codemark_inbox`.
@@ -79,7 +74,6 @@ impl AgentSession {
             started_at: now.clone(),
             heartbeat_at: now,
             ended_at: None,
-            watcher_heartbeat_at: None,
             address: None,
         }
     }
@@ -100,20 +94,11 @@ impl AgentSession {
             && age_secs(&self.heartbeat_at).is_some_and(|age| age <= SESSION_LIVE_SECS)
     }
 
-    /// Whether a `codemark agent watch` is currently delivering this
-    /// session's replies.
-    pub fn has_live_watcher(&self) -> bool {
-        self.watcher_heartbeat_at
-            .as_deref()
-            .and_then(age_secs)
-            .is_some_and(|age| age <= SESSION_LIVE_SECS)
-    }
-
     /// Whether the session's agent only pulls replies on its next turn
-    /// (no push, and no `codemark agent watch` delivering them), so the TUI
-    /// says "waiting for its next turn" instead of showing a spinner.
+    /// (nothing pushes them), so the TUI says "waiting for its next turn"
+    /// instead of showing a spinner.
     pub fn is_pull_only(&self) -> bool {
-        !self.push && !self.has_live_watcher()
+        !self.push
     }
 }
 
@@ -331,15 +316,12 @@ mod tests {
     }
 
     #[test]
-    fn a_session_waits_for_its_next_turn_only_without_push_or_watcher() {
+    fn a_session_waits_for_its_next_turn_only_without_push() {
         assert!(!AgentSession::new("claude-code", None).is_pull_only());
         // `pull` (`codemark agent register`) defaults to pulling.
         assert!(AgentSession::new("pull", None).is_pull_only());
         let codex = AgentSession::new("codex", None).with_push(false);
         assert!(codex.is_pull_only());
-        // A live `codemark agent watch` delivers its replies as they come.
-        let watched = AgentSession { watcher_heartbeat_at: Some(now_rfc3339()), ..codex };
-        assert!(!watched.is_pull_only());
     }
 
     #[test]
