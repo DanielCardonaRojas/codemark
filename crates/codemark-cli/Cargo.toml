@@ -66,6 +66,8 @@ codemark-core = { path = "../codemark-core", default-features = false }
 codemark-tui = { path = "../codemark-tui", default-features = false, optional = true }
 # Live agent bridge adapters (`codemark agent ...`). Light: no extra deps.
 codemark-agents = { path = "../codemark-agents" }
+# Reading the user's Codex config to see whether the server is already there.
+toml = { workspace = true }
 clap = { workspace = true }
 clap_complete = "4"
 clap_mangen = { version = "0.2", optional = true }

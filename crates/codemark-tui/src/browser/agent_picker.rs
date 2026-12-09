@@ -9,6 +9,7 @@
 //! arrive like any agent answer.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -22,6 +23,64 @@ use codemark_core::engine::agent::{AgentSession, Delivery};
 use codemark_core::storage::db::Database;
 
 use super::BrowserLayout;
+
+/// Whether an inbox run is in flight, and whether another was asked for
+/// meanwhile (it runs right after, so a comment saved mid-run isn't left
+/// for the next tick).
+static INBOX_RUNNING: AtomicBool = AtomicBool::new(false);
+static INBOX_AGAIN: AtomicBool = AtomicBool::new(false);
+
+/// Mirror the repo's Claude Code sessions and write every queued delivery
+/// for one to its inbox, on a background thread with its own connection:
+/// socket writes must never stall the event loop (a paused Claude process
+/// would freeze navigation). Its writes come from another connection, so
+/// the TUI's `data_version` poll picks them up and reloads the step's
+/// agent state, keeping heartbeats (and "offline") current.
+pub(super) fn run_inbox_in_background(db_path: PathBuf) {
+    if INBOX_RUNNING.swap(true, Ordering::AcqRel) {
+        INBOX_AGAIN.store(true, Ordering::Release);
+        return;
+    }
+    std::thread::spawn(move || {
+        loop {
+            INBOX_AGAIN.store(false, Ordering::Release);
+            match Database::open(&db_path) {
+                Ok(db) => {
+                    let root = codemark_core::storage::Workspace::project_root(&db);
+                    match claude_inbox::sync_and_dispatch(&db, &root) {
+                        Ok(sent) => {
+                            for d in &sent {
+                                match &d.error {
+                                    None => {
+                                        tracing::debug!(target: "codemark::agent", delivery = %d.delivery_id, session = %d.session, "written to claude inbox")
+                                    }
+                                    Some(e) => {
+                                        tracing::warn!(target: "codemark::agent", delivery = %d.delivery_id, session = %d.session, error = %e, "claude inbox send failed")
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!(target: "codemark::agent", error = %e, "claude inbox run failed")
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(target: "codemark::agent", error = %e, "claude inbox run could not open the database")
+                }
+            }
+            if !INBOX_AGAIN.load(Ordering::Acquire) {
+                INBOX_RUNNING.store(false, Ordering::Release);
+                // A request that landed between the check and the store.
+                if !INBOX_AGAIN.load(Ordering::Acquire)
+                    || INBOX_RUNNING.swap(true, Ordering::AcqRel)
+                {
+                    break;
+                }
+            }
+        }
+    });
+}
 
 /// One session the picker offers.
 #[derive(Debug, Clone)]
@@ -186,18 +245,11 @@ impl BrowserLayout {
             }
         };
         tracing::info!(target: "codemark::agent", delivery = %delivery.id, session = %name, "comment sent to agent from TUI");
+        // The thread's status row follows the delivery from here (sending,
+        // answering, failed); the inbox write runs off the event loop.
         let message = if target.session.address.is_some() {
-            match claude_inbox::dispatch(db, &claude_inbox::ReplyVia::current(db.path())) {
-                Ok(sent) => match sent.iter().find(|d| d.delivery_id == delivery.id) {
-                    Some(d) if d.error.is_some() => (
-                        false,
-                        format!("Could not reach {name}: {}", d.error.clone().unwrap_or_default()),
-                    ),
-                    Some(_) => (true, format!("Sent to {name}")),
-                    None => (true, format!("Queued for {name}")),
-                },
-                Err(e) => (false, format!("Could not reach {name}: {e}")),
-            }
+            run_inbox_in_background(db.path().to_path_buf());
+            (true, format!("Sending to {name}"))
         } else if target.session.push {
             (true, format!("Sent to {name}"))
         } else {

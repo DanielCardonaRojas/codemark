@@ -441,19 +441,10 @@ impl BrowserLayout {
     fn poll_agent_bridge(&mut self) -> bool {
         // Every 5 s: mirror the repo's Claude Code sessions (so they read as
         // live and @mentions reach them) and write any reply still queued for
-        // one to its inbox. Reads a few small files; writes only heartbeats.
+        // one to its inbox, on a background thread.
         if self.tick_count.is_multiple_of(20) {
             let db = self.workspace.db_for(self.right_pane.active_repo_root.as_deref());
-            let root = codemark_core::storage::Workspace::project_root(db);
-            match codemark_agents::claude_inbox::sync_and_dispatch(db, &root) {
-                Ok(sent) if !sent.is_empty() => {
-                    tracing::debug!(target: "codemark::agent", n = sent.len(), "queued replies written to claude inboxes");
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::debug!(target: "codemark::agent", error = %e, "claude inbox tick failed")
-                }
-            }
+            super::agent_picker::run_inbox_in_background(db.path().to_path_buf());
         }
         if self.right_pane.current_step_bookmark_id().is_none() {
             return false;

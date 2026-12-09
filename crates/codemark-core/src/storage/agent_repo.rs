@@ -133,6 +133,48 @@ impl Database {
         Ok(())
     }
 
+    /// The session of `s.kind` whose agent-side id is `s.external_ref`,
+    /// inserting `s` when there is none. One statement, so two processes
+    /// discovering the same agent session at once (the TUI reading Claude
+    /// Code's registry, the session's own MCP server starting) share a row
+    /// instead of each creating one. `s` without an `external_ref` is
+    /// always inserted.
+    pub fn get_or_insert_agent_session_by_external_ref(
+        &self,
+        s: &AgentSession,
+    ) -> Result<AgentSession> {
+        let Some(ext) = s.external_ref.as_deref() else {
+            self.insert_agent_session(s)?;
+            return Ok(s.clone());
+        };
+        let inserted = self.conn().execute(
+            &format!(
+                "INSERT INTO agent_sessions ({SESSION_COLS})
+                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11
+                  WHERE NOT EXISTS (
+                        SELECT 1 FROM agent_sessions WHERE kind = ?2 AND external_ref = ?4)"
+            ),
+            params![
+                s.id,
+                s.kind,
+                s.label,
+                ext,
+                s.pid,
+                s.started_at,
+                s.heartbeat_at,
+                s.ended_at,
+                s.watcher_heartbeat_at,
+                s.push,
+                s.address
+            ],
+        )?;
+        if inserted > 0 {
+            tracing::debug!(target: "codemark::agent", id = %s.id, kind = %s.kind, external_ref = ext, "session registered");
+        }
+        self.agent_session_by_external_ref(&s.kind, ext)?
+            .ok_or_else(|| Error::Operation(format!("agent session {ext} vanished")))
+    }
+
     /// The newest session of `kind` whose agent-side id is `external_ref`.
     pub fn agent_session_by_external_ref(
         &self,
@@ -402,9 +444,11 @@ impl Database {
         Ok(n > 0)
     }
 
-    /// Insert an agent's answer to a thread and mark that session's open
-    /// deliveries on the thread answered, in one transaction. Returns how
-    /// many deliveries it closed.
+    /// Insert an agent's answer to a thread and mark the deliveries that
+    /// session received there (`delivered`) answered, in one transaction.
+    /// Ones still `queued` were never read: a question the user added while
+    /// the agent wrote this answer stays open for it. Returns how many
+    /// deliveries it closed.
     pub fn insert_agent_answer(
         &self,
         answer: &BookmarkComment,
@@ -416,7 +460,7 @@ impl Database {
         let n = self.conn().execute(
             "UPDATE agent_deliveries
              SET status = 'answered', answered_at = ?3, answer_comment_id = ?4
-             WHERE thread_id = ?1 AND session_id = ?2 AND status IN ('queued', 'delivered')",
+             WHERE thread_id = ?1 AND session_id = ?2 AND status = 'delivered'",
             params![root_id, session_id, now_rfc3339(), answer.id],
         )?;
         tx.commit()?;
@@ -520,6 +564,53 @@ mod tests {
 
         let states = db.agent_thread_states(&[root.id.as_str()]).unwrap();
         assert_eq!(states[&root.id].latest.as_ref().unwrap().status, DeliveryStatus::Answered);
+    }
+
+    #[test]
+    fn get_or_insert_by_external_ref_shares_one_row() {
+        let db = Database::open_in_memory().unwrap();
+        let mut a = AgentSession::new("claude-code", Some("codemark-47".into()));
+        a.external_ref = Some("1d5e7baf".into());
+        let mut b = AgentSession::new("claude-code", Some("claude".into()));
+        b.external_ref = Some("1d5e7baf".into());
+        let first = db.get_or_insert_agent_session_by_external_ref(&a).unwrap();
+        let second = db.get_or_insert_agent_session_by_external_ref(&b).unwrap();
+        assert_eq!(first.id, a.id);
+        assert_eq!(second.id, a.id, "the second discoverer reuses the row");
+        assert_eq!(db.list_agent_sessions(true).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_answer_leaves_a_question_it_never_read_open() {
+        let db = Database::open_in_memory().unwrap();
+        let bm = bookmark(&db);
+        let session = AgentSession::new("claude-code", Some("claude".into()));
+        db.insert_agent_session(&session).unwrap();
+        let root = BookmarkComment::new(&bm.id, "claude", "This arm swallows EOF");
+        db.insert_comment(&root).unwrap();
+        db.bind_agent_thread(&root.id, &session.id).unwrap();
+
+        let read = BookmarkComment {
+            parent_id: Some(root.id.clone()),
+            ..BookmarkComment::new(&bm.id, "daniel", "why?")
+        };
+        let read = db.insert_reply_with_delivery(&read, &root.id).unwrap().unwrap();
+        db.transition_delivery(&read.id, DeliveryStatus::Queued, DeliveryStatus::Delivered, None)
+            .unwrap();
+        // Added while the agent was answering the first one.
+        let unread = BookmarkComment {
+            parent_id: Some(root.id.clone()),
+            ..BookmarkComment::new(&bm.id, "daniel", "and what about CRLF?")
+        };
+        let unread = db.insert_reply_with_delivery(&unread, &root.id).unwrap().unwrap();
+
+        let answer = BookmarkComment {
+            parent_id: Some(root.id.clone()),
+            ..BookmarkComment::new(&bm.id, "claude", "EOF is a token")
+        };
+        assert_eq!(db.insert_agent_answer(&answer, &root.id, &session.id).unwrap(), 1);
+        assert_eq!(db.get_delivery(&read.id).unwrap().unwrap().status, DeliveryStatus::Answered);
+        assert_eq!(db.get_delivery(&unread.id).unwrap().unwrap().status, DeliveryStatus::Queued);
     }
 
     #[test]

@@ -16,7 +16,10 @@ import { spawn, type ChildProcess } from "node:child_process";
 const CODEMARK = process.env.CODEMARK_BIN ?? "codemark";
 
 interface ReplyEvent {
-  type: "reply";
+  // `reply`: a reply on a thread this session owns. `mention`: a comment
+  // that @mentions pi, on a new thread or one another agent owns.
+  type: "reply" | "mention";
+  comment_id: string;
   delivery_id: string;
   thread_id: string;
   author: string;
@@ -28,9 +31,15 @@ interface ReplyEvent {
 
 function render(e: ReplyEvent): string {
   const where = e.anchor_hint ? ` (${e.anchor_hint})` : "";
+  const what =
+    e.type === "reply"
+      ? "replied in a comment thread you own"
+      : e.comment_id === e.thread_id
+        ? "mentioned you in a new comment thread"
+        : "mentioned you in a comment thread";
   const history = e.thread.map((t) => `> ${t.author}: ${t.body.replace(/\n/g, "\n>   ")}`).join("\n");
   return [
-    `[codemark] ${e.author} replied in a comment thread you own on \`${e.bookmark.file}\`${where}:`,
+    `[codemark] ${e.author} ${what} on \`${e.bookmark.file}\`${where}:`,
     "",
     e.body,
     ...(history ? ["", "Thread so far:", history] : []),
@@ -67,11 +76,21 @@ export default function (pi: ExtensionAPI) {
           continue;
         }
         if (msg.type === "session") sessionId = msg.session.id;
-        else if (msg.type === "reply") pi.sendUserMessage(render(msg), { deliverAs: "followUp" });
+        else if (msg.type === "reply" || msg.type === "mention") {
+          pi.sendUserMessage(render(msg), { deliverAs: "followUp" });
+        }
       }
+    });
+    // A missing binary (not on PATH, or a bad CODEMARK_BIN) surfaces as an
+    // `error` event; unhandled, it would take pi down with it.
+    child.on("error", (err) => {
+      console.error(`[codemark] bridge could not start (${CODEMARK}): ${err.message}`);
+      child = undefined;
+      sessionId = undefined;
     });
     child.on("exit", () => {
       child = undefined;
+      sessionId = undefined;
     });
   });
 

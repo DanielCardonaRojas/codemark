@@ -18,9 +18,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
+use codemark_core::engine::agent::AgentSession;
 use codemark_core::storage::db::Database;
 
-use crate::claude_inbox::{self, ReplyVia};
+use crate::claude_inbox::{self, ReplyVia, absolute};
 use crate::mcp::{self, Outbound};
 use crate::runtime::{self, DeliveryEvent};
 use crate::server::{AgentServer, Delivery};
@@ -79,17 +80,17 @@ pub fn run(
 ) -> codemark_core::error::Result<()> {
     let env = ClaudeEnv::from_env();
     let db = Database::open(db_path)?;
-    let mut session = runtime::register_session(
-        &db,
-        KIND,
-        Some(label.unwrap_or_else(|| "claude".into())),
-        env.session_id.clone(),
-        true,
-    )?;
-    if let Some(socket) = &env.socket {
-        db.update_agent_session_address(&session.id, Some(&socket.to_string_lossy()), None, None)?;
-        session.address = Some(socket.to_string_lossy().into_owned());
-    }
+    // One row per Claude Code session: the TUI or CLI may already have
+    // found this one in Claude Code's registry (and own threads through it).
+    let mut fresh =
+        AgentSession::new(KIND, Some(label.unwrap_or_else(|| "claude".into()))).with_push(true);
+    fresh.external_ref = env.session_id.clone();
+    let mut session = db.get_or_insert_agent_session_by_external_ref(&fresh)?;
+    let socket = env.socket.as_ref().map(|s| s.to_string_lossy().into_owned());
+    // Live again (a resumed session reuses its row), at its current socket.
+    db.update_agent_session_address(&session.id, socket.as_deref(), None, None)?;
+    session.address = socket;
+    session.ended_at = None;
     drop(db);
     let delivery =
         if env.socket.is_some() { Delivery::ClaudeInbox } else { Delivery::ClaudeChannel };
@@ -97,7 +98,7 @@ pub fn run(
 
     let via = ReplyVia {
         exe: codemark_exe.clone().unwrap_or_else(|| PathBuf::from("codemark")),
-        db: db_path.to_path_buf(),
+        db: absolute(db_path),
     };
     let out = Outbound::new(std::io::stdout());
     let stop = Arc::new(AtomicBool::new(false));

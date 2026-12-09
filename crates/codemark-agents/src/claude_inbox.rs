@@ -218,15 +218,35 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// How long a send may wait to connect, and then to write.
+const SEND_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Connect to `socket`, giving up after `timeout`. `UnixStream::connect`
+/// has no timeout of its own and blocks while a stalled listener's backlog
+/// is full; the attempt runs on a helper thread that is left to finish.
+#[cfg(unix)]
+fn connect(socket: &Path, timeout: Duration) -> std::io::Result<std::os::unix::net::UnixStream> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = socket.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::os::unix::net::UnixStream::connect(&path));
+    });
+    rx.recv_timeout(timeout).unwrap_or_else(|_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("no answer from {} within {timeout:?}", socket.display()),
+        ))
+    })
+}
+
 /// Write `content` to the session's inbox as one user message, queued for
 /// its next turn (`priority: next`; a busy session reads it between tool
 /// calls). Returns once the frame is written: the inbox sends no answer, and
 /// its inbound controls may still hold or drop the message.
 #[cfg(unix)]
 pub fn send(socket: &Path, token: Option<&str>, content: &str) -> std::io::Result<()> {
-    use std::os::unix::net::UnixStream;
-    let mut stream = UnixStream::connect(socket)?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut stream = connect(socket, SEND_TIMEOUT)?;
+    stream.set_write_timeout(Some(SEND_TIMEOUT))?;
     let mut payload = String::new();
     if let Some(token) = token {
         payload.push_str(&serde_json::json!({"type": "auth", "token": token}).to_string());
@@ -278,8 +298,15 @@ impl ReplyVia {
             Some(e) => e,
             None => PathBuf::from("codemark"),
         };
-        Self { exe, db: db.to_path_buf() }
+        Self { exe, db: absolute(db) }
     }
+}
+
+/// `p` as an absolute path: the reply command runs in the agent's shell,
+/// whose working directory may be another worktree, where a relative
+/// `.codemark/codemark.db` would name a different database.
+pub fn absolute(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).or_else(|_| std::path::absolute(p)).unwrap_or_else(|_| p.to_path_buf())
 }
 
 fn shell_quote(s: &str) -> String {
@@ -322,26 +349,15 @@ pub fn sync(db: &Database, sessions: &[ClaudeSession]) -> Result<Vec<AgentSessio
     for s in sessions {
         let socket = s.socket.to_string_lossy();
         let label = s.label();
-        let row = match db.agent_session_by_external_ref(KIND, &s.session_id)? {
-            Some(row) => {
-                db.update_agent_session_address(
-                    &row.id,
-                    Some(&socket),
-                    Some(&label),
-                    Some(s.pid.into()),
-                )?;
-                row
-            }
-            None => {
-                let mut row = AgentSession::new(KIND, Some(label.clone()));
-                row.external_ref = Some(s.session_id.clone());
-                row.pid = Some(s.pid.into());
-                row.address = Some(socket.to_string());
-                db.insert_agent_session(&row)?;
-                tracing::debug!(target: "codemark::agent", session = %row.id, claude = %s.session_id, %label, "claude session registered from its inbox");
-                row
-            }
-        };
+        let mut fresh = AgentSession::new(KIND, Some(label.clone()));
+        fresh.external_ref = Some(s.session_id.clone());
+        fresh.pid = Some(s.pid.into());
+        fresh.address = Some(socket.to_string());
+        let row = db.get_or_insert_agent_session_by_external_ref(&fresh)?;
+        if row.id == fresh.id {
+            tracing::debug!(target: "codemark::agent", session = %row.id, claude = %s.session_id, %label, "claude session registered from its inbox");
+        }
+        db.update_agent_session_address(&row.id, Some(&socket), Some(&label), Some(s.pid.into()))?;
         live.push(db.get_agent_session(&row.id)?.unwrap_or(row));
     }
     // A session with an inbox address whose Claude session is gone.
@@ -520,6 +536,14 @@ mod tests {
         assert_eq!(lines[1]["type"], "user");
         assert_eq!(lines[1]["priority"], "next");
         assert_eq!(lines[1]["message"]["content"], "hello\nthere");
+    }
+
+    #[test]
+    fn the_reply_command_names_the_database_absolutely() {
+        // The agent may run in another worktree, where a relative path
+        // names a different database.
+        let via = ReplyVia::current(Path::new(".codemark/codemark.db"));
+        assert!(via.db.is_absolute(), "{}", via.db.display());
     }
 
     #[test]

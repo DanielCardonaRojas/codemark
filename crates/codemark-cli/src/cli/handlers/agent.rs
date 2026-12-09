@@ -335,6 +335,23 @@ fn write_mcp_json(path: &std::path::Path, entry: serde_json::Value) -> Result<()
 }
 
 /// Codex's config file: `$CODEX_HOME/config.toml`, else `~/.codex/config.toml`.
+/// Whether Codex's config already defines `mcp_servers.codemark`, in any
+/// spelling TOML allows (`[mcp_servers.codemark]`, a quoted key, a trailing
+/// comment, an inline table). A file that isn't valid TOML is not touched:
+/// appending to it could only make it worse.
+fn codex_has_codemark_server(path: &std::path::Path, existing: &str) -> Result<bool> {
+    let parsed: toml::Table = existing.parse().map_err(|e| {
+        Error::Input(format!(
+            "{} is not valid TOML, so codemark won't add to it: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(parsed
+        .get("mcp_servers")
+        .and_then(|v| v.as_table())
+        .is_some_and(|servers| servers.contains_key("codemark")))
+}
+
 fn codex_config_path() -> Result<std::path::PathBuf> {
     if let Some(home) = std::env::var_os("CODEX_HOME").filter(|h| !h.is_empty()) {
         return Ok(std::path::PathBuf::from(home).join("config.toml"));
@@ -387,7 +404,7 @@ fn setup(cli: &Cli, args: &AgentSetupArgs) -> Result<()> {
             let existing = std::fs::read_to_string(&path).unwrap_or_default();
             // Codex's config is the user's own TOML, comments and all: add the
             // table, never rewrite the file.
-            if existing.lines().any(|l| l.trim() == "[mcp_servers.codemark]") {
+            if codex_has_codemark_server(&path, &existing)? {
                 println!(
                     "{} already has [mcp_servers.codemark]; leaving it alone. It should read:\n\n{entry}",
                     path.display()
@@ -412,5 +429,27 @@ fn setup(cli: &Cli, args: &AgentSetupArgs) -> Result<()> {
             );
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_server_is_found_however_the_table_is_spelled() {
+        let p = std::path::Path::new("config.toml");
+        for found in [
+            "[mcp_servers.codemark]\ncommand = \"codemark\"\n",
+            "[mcp_servers.codemark] # local bridge\ncommand = \"codemark\"\n",
+            "[mcp_servers.\"codemark\"]\ncommand = \"codemark\"\n",
+            "mcp_servers = { codemark = { command = \"codemark\" } }\n",
+        ] {
+            assert!(codex_has_codemark_server(p, found).unwrap(), "{found}");
+        }
+        for missing in ["", "model = \"o3\"\n", "[mcp_servers.other]\ncommand = \"x\"\n"] {
+            assert!(!codex_has_codemark_server(p, missing).unwrap(), "{missing}");
+        }
+        assert!(codex_has_codemark_server(p, "[mcp_servers\n").is_err());
     }
 }
