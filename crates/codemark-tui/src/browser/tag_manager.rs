@@ -1,0 +1,616 @@
+//! Creating, renaming and deleting tags from the Filters panel's Tags tab (#365).
+//!
+//! With the Tags tab focused:
+//!
+//! - `n` opens a [`TagInput`] to create a tag in the focused repo.
+//! - `R` opens it pre-filled with the selected tag to rename it. Renaming onto
+//!   an existing name merges the two.
+//! - `d` asks to delete the selected tag, which also removes it from every
+//!   collection and bookmark using it.
+//!
+//! With several repos checked, the Tags list merges same-named tags, so a
+//! rename or delete applies to every checked repo that has the tag. A new tag
+//! goes to the focused repo.
+
+use std::path::{Path, PathBuf};
+
+use codemark_core::engine::tag::validate_tag_name;
+use codemark_core::error::Error;
+use codemark_core::storage::db::Database;
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::{Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Widget};
+
+use super::{BrowserLayout, ConfirmDialog, DialogAction, FiltersTab, FocusArea};
+
+/// What the [`TagInput`] is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TagInputKind {
+    Create,
+    Rename { old: String },
+}
+
+/// What a key press in the [`TagInput`] asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TagInputOutcome {
+    Continue,
+    Cancel,
+    /// Save under this (normalized) name.
+    Submit(String),
+}
+
+/// A modal one-line input for a tag name.
+#[derive(Debug, Clone)]
+pub struct TagInput {
+    pub kind: TagInputKind,
+    text: String,
+    /// Tags registered in the checked repos, to say what saving will do.
+    existing: Vec<String>,
+}
+
+impl TagInput {
+    pub fn create(existing: Vec<String>) -> Self {
+        Self { kind: TagInputKind::Create, text: String::new(), existing }
+    }
+
+    pub fn rename(old: String, existing: Vec<String>) -> Self {
+        Self { text: old.clone(), kind: TagInputKind::Rename { old }, existing }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Append typed or pasted text.
+    pub fn push_str(&mut self, s: &str) {
+        self.text.extend(s.chars().filter(|c| !c.is_control()));
+    }
+
+    /// What saving would do (`Ok`), or why it can't (`Err`).
+    pub fn hint(&self) -> Result<String, String> {
+        let name = validate_tag_name(&self.text).map_err(|e| match e {
+            Error::Input(msg) => msg,
+            other => other.to_string(),
+        })?;
+        let exists = self.existing.contains(&name);
+        match &self.kind {
+            TagInputKind::Create if exists => Err(format!("#{name} already exists")),
+            TagInputKind::Create => Ok(format!("Creates #{name}")),
+            TagInputKind::Rename { old } if *old == name => Err("Type a new name".to_string()),
+            TagInputKind::Rename { old } if exists => {
+                Ok(format!("Merges #{old} into the existing #{name}"))
+            }
+            TagInputKind::Rename { old } => Ok(format!("Renames #{old} to #{name}")),
+        }
+    }
+
+    pub fn handle_key(&mut self, key: &KeyEvent) -> TagInputOutcome {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => return TagInputOutcome::Cancel,
+            KeyCode::Enter => {
+                if self.hint().is_ok()
+                    && let Ok(name) = validate_tag_name(&self.text)
+                {
+                    return TagInputOutcome::Submit(name);
+                }
+            }
+            KeyCode::Backspace => {
+                self.text.pop();
+            }
+            KeyCode::Char('u') if ctrl => self.text.clear(),
+            KeyCode::Char(c) if !ctrl => self.text.push(c),
+            _ => {}
+        }
+        TagInputOutcome::Continue
+    }
+}
+
+/// The last path component of a repo root, for messages.
+fn repo_label(root: &Path) -> String {
+    root.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.display().to_string())
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+impl BrowserLayout {
+    /// Whether the Filters panel has focus with its Tags tab showing.
+    pub(super) fn tags_tab_focused(&self) -> bool {
+        self.focus == FocusArea::FiltersPanel
+            && FiltersTab::from_index(self.left_pane.filters_panel.tabs.selected_index())
+                == Some(FiltersTab::Tags)
+    }
+
+    /// The tag under the cursor on the Tags tab. Placeholder rows ("No tags
+    /// found", errors) carry no tag.
+    fn selected_tag(&self) -> Option<String> {
+        self.left_pane.filters_panel.active_panel()?.selected()?.user_data.clone()
+    }
+
+    /// Every tag registered in the checked repos.
+    fn known_tags(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .workspace
+            .dbs()
+            .filter_map(|(_, db)| db.list_tags_with_usage().ok())
+            .flatten()
+            .map(|t| t.name)
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// `n` on the Tags tab.
+    pub(super) fn open_tag_create(&mut self) -> bool {
+        tracing::debug!(target: "codemark::ui", "tag input opened (create)");
+        self.tag_input = Some(TagInput::create(self.known_tags()));
+        true
+    }
+
+    /// `R` on the Tags tab. `false` when no tag is selected.
+    pub(super) fn open_tag_rename(&mut self) -> bool {
+        let Some(old) = self.selected_tag() else { return false };
+        tracing::debug!(target: "codemark::ui", tag = %old, "tag input opened (rename)");
+        self.tag_input = Some(TagInput::rename(old, self.known_tags()));
+        true
+    }
+
+    /// `d` on the Tags tab: confirm, listing what uses the tag and where.
+    /// `false` when no tag is selected.
+    pub(super) fn confirm_delete_tag(&mut self) -> bool {
+        let Some(name) = self.selected_tag() else { return false };
+        let (mut collections, mut bookmarks) = (0, 0);
+        let mut roots = Vec::new();
+        for (root, db) in self.workspace.dbs() {
+            let Ok(tags) = db.list_tags_with_usage() else { continue };
+            if let Some(t) = tags.into_iter().find(|t| t.name == name) {
+                collections += t.collections;
+                bookmarks += t.bookmarks;
+                roots.push(root.to_path_buf());
+            }
+        }
+        if roots.is_empty() {
+            self.notify(false, format!("Tag #{name} no longer exists"));
+            self.refresh_tags();
+            return true;
+        }
+        let mut message = format!("Delete tag #{name}?");
+        if collections + bookmarks == 0 {
+            message.push_str("\nNothing uses it.");
+        } else {
+            message.push_str(&format!(
+                "\nUsed by {}, {}",
+                plural(collections, "collection", "collections"),
+                plural(bookmarks, "bookmark", "bookmarks"),
+            ));
+            if self.workspace.is_multi() {
+                let repos: Vec<_> = roots.iter().map(|r| repo_label(r)).collect();
+                message.push_str(&format!(" in {}", repos.join(", ")));
+            }
+            message.push_str(".\nIt will be removed from all of them.");
+        }
+        self.request_confirmation(ConfirmDialog::new(
+            "Delete Tag",
+            message,
+            DialogAction::DeleteTag { name, repo_roots: roots },
+        ));
+        true
+    }
+
+    /// Route a key to the open tag input. Always returns `true` (modal).
+    pub(super) fn handle_tag_input_key(&mut self, key: &KeyEvent) -> bool {
+        let Some(input) = self.tag_input.as_mut() else { return false };
+        match input.handle_key(key) {
+            TagInputOutcome::Continue => {}
+            TagInputOutcome::Cancel => {
+                tracing::debug!(target: "codemark::ui", "tag input cancelled");
+                self.tag_input = None;
+            }
+            TagInputOutcome::Submit(name) => {
+                if let Some(input) = self.tag_input.take() {
+                    match input.kind {
+                        TagInputKind::Create => self.create_tag(&name),
+                        TagInputKind::Rename { old } => self.rename_tag_everywhere(&old, &name),
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Create a tag in the focused repo.
+    fn create_tag(&mut self, name: &str) {
+        match self.workspace.focus_db().create_tag(name, Some("user")) {
+            Ok((name, _)) => {
+                tracing::debug!(target: "codemark::ui", tag = %name, "tag created");
+                self.refresh_tags();
+                if let Some(panel) =
+                    self.left_pane.filters_panel.get_list_panel_mut(FiltersTab::Tags.index())
+                {
+                    panel.select_by_user_data(&name);
+                }
+                self.notify(true, format!("Created tag #{name}"));
+            }
+            Err(e) => {
+                tracing::warn!(target: "codemark::ui", error = %e, "creating tag failed");
+                self.notify(false, format!("Can't create tag: {e}"));
+            }
+        }
+    }
+
+    /// Rename a tag in every checked repo that has it. A checked filter on the
+    /// old name moves to the new one.
+    fn rename_tag_everywhere(&mut self, old: &str, new: &str) {
+        let was_checked = self
+            .left_pane
+            .filters_panel
+            .get_list_panel_mut(FiltersTab::Tags.index())
+            .is_some_and(|p| p.active_items().iter().any(|t| t == old));
+        let mut renamed = 0;
+        let mut errors = Vec::new();
+        for (root, db) in self.workspace.dbs() {
+            match db.tag_exists(old) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(e) => {
+                    errors.push(format!("{}: {e}", repo_label(root)));
+                    continue;
+                }
+            }
+            match db.rename_tag(old, new) {
+                Ok(_) => renamed += 1,
+                Err(e) => errors.push(format!("{}: {e}", repo_label(root))),
+            }
+        }
+        tracing::debug!(target: "codemark::ui", %old, %new, renamed, failed = errors.len(), "tag renamed");
+
+        self.refresh_all_panels();
+        if let Some(panel) =
+            self.left_pane.filters_panel.get_list_panel_mut(FiltersTab::Tags.index())
+        {
+            if was_checked {
+                panel.activate_by_user_data(new);
+            }
+            panel.select_by_user_data(new);
+        }
+        if was_checked {
+            self.update_tours_collections();
+        }
+
+        if !errors.is_empty() {
+            self.notify(false, format!("Can't rename #{old}: {}", errors.join("; ")));
+        } else if renamed == 0 {
+            self.notify(false, format!("Tag #{old} no longer exists"));
+        } else {
+            self.notify(true, format!("Renamed #{old} to #{new}"));
+        }
+    }
+
+    /// Delete a tag from the given repos (pinned when the dialog opened).
+    /// Repos that have left the scope since are opened directly.
+    pub(super) fn delete_tag_everywhere(&mut self, name: &str, repo_roots: &[PathBuf]) {
+        let mut errors = Vec::new();
+        for root in repo_roots {
+            let result = match self.workspace.get(root) {
+                Some(db) => db.delete_tag(name),
+                None => Database::open(&root.join(".codemark").join("codemark.db"))
+                    .and_then(|db| db.delete_tag(name)),
+            };
+            if let Err(e) = result {
+                errors.push(format!("{}: {e}", repo_label(root)));
+            }
+        }
+        tracing::debug!(target: "codemark::ui", tag = %name, repos = repo_roots.len(), failed = errors.len(), "tag deleted");
+        // A checked filter on the tag disappears with its row in the refresh.
+        self.refresh_all_panels();
+        if errors.is_empty() {
+            self.notify(true, format!("Deleted tag #{name}"));
+        } else {
+            self.notify(false, format!("Can't delete #{name}: {}", errors.join("; ")));
+        }
+    }
+
+    /// Bindings shown while the tag input is open.
+    pub(super) fn tag_input_bindings() -> [(&'static str, &'static str); 3] {
+        [("type", "Tag name"), ("Enter", "Save"), ("Esc", "Cancel")]
+    }
+
+    /// Render the tag input (if open) centered over `area`.
+    pub(super) fn render_tag_input(&self, area: Rect, buf: &mut Buffer) {
+        if let Some(input) = &self.tag_input {
+            render_input(input, area, buf);
+        }
+    }
+}
+
+fn render_input(input: &TagInput, area: Rect, buf: &mut Buffer) {
+    let palette = crate::theme::palette();
+    let width = (area.width.saturating_mul(3) / 5).clamp(30.min(area.width), 60);
+    let height = 4.min(area.height);
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    crate::selection::clear_popup(popup, buf);
+    let title = match &input.kind {
+        TagInputKind::Create => " New tag ".to_string(),
+        TagInputKind::Rename { old } => format!(" Rename #{old} "),
+    };
+    let block = Block::bordered()
+        .border_type(crate::browser::tabs::popup_border_type())
+        .title(title)
+        .title_style(Style::default().bold())
+        .border_style(Style::default().fg(palette.accent));
+    let inner = block.inner(popup);
+    block.render(popup, buf);
+    if inner.height == 0 {
+        return;
+    }
+    let line = Line::from(vec![
+        Span::styled("#", Style::default().fg(palette.accent).bold()),
+        Span::raw(input.text().to_string()),
+        Span::styled("█", Style::default().fg(palette.accent)),
+    ]);
+    buf.set_line(inner.x, inner.y, &line, inner.width);
+    if inner.height < 2 {
+        return;
+    }
+    let hint = match input.hint() {
+        Ok(msg) => Span::styled(msg, Style::default().fg(palette.dim)),
+        Err(msg) => Span::styled(msg, Style::default().fg(palette.error)),
+    };
+    buf.set_line(inner.x, inner.y + 1, &Line::from(hint), inner.width);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{Event, EventHandler, EventHandlerConfig};
+    use codemark_core::engine::bookmark::{Collection, CollectionTag, Visibility};
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::from(code)
+    }
+
+    fn type_str(layout: &mut BrowserLayout, s: &str) {
+        for c in s.chars() {
+            layout.handle_event(&Event::Key(key(KeyCode::Char(c))));
+        }
+    }
+
+    #[test]
+    fn the_input_validates_and_explains_what_saving_does() {
+        let existing = vec!["auth".to_string(), "perf".to_string()];
+        let mut create = TagInput::create(existing.clone());
+        assert!(create.hint().is_err(), "empty");
+        create.push_str("Auth");
+        assert_eq!(create.hint(), Err("#auth already exists".into()));
+        assert_eq!(create.handle_key(&key(KeyCode::Enter)), TagInputOutcome::Continue);
+        create.handle_key(&key(KeyCode::Char('n')));
+        assert_eq!(create.hint(), Ok("Creates #authn".into()));
+        create.push_str(" x");
+        assert!(create.hint().unwrap_err().contains("whitespace"));
+
+        let mut rename = TagInput::rename("auth".into(), existing);
+        assert_eq!(rename.text(), "auth", "pre-filled");
+        assert_eq!(rename.hint(), Err("Type a new name".into()));
+        rename.handle_key(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        rename.push_str("PERF");
+        assert_eq!(rename.hint(), Ok("Merges #auth into the existing #perf".into()));
+        assert_eq!(rename.handle_key(&key(KeyCode::Enter)), TagInputOutcome::Submit("perf".into()));
+        assert_eq!(rename.handle_key(&key(KeyCode::Esc)), TagInputOutcome::Cancel);
+    }
+
+    /// A git-less repo root with an initialized database.
+    fn repo(name: &str, parent: &Path) -> PathBuf {
+        let root = parent.join(name);
+        std::fs::create_dir_all(root.join(".codemark")).unwrap();
+        Database::create(&root.join(".codemark").join("codemark.db")).unwrap();
+        root
+    }
+
+    fn open(root: &Path) -> Database {
+        Database::open(&root.join(".codemark").join("codemark.db")).unwrap()
+    }
+
+    fn collection(id: &str) -> Collection {
+        Collection {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: None,
+            visibility: Visibility::Private,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            created_by: None,
+            created_branch: None,
+            published_at: None,
+            published_commit_sha: None,
+            repo_url: None,
+            repo_id: None,
+            status: None,
+            health: None,
+            health_computed_at: None,
+            updated_at: None,
+            imported_from_url: None,
+            prompt: None,
+        }
+    }
+
+    fn tag_collection(db: &Database, id: &str, tag: &str) {
+        db.insert_collection(&collection(id)).unwrap();
+        db.insert_collection_tag(&CollectionTag {
+            collection_id: id.into(),
+            tag: tag.into(),
+            added_at: "2026-01-01T00:00:00Z".into(),
+            added_by: None,
+        })
+        .unwrap();
+    }
+
+    /// A layout over repo `a` (focused), optionally with `b` checked too, with
+    /// the Tags tab focused.
+    fn layout(dir: &Path, with_b: bool) -> (BrowserLayout, PathBuf, PathBuf) {
+        let (a, b) = (repo("a", dir), repo("b", dir));
+        let handler = EventHandler::new(EventHandlerConfig::default()).unwrap();
+        let mut layout = BrowserLayout::new(open(&a), handler);
+        if with_b {
+            layout.workspace.set_scope(&[a.clone(), b.clone()]).unwrap();
+            layout.workspace.set_focus(a.clone());
+        }
+        layout.refresh_all_panels();
+        layout.set_focus(FocusArea::FiltersPanel);
+        layout.left_pane.filters_panel.tabs.set_selected(FiltersTab::Tags.index());
+        (layout, a, b)
+    }
+
+    fn select_tag(layout: &mut BrowserLayout, name: &str) {
+        layout.refresh_tags();
+        let panel = layout.left_pane.filters_panel.get_list_panel_mut(0).unwrap();
+        assert!(panel.select_by_user_data(name), "#{name} is listed");
+    }
+
+    fn tag_rows(layout: &mut BrowserLayout) -> Vec<(String, Option<String>)> {
+        layout.refresh_tags();
+        layout
+            .left_pane
+            .filters_panel
+            .get_list_panel_mut(0)
+            .unwrap()
+            .all_items()
+            .iter()
+            .filter_map(|i| i.user_data.clone().map(|u| (u, i.get_metadata().map(str::to_string))))
+            .collect()
+    }
+
+    #[test]
+    fn n_creates_a_tag_that_nothing_uses_yet() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _rt = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut layout, a, _) = layout(dir.path(), false);
+        layout.handle_event(&Event::Key(key(KeyCode::Char('n'))));
+        assert!(layout.has_active_dialog(), "the input is modal");
+        type_str(&mut layout, "Needs-Review");
+        layout.handle_event(&Event::Key(key(KeyCode::Enter)));
+        assert!(!layout.has_active_dialog());
+        assert!(open(&a).tag_exists("needs-review").unwrap());
+        assert_eq!(tag_rows(&mut layout), vec![("needs-review".into(), Some("0".into()))]);
+    }
+
+    #[test]
+    fn esc_closes_the_input_without_creating() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _rt = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut layout, a, _) = layout(dir.path(), false);
+        layout.handle_event(&Event::Key(key(KeyCode::Char('n'))));
+        type_str(&mut layout, "wip");
+        layout.handle_event(&Event::Key(key(KeyCode::Esc)));
+        assert!(!layout.has_active_dialog());
+        assert!(open(&a).list_tags_with_usage().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rename_merges_in_every_checked_repo_and_moves_the_filter() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _rt = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut layout, a, b) = layout(dir.path(), true);
+        tag_collection(&open(&a), "ca", "authn");
+        tag_collection(&open(&b), "cb", "authn");
+        tag_collection(&open(&b), "cb2", "auth");
+        select_tag(&mut layout, "authn");
+        layout
+            .left_pane
+            .filters_panel
+            .get_list_panel_mut(0)
+            .unwrap()
+            .activate_by_user_data("authn");
+
+        layout.handle_event(&Event::Key(key(KeyCode::Char('R'))));
+        layout.handle_event(&Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
+        type_str(&mut layout, "auth");
+        layout.handle_event(&Event::Key(key(KeyCode::Enter)));
+
+        for root in [&a, &b] {
+            assert!(!open(root).tag_exists("authn").unwrap());
+            assert!(open(root).tag_exists("auth").unwrap());
+        }
+        let checked = layout.left_pane.filters_panel.get_list_panel_mut(0).unwrap().active_items();
+        assert_eq!(checked, vec!["auth".to_string()], "the checkmark follows the new name");
+        assert_eq!(tag_rows(&mut layout), vec![("auth".into(), Some("3".into()))]);
+    }
+
+    #[test]
+    fn delete_asks_first_and_names_the_repos() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _rt = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut layout, a, b) = layout(dir.path(), true);
+        tag_collection(&open(&a), "ca", "wip");
+        open(&b).create_tag("wip", None).unwrap();
+        select_tag(&mut layout, "wip");
+        layout.left_pane.filters_panel.get_list_panel_mut(0).unwrap().activate_by_user_data("wip");
+
+        layout.handle_event(&Event::Key(key(KeyCode::Char('d'))));
+        let dialog = layout.dialog.as_ref().expect("confirmation");
+        assert_eq!(dialog.title, "Delete Tag");
+        assert!(
+            dialog.message.contains("Used by 1 collection, 0 bookmarks in a, b"),
+            "{}",
+            dialog.message
+        );
+
+        // Cancel keeps it.
+        layout.handle_event(&Event::Key(key(KeyCode::Esc)));
+        assert!(open(&a).tag_exists("wip").unwrap());
+
+        // Confirm deletes it everywhere and drops the checked filter.
+        layout.handle_event(&Event::Key(key(KeyCode::Char('d'))));
+        layout.handle_event(&Event::Key(key(KeyCode::Tab)));
+        layout.handle_event(&Event::Key(key(KeyCode::Enter)));
+        for root in [&a, &b] {
+            assert!(!open(root).tag_exists("wip").unwrap());
+        }
+        assert!(open(&a).list_collection_tags().unwrap().is_empty());
+        let checked = layout.left_pane.filters_panel.get_list_panel_mut(0).unwrap().active_items();
+        assert!(checked.is_empty(), "the checkmark goes with the tag");
+    }
+
+    #[test]
+    fn tag_keys_need_a_tag_under_the_cursor() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _rt = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut layout, _, _) = layout(dir.path(), false);
+        // Only the "No tags found" row.
+        layout.handle_event(&Event::Key(key(KeyCode::Char('R'))));
+        layout.handle_event(&Event::Key(key(KeyCode::Char('d'))));
+        assert!(!layout.has_active_dialog());
+    }
+
+    #[test]
+    fn counts_follow_the_content_tab_and_unused_tags_are_listed() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _rt = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut layout, a, _) = layout(dir.path(), false);
+        tag_collection(&open(&a), "ca", "auth");
+        open(&a).create_tag("idle", None).unwrap();
+        let collections = layout.tab_position(super::super::ContentTab::Collections);
+        layout.left_pane.content_panel.tabs.set_selected(collections);
+        assert_eq!(
+            tag_rows(&mut layout),
+            vec![("auth".into(), Some("1".into())), ("idle".into(), Some("0".into()))]
+        );
+    }
+}

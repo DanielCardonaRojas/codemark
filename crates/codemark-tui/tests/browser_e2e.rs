@@ -1138,3 +1138,36 @@ async fn mouse_drag_selects_text_within_one_pane() {
         Some("fn main() {\n    println!(\"hi\");\n}")
     );
 }
+
+/// The Tags tab lists every tag with how many of the active tab's items use
+/// it; a tag nothing uses yet is still listed (dimmed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tags_tab_lists_usage_counts_and_unused_tags() {
+    use codemark_core::engine::bookmark::Tag;
+    let sandbox = Sandbox::with_bookmarks([
+        sample_bookmark("bm-1", "fn main", "src/main.rs"),
+        sample_bookmark("bm-2", "struct Config", "src/config.rs"),
+    ]);
+    sandbox.write_repo_file("src/main.rs", "fn main() {\n    println!(\"hi\");\n}\n");
+    sandbox.write_repo_file("src/config.rs", "struct Config {\n    name: String,\n}\n");
+    for (bookmark_id, tag) in [("bm-1", "Auth"), ("bm-2", "auth"), ("bm-2", "config")] {
+        sandbox
+            .db
+            .insert_tag(&Tag {
+                bookmark_id: bookmark_id.into(),
+                tag: tag.into(),
+                added_at: "2026-01-01T00:00:00Z".into(),
+                added_by: None,
+            })
+            .expect("seed tag");
+    }
+    sandbox.db.create_tag("needs-review", None).expect("create unused tag");
+    sandbox.write_legacy_tab_order_config();
+    let (mut layout, _sandbox) = make_layout(sandbox);
+    assert_eq!(layout.content_tab(), Some(ContentTab::Bookmarks));
+
+    key_char(&mut layout, '2');
+    assert_eq!(layout.focus(), FocusArea::FiltersPanel);
+
+    insta::assert_snapshot!(left_pane_text(&layout, 100, 30));
+}
