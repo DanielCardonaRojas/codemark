@@ -78,6 +78,8 @@ impl BrowserLayout {
                 Event::Paste(text) => {
                     if let Some(picker) = self.branch_picker.as_mut() {
                         picker.push_str(text);
+                    } else if let Some(input) = self.tag_input.as_mut() {
+                        input.push_str(text);
                     } else {
                         self.paste_into_comment_draft(text);
                     }
@@ -1648,6 +1650,30 @@ impl BrowserLayout {
                 if self.should_handle_keybindings() && self.focus == FocusArea::ContentPanel =>
             {
                 return self.handle_delete_key();
+            }
+            // On the Filters panel's Tags tab: `n` creates a tag, `R` renames
+            // the selected one and `d` deletes it.
+            ratatui::crossterm::event::KeyCode::Char('n')
+                if key.modifiers.is_empty()
+                    && self.should_handle_keybindings()
+                    && self.tags_tab_focused() =>
+            {
+                return Some(self.open_tag_create());
+            }
+            ratatui::crossterm::event::KeyCode::Char('R')
+                if self.should_handle_keybindings()
+                    && self.tags_tab_focused()
+                    && self.open_tag_rename() =>
+            {
+                return Some(true);
+            }
+            ratatui::crossterm::event::KeyCode::Char('d')
+                if key.modifiers.is_empty()
+                    && self.should_handle_keybindings()
+                    && self.tags_tab_focused()
+                    && self.confirm_delete_tag() =>
+            {
+                return Some(true);
             }
             // In the code preview, `c` comments on the code under the cursor,
             // `r` replies to the comment the cursor is on and `d` deletes it.
