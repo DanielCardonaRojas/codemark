@@ -19,6 +19,9 @@ impl BrowserLayout {
         if self.tag_input.is_some() {
             return Self::tag_input_bindings().to_vec();
         }
+        if self.tag_picker.is_some() {
+            return Self::tag_picker_bindings().to_vec();
+        }
         // A modal dialog only accepts button navigation/activation.
         if self.has_active_dialog() {
             return vec![("←/→", "Select button"), ("Enter", "Activate"), ("Esc", "Cancel")];
@@ -102,6 +105,7 @@ impl BrowserLayout {
                         }
                         bindings.push(("c", "Copy to branch"));
                         bindings.push(("m", "Move to branch"));
+                        bindings.push(("t", "Tag collection"));
                         bindings.push(("d", "Delete collection"));
                         bindings.push(("H", "Heal all"));
                         bindings.push(("S", "Sort"));
@@ -216,6 +220,12 @@ impl BrowserLayout {
                 .map(|(k, d)| KeyBinding::new(k, d))
                 .collect();
         }
+        if self.tag_picker.is_some() {
+            return Self::tag_picker_bindings()
+                .into_iter()
+                .map(|(k, d)| KeyBinding::new(k, d))
+                .collect();
+        }
         // A modal dialog only accepts button navigation/activation.
         if self.has_active_dialog() {
             return vec![
@@ -301,6 +311,7 @@ impl BrowserLayout {
                         }
                         bindings.push(KeyBinding::new("m", "Move").with_priority(80));
                         bindings.push(KeyBinding::new("c", "Copy").with_priority(78));
+                        bindings.push(KeyBinding::new("t", "Tag").with_priority(77));
                         bindings.push(KeyBinding::new("d", "Delete").with_priority(75));
                         bindings.push(
                             KeyBinding::new("H", "Heal all").with_priority(HIDDEN_BINDING_PRIORITY),
