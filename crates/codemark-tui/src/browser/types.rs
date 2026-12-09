@@ -5,7 +5,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 /// An external command to be executed by the TUI host.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalCommand {
     /// The program to execute
     pub program: String,
@@ -15,6 +15,12 @@ pub struct ExternalCommand {
     pub should_wait: bool,
     /// Working directory to run the program in (`None` = inherit the TUI's).
     pub cwd: Option<String>,
+}
+
+impl From<codemark_core::config::EditorCommand> for ExternalCommand {
+    fn from(cmd: codemark_core::config::EditorCommand) -> Self {
+        Self { program: cmd.program, args: cmd.args, should_wait: cmd.should_wait, cwd: cmd.cwd }
+    }
 }
 
 /// Result of a heal operation that can be displayed as a notification.

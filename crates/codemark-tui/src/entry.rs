@@ -411,8 +411,9 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
                                 if key.code == event::KeyCode::Char('q') {
                                     state.quit();
                                 } else {
-                                    let config = layout.config_info();
-                                    let action = settings.handle_key(key.code, &config);
+                                    let (config, open_config) = layout.config_info_with_open();
+                                    let action =
+                                        settings.handle_key(key.code, &config, &open_config);
                                     // An explicit refresh (`r` on Languages) covers
                                     // what is installed too: re-scan the grammar
                                     // cache — another process may have changed it
@@ -921,6 +922,9 @@ fn run_settings_action(
                 let _ = events.send(Event::GrammarInstalled { name, result });
             });
         }
+        SettingsAction::OpenExternal(cmd) => {
+            layout.set_pending_command(cmd);
+        }
         SettingsAction::Handled | SettingsAction::Unhandled => {}
     }
 }
@@ -1049,5 +1053,36 @@ mod tests {
         assert!(is_ctrl_c(&key(KeyCode::Char('c'), KeyModifiers::CONTROL)));
         assert!(!is_ctrl_c(&key(KeyCode::Char('c'), KeyModifiers::NONE)));
         assert!(!is_ctrl_c(&Event::FocusGained));
+    }
+
+    #[test]
+    fn open_external_settings_action_queues_pending_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let codemark_dir = dir.path().join(".codemark");
+        std::fs::create_dir_all(&codemark_dir).expect("create .codemark");
+        let db = codemark_core::storage::db::Database::open(&codemark_dir.join("codemark.db"))
+            .expect("open db");
+        let handler =
+            crate::event::EventHandler::new(EventHandlerConfig::default()).expect("event handler");
+        let mut layout = BrowserLayout::new(db, handler);
+        let mut notification = None;
+        let client: Result<codemark_core::grammar::registry_source::RegistryClient, String> =
+            Err("unused".to_string());
+
+        let expected = crate::browser::ExternalCommand {
+            program: "nvim".to_string(),
+            args: vec!["/tmp/config.toml".to_string()],
+            should_wait: true,
+            cwd: None,
+        };
+        run_settings_action(
+            crate::settings::SettingsAction::OpenExternal(expected.clone()),
+            &mut layout,
+            &mut notification,
+            &client,
+        );
+
+        assert_eq!(layout.take_pending_command(), Some(expected));
+        assert!(notification.is_none());
     }
 }

@@ -56,6 +56,12 @@ gui = ["xed", "code", "idea", "subl", "typora"]
 
 **Resolution order:** extension-specific → `default` → `$EDITOR` env → `"vim"`.
 
+Pressing `Enter` on a file row in the TUI's **Settings → Configuration** tab
+(such as `config.toml`, the database, or logs) uses `[open.extensions]` →
+`[open]` `default` with `{LINE_START}`/`{LINE_END}` = `1` and `{ID}` = `""`,
+falling back to the OS default handler when neither is configured. Directory
+rows always open with the OS default file manager.
+
 | Placeholder | Expands to |
 |-------------|-----------|
 | `{FILE}` | Absolute path to the file |

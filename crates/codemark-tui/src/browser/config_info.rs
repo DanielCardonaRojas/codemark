@@ -56,6 +56,10 @@ fn executable_row() -> (String, Option<String>) {
     (abbreviate(&exe), dir)
 }
 
+/// A labeled row shown in the Settings overlay's Configuration tab:
+/// `(label, display_value, optional_open_target_path)`.
+pub type ConfigRow = (&'static str, String, Option<String>);
+
 impl BrowserLayout {
     /// Re-apply the active syntax theme to the right-pane code previews.
     ///
@@ -71,10 +75,23 @@ impl BrowserLayout {
     /// Each entry is a `(label, value)` pair; missing paths render as
     /// `<unavailable>` rather than being omitted, so the set of rows is stable.
     /// Paths under the home directory are abbreviated with `~`.
-    pub fn config_info(&self) -> Vec<(&'static str, String, Option<String>)> {
+    pub fn config_info(&self) -> Vec<ConfigRow> {
+        self.config_info_with_open().0
+    }
+
+    /// Load the active layered `[open]` configuration (global + repo-local).
+    pub fn open_config(&self) -> codemark_core::config::OpenConfig {
+        self.db().path().parent().map(Config::load_layered).unwrap_or_else(Config::load_global).open
+    }
+
+    /// Build the Configuration tab rows alongside the active layered `[open]`
+    /// config from a single config load.
+    pub(crate) fn config_info_with_open(
+        &self,
+    ) -> (Vec<ConfigRow>, codemark_core::config::OpenConfig) {
         let db_path = self.db().path();
         let codemark_dir = db_path.parent();
-        let config = codemark_dir.map(Config::load_layered).unwrap_or_default();
+        let config = codemark_dir.map(Config::load_layered).unwrap_or_else(Config::load_global);
 
         let path_tuple = |p: Option<std::path::PathBuf>| {
             p.map(|p| (abbreviate(&p), Some(p.to_string_lossy().to_string())))
@@ -133,6 +150,37 @@ impl BrowserLayout {
             .collect::<Vec<_>>()
             .join(", ");
         rows.push(("Content tab order", tab_order, None));
-        rows
+        (rows, config.open)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{EventHandler, EventHandlerConfig};
+    use codemark_core::storage::db::Database;
+
+    #[test]
+    fn config_info_with_open_loads_repo_local_open_overrides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let codemark_dir = dir.path().join(".codemark");
+        std::fs::create_dir_all(&codemark_dir).expect("create .codemark");
+        std::fs::write(
+            codemark_dir.join("config.toml"),
+            "[open.extensions]\ntoml = \"hx {FILE}\"\n",
+        )
+        .expect("write local config");
+
+        let db = Database::open(&codemark_dir.join("codemark.db")).expect("open db");
+        let handler = EventHandler::new(EventHandlerConfig::default()).expect("event handler");
+        let layout = BrowserLayout::new(db, handler);
+
+        let (rows, open_config) = layout.config_info_with_open();
+        assert!(rows.iter().any(|(label, _, path)| *label == "Global config" && path.is_some()));
+        assert_eq!(open_config.extensions.get("toml").map(String::as_str), Some("hx {FILE}"));
+        assert_eq!(
+            layout.open_config().extensions.get("toml").map(String::as_str),
+            Some("hx {FILE}")
+        );
     }
 }

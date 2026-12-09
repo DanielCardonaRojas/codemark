@@ -883,6 +883,11 @@ impl BrowserLayout {
         self.right_pane.steps.tabs.set_tab_label(0, label);
     }
 
+    /// Queue an external command to be executed by the TUI host.
+    pub fn set_pending_command(&mut self, cmd: ExternalCommand) {
+        self.pending_command = Some(cmd);
+    }
+
     /// Take the pending external command, if any.
     pub fn take_pending_command(&mut self) -> Option<ExternalCommand> {
         self.pending_command.take()
