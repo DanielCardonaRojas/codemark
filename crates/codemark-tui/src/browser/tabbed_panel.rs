@@ -454,25 +454,32 @@ impl TabbedPanel {
     }
 
     /// Build merged tags and branches items across multiple databases.
+    ///
+    /// Tags come from each repo's tags table, merged by name (a tag's name is
+    /// its identity across repos). Every tag is listed whichever content tab is
+    /// active; the count beside it is how many of that tab's items use it, and
+    /// tags nothing on the tab uses are dimmed.
     pub fn build_tags_branches_items<'a>(
         dbs: impl Iterator<Item = &'a Database>,
         active_tab: ContentTab,
     ) -> (Vec<PanelItem>, Vec<PanelItem>) {
-        let mut all_tags = std::collections::HashSet::new();
+        // name -> (collections, bookmarks), summed across repos.
+        let mut all_tags: std::collections::BTreeMap<String, (usize, usize)> =
+            std::collections::BTreeMap::new();
         let mut all_branches = std::collections::HashSet::new();
         let mut tag_errors = Vec::new();
         let mut branch_errors = Vec::new();
 
         for db in dbs {
-            match active_tab {
-                ContentTab::Bookmarks => match db.list_bookmark_tags() {
-                    Ok(tags) => all_tags.extend(tags),
-                    Err(e) => tag_errors.push(e.to_string()),
-                },
-                ContentTab::Collections | ContentTab::Tours => match db.list_collection_tags() {
-                    Ok(tags) => all_tags.extend(tags),
-                    Err(e) => tag_errors.push(e.to_string()),
-                },
+            match db.list_tags_with_usage() {
+                Ok(tags) => {
+                    for t in tags {
+                        let usage = all_tags.entry(t.name).or_default();
+                        usage.0 += t.collections;
+                        usage.1 += t.bookmarks;
+                    }
+                }
+                Err(e) => tag_errors.push(e.to_string()),
             }
             match db.list_all_branches() {
                 Ok(branches) => all_branches.extend(branches),
@@ -480,24 +487,28 @@ impl TabbedPanel {
             }
         }
 
+        let palette = crate::theme::palette();
         let tags = if !tag_errors.is_empty() && all_tags.is_empty() {
             vec![
                 PanelItem::new(format!("Error: {}", tag_errors.join(", ")))
                     .no_health()
-                    .color(crate::theme::palette().error),
+                    .color(palette.error),
             ]
         } else if all_tags.is_empty() {
-            vec![PanelItem::new("No tags found").no_health().color(crate::theme::palette().dim)]
+            vec![PanelItem::new("No tags found").no_health().color(palette.dim)]
         } else {
-            let mut sorted_tags: Vec<_> = all_tags.into_iter().collect();
-            sorted_tags.sort();
-            sorted_tags
+            all_tags
                 .into_iter()
-                .map(|tag| {
+                .map(|(tag, (collections, bookmarks))| {
+                    let uses = match active_tab {
+                        ContentTab::Bookmarks => bookmarks,
+                        ContentTab::Collections | ContentTab::Tours => collections,
+                    };
                     PanelItem::new(format!("#{tag}"))
                         .user_data(tag)
+                        .metadata(uses.to_string())
                         .no_health()
-                        .color(crate::theme::palette().marker)
+                        .color(if uses == 0 { palette.dim } else { palette.marker })
                 })
                 .collect()
         };

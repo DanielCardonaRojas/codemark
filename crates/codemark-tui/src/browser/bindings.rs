@@ -16,6 +16,9 @@ impl BrowserLayout {
         if self.branch_picker.is_some() {
             return Self::branch_picker_bindings().to_vec();
         }
+        if self.tag_input.is_some() {
+            return Self::tag_input_bindings().to_vec();
+        }
         // A modal dialog only accepts button navigation/activation.
         if self.has_active_dialog() {
             return vec![("←/→", "Select button"), ("Enter", "Activate"), ("Esc", "Cancel")];
@@ -72,6 +75,11 @@ impl BrowserLayout {
             FocusArea::FiltersPanel => {
                 bindings.push(("Enter", "Toggle filter"));
                 bindings.push(("Space", "Toggle filter"));
+                if self.tags_tab_focused() {
+                    bindings.push(("n", "New tag"));
+                    bindings.push(("R", "Rename tag (onto an existing one merges)"));
+                    bindings.push(("d", "Delete tag"));
+                }
                 bindings.push(("+", "Increase pane"));
                 bindings.push(("_", "Decrease pane"));
             }
@@ -202,6 +210,12 @@ impl BrowserLayout {
                 .map(|(k, d)| KeyBinding::new(k, d))
                 .collect();
         }
+        if self.tag_input.is_some() {
+            return Self::tag_input_bindings()
+                .into_iter()
+                .map(|(k, d)| KeyBinding::new(k, d))
+                .collect();
+        }
         // A modal dialog only accepts button navigation/activation.
         if self.has_active_dialog() {
             return vec![
@@ -258,6 +272,11 @@ impl BrowserLayout {
                 bindings.push(
                     KeyBinding::new("Enter", "Filter").with_priority(HIDDEN_BINDING_PRIORITY),
                 );
+                if self.tags_tab_focused() {
+                    bindings.push(KeyBinding::new("n", "New").with_priority(90));
+                    bindings.push(KeyBinding::new("R", "Rename").with_priority(85));
+                    bindings.push(KeyBinding::new("d", "Delete").with_priority(80));
+                }
                 bindings.push(KeyBinding::new("+/-", "Resize").with_priority(20));
             }
             FocusArea::ContentPanel => {

@@ -1,0 +1,34 @@
+---
+source: crates/codemark-tui/tests/browser_e2e.rs
+expression: "left_pane_text(&layout, 100, 30)"
+---
+╭──────────────────────────────────────╮
+│ Search...              [ FTS | Sem ] │
+╰──────────────────────────────────────╯
+╭──Repos  Owners  Auth ────────────[1]─╮
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+╰──────────────────────────────────────╯
+┏━━Tags ━━━━━━━━━━━━━━━━━━━━━━━━━━━[2]━┓
+┃  #auth 2                             ┃
+┃  #config 1                           ┃
+┃  #needs-review 0                     ┃
+┃                                      ┃
+┃                                      ┃
+┃                                      ┃
+┃                                      ┃
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 1 of 3 ┛
+╭──Bookmarks  Collections ──────  [3]─╮
+│  ● src/main.rs fn main               │
+│  ● src/config.rs struct Config       │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+╰────────────────────────────── 1 of 2 ╯

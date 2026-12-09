@@ -15,6 +15,7 @@ mod right_pane;
 mod search;
 mod tabbed_panel;
 pub(crate) mod tabs;
+mod tag_manager;
 mod text_area;
 mod transfer;
 mod types;
@@ -26,6 +27,7 @@ pub use right_pane::{RightPane, RightPaneFocus};
 pub use search::{SearchBar, SearchMode};
 pub use tabbed_panel::{TabbedPanel, bookmark_to_panel_item};
 pub use tabs::{ContentTab, ContentTabOrder, ContextTab, FiltersTab, Tab, TabSelection};
+pub use tag_manager::{TagInput, TagInputKind};
 pub use transfer::{BranchPicker, TransferKind, TransferPlanned};
 pub use types::{
     ConfirmDialog, DetailsPaneSize, DialogAction, DialogButton, ExternalCommand, FocusArea,
@@ -294,6 +296,9 @@ pub struct BrowserLayout {
     /// Branch picker for copying/moving a collection (`c` / `m`). Modal like
     /// `dialog`; the two are never open at once.
     branch_picker: Option<BranchPicker>,
+    /// Name input for creating or renaming a tag on the Tags tab (`n` / `R`).
+    /// Modal like `dialog`.
+    tag_input: Option<TagInput>,
     /// Comment being written from the code preview (`c` / `r`). Modal like
     /// `dialog`.
     comment_draft: Option<comment_draft::CommentDraft>,
@@ -456,6 +461,7 @@ impl BrowserLayout {
             last_step_move_tick: None,
             dialog: None,
             branch_picker: None,
+            tag_input: None,
             comment_draft: None,
             transfer_planning: false,
             queued_dialog: None,
@@ -3620,6 +3626,7 @@ impl BrowserLayout {
         // Modal dialogs draw last so they overlay every pane.
         self.render_dialog(area, buf);
         self.render_branch_picker(area, buf);
+        self.render_tag_input(area, buf);
         self.render_comment_draft(area, buf);
     }
 }

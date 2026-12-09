@@ -18,7 +18,10 @@ impl BrowserLayout {
     /// While true, the dialog captures all key input and the rest of the
     /// layout (and global keybindings) must not act on events.
     pub fn has_active_dialog(&self) -> bool {
-        self.dialog.is_some() || self.branch_picker.is_some() || self.comment_draft.is_some()
+        self.dialog.is_some()
+            || self.branch_picker.is_some()
+            || self.tag_input.is_some()
+            || self.comment_draft.is_some()
     }
 
     /// Show a confirmation dialog for the given action.
@@ -40,6 +43,9 @@ impl BrowserLayout {
     pub(super) fn handle_dialog_key(&mut self, key: &ratatui::crossterm::event::KeyEvent) -> bool {
         if self.branch_picker.is_some() {
             return self.handle_branch_picker_key(key);
+        }
+        if self.tag_input.is_some() {
+            return self.handle_tag_input_key(key);
         }
         if self.comment_draft.is_some() {
             self.handle_comment_draft_key(key);
@@ -106,6 +112,11 @@ impl BrowserLayout {
                 }
                 let message = result.unwrap_or_else(|e| e);
                 self.pending_notification = Some(HealNotification { message, success });
+                return;
+            }
+            DialogAction::DeleteTag { name, repo_roots } => {
+                // Reports its own outcome and refreshes the panels.
+                self.delete_tag_everywhere(name, repo_roots);
                 return;
             }
             DialogAction::DeleteBookmark { id, repo_root } => {

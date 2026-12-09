@@ -103,6 +103,9 @@ pub enum DialogAction {
         mode: codemark_core::engine::transfer::TransferMode,
         db_path: std::path::PathBuf,
     },
+    /// Delete a tag (and every use of it) from the repos that had it when the
+    /// dialog opened.
+    DeleteTag { name: String, repo_roots: Vec<std::path::PathBuf> },
 }
 
 impl DialogAction {
@@ -114,6 +117,7 @@ impl DialogAction {
             Self::DeleteCollection { .. } => "delete_collection",
             Self::DeleteCommentThread { .. } => "delete_comment_thread",
             Self::ApplyTransfer { .. } => "apply_transfer",
+            Self::DeleteTag { .. } => "delete_tag",
         }
     }
 }
