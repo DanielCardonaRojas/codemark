@@ -364,6 +364,21 @@ impl BrowserLayout {
             return;
         }
         let db = self.workspace.db_for(draft.repo_root.as_deref());
+        // An `@name` must find a Claude Code session started since the last
+        // 5 s refresh: mirror the repo's sessions before routing. Only file
+        // reads (and a cached git call); no socket I/O on this thread.
+        if !matches!(draft.kind, DraftKind::Edit { .. })
+            && !codemark_core::engine::agent::mentions(&body).is_empty()
+        {
+            let root = codemark_core::storage::Workspace::project_root(db);
+            let found = codemark_agents::claude_inbox::sessions_for_repo(
+                codemark_agents::claude_inbox::list_sessions(),
+                &root,
+            );
+            if let Err(e) = codemark_agents::claude_inbox::sync(db, &found) {
+                tracing::warn!(target: "codemark::agent", error = %e, "claude session sync failed");
+            }
+        }
         let new_comment = || BookmarkComment::new(&draft.bookmark_id, comment_author(), &body);
         // `(success, message)` once written; the modal then closes.
         let written = match &draft.kind {

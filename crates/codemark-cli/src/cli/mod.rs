@@ -1282,6 +1282,11 @@ pub struct CommentReplyArgs {
     /// the thread, so the TUI stops showing them as pending.
     #[arg(long)]
     pub session: Option<String>,
+
+    /// With --session: the delivery being answered. Closes it and the ones
+    /// the session received before it; a comment pushed after it stays open.
+    #[arg(long, requires = "session")]
+    pub delivery: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]

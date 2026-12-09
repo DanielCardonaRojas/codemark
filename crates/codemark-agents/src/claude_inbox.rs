@@ -321,19 +321,21 @@ fn shell_quote(s: &str) -> String {
 /// command that answers it, wrapped as a message from `codemark`.
 pub fn envelope(event: &DeliveryEvent, session: &AgentSession, via: &ReplyVia) -> String {
     let command = format!(
-        "{} --db {} comment reply {} --session {} --created-by claude --body \"<your answer>\"",
+        "{} --db {} comment reply {} --session {} --delivery {} --created-by claude --body \"<your answer>\"",
         shell_quote(&via.exe.to_string_lossy()),
         shell_quote(&via.db.to_string_lossy()),
         event.thread_id,
         session.id,
+        event.delivery_id,
     );
     let body = format!(
         "{}\n\nThis is a code-review comment from codemark, sent to this session by the user. \
          Read the code at that location if you need to, then answer in the thread with:\n\n{command}\n\n\
-         (or the codemark_reply tool with thread_id={} if you have it). Keep the answer short, like a \
+         (or the codemark_reply tool with thread_id={} and delivery_id={} if you have it). Keep the answer short, like a \
          code-review reply, and say so if you change code because of it.",
         runtime::describe_event(event),
         event.thread_id,
+        event.delivery_id,
     );
     // The wrapper must close exactly once, after the body.
     let body = body.replace(&format!("</{WRAPPER_TAG}>"), &format!("</ {WRAPPER_TAG}>"));

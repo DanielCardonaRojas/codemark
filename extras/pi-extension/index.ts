@@ -44,7 +44,7 @@ function render(e: ReplyEvent): string {
     e.body,
     ...(history ? ["", "Thread so far:", history] : []),
     "",
-    `Answer with the codemark_reply tool, thread_id "${e.thread_id}".`,
+    `Answer with the codemark_reply tool, thread_id "${e.thread_id}", delivery_id "${e.delivery_id}".`,
   ].join("\n");
 }
 
@@ -110,10 +110,16 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "codemark_reply",
     label: "Codemark reply",
-    description: "Answer a codemark comment thread you own. Use the thread_id from the [codemark] message.",
-    parameters: Type.Object({ thread_id: Type.String(), body: Type.String() }),
+    description:
+      "Answer a codemark comment thread. Use the thread_id and delivery_id from the [codemark] message; later comments on the thread stay open for you.",
+    parameters: Type.Object({
+      thread_id: Type.String(),
+      body: Type.String(),
+      delivery_id: Type.Optional(Type.String()),
+    }),
     async execute(_id, params, signal) {
-      return run(["comment", "reply", params.thread_id, "--body", params.body], signal);
+      const delivery = params.delivery_id ? ["--delivery", params.delivery_id] : [];
+      return run(["comment", "reply", params.thread_id, "--body", params.body, ...delivery], signal);
     },
   });
 

@@ -140,7 +140,7 @@ async fn handle_reply(cli: &Cli, mode: &OutputMode, args: &CommentReplyArgs) -> 
         Some(id) => {
             let session = require_session(db, id)?;
             let root = reply.parent_id.clone().unwrap_or_default();
-            db.insert_agent_answer(&reply, &root, &session.id)?;
+            db.insert_agent_answer(&reply, &root, &session.id, args.delivery.as_deref())?;
         }
         // A person replying: queue it for the agent that owns the thread
         // and any agent it @mentions.

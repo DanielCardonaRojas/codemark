@@ -454,17 +454,27 @@ impl Database {
         answer: &BookmarkComment,
         root_id: &str,
         session_id: &str,
+        up_to: Option<&str>,
     ) -> Result<usize> {
         let tx = self.conn().unchecked_transaction()?;
         self.insert_comment(answer)?;
+        // With `up_to` (the delivery the agent is answering), close it and
+        // the ones it received before it; a later push, even one already
+        // written to its inbox, is a question it hasn't read.
         let n = self.conn().execute(
             "UPDATE agent_deliveries
              SET status = 'answered', answered_at = ?3, answer_comment_id = ?4
-             WHERE thread_id = ?1 AND session_id = ?2 AND status = 'delivered'",
-            params![root_id, session_id, now_rfc3339(), answer.id],
+             WHERE thread_id = ?1 AND session_id = ?2
+               AND (
+                    (?5 IS NULL AND status = 'delivered')
+                 OR (id = ?5 AND status IN ('queued', 'delivered'))
+                 OR (status = 'delivered'
+                     AND created_at <= (SELECT created_at FROM agent_deliveries WHERE id = ?5))
+               )",
+            params![root_id, session_id, now_rfc3339(), answer.id, up_to],
         )?;
         tx.commit()?;
-        tracing::debug!(target: "codemark::agent", thread = root_id, session = session_id, closed = n, "agent answered");
+        tracing::debug!(target: "codemark::agent", thread = root_id, session = session_id, ?up_to, closed = n, "agent answered");
         Ok(n)
     }
 
@@ -557,7 +567,7 @@ mod tests {
             parent_id: Some(root.id.clone()),
             ..BookmarkComment::new(&bm.id, "claude", "the lexer can't see the parser state")
         };
-        assert_eq!(db.insert_agent_answer(&answer, &root.id, &session.id).unwrap(), 1);
+        assert_eq!(db.insert_agent_answer(&answer, &root.id, &session.id, None).unwrap(), 1);
         let d = db.get_delivery(&d.id).unwrap().unwrap();
         assert_eq!(d.status, DeliveryStatus::Answered);
         assert_eq!(d.answer_comment_id.as_deref(), Some(answer.id.as_str()));
@@ -608,9 +618,43 @@ mod tests {
             parent_id: Some(root.id.clone()),
             ..BookmarkComment::new(&bm.id, "claude", "EOF is a token")
         };
-        assert_eq!(db.insert_agent_answer(&answer, &root.id, &session.id).unwrap(), 1);
+        assert_eq!(db.insert_agent_answer(&answer, &root.id, &session.id, None).unwrap(), 1);
         assert_eq!(db.get_delivery(&read.id).unwrap().unwrap().status, DeliveryStatus::Answered);
         assert_eq!(db.get_delivery(&unread.id).unwrap().unwrap().status, DeliveryStatus::Queued);
+    }
+
+    #[test]
+    fn an_answer_up_to_a_delivery_leaves_later_pushes_open() {
+        let db = Database::open_in_memory().unwrap();
+        let bm = bookmark(&db);
+        let session = AgentSession::new("claude-code", Some("claude".into()));
+        db.insert_agent_session(&session).unwrap();
+        let root = BookmarkComment::new(&bm.id, "claude", "This arm swallows EOF");
+        db.insert_comment(&root).unwrap();
+        db.bind_agent_thread(&root.id, &session.id).unwrap();
+        let mut ids = Vec::new();
+        for body in ["first?", "second?"] {
+            let c = BookmarkComment {
+                parent_id: Some(root.id.clone()),
+                ..BookmarkComment::new(&bm.id, "daniel", body)
+            };
+            let d = db.insert_reply_with_delivery(&c, &root.id).unwrap().unwrap();
+            // Both pushed: the second while the agent was answering the first.
+            db.transition_delivery(&d.id, DeliveryStatus::Queued, DeliveryStatus::Delivered, None)
+                .unwrap();
+            ids.push(d.id);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let answer = BookmarkComment {
+            parent_id: Some(root.id.clone()),
+            ..BookmarkComment::new(&bm.id, "claude", "answer to the first")
+        };
+        assert_eq!(
+            db.insert_agent_answer(&answer, &root.id, &session.id, Some(&ids[0])).unwrap(),
+            1
+        );
+        assert_eq!(db.get_delivery(&ids[0]).unwrap().unwrap().status, DeliveryStatus::Answered);
+        assert_eq!(db.get_delivery(&ids[1]).unwrap().unwrap().status, DeliveryStatus::Delivered);
     }
 
     #[test]

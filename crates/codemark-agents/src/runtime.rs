@@ -214,13 +214,14 @@ pub fn answer(
     session: &AgentSession,
     thread_id: &str,
     body: &str,
+    delivery_id: Option<&str>,
 ) -> Result<BookmarkComment> {
     let root = thread_root(db, thread_id)?;
     let comment = BookmarkComment {
         parent_id: Some(root.id.clone()),
         ..BookmarkComment::new(&root.bookmark_id, session.display_name(), body)
     };
-    db.insert_agent_answer(&comment, &root.id, &session.id)?;
+    db.insert_agent_answer(&comment, &root.id, &session.id, delivery_id)?;
     Ok(comment)
 }
 
@@ -304,7 +305,7 @@ pub fn format_oneline(event: &DeliveryEvent) -> String {
         }
         line.push_str(&format!(" | thread started by {}: {}", root.author, quoted));
     }
-    line.push_str(" | answer with codemark_reply");
+    line.push_str(&format!(" | answer with codemark_reply (delivery_id={})", event.delivery_id));
     line
 }
 
@@ -379,7 +380,8 @@ pub(crate) mod tests {
         assert!(claim_pending(&db, &session.id).unwrap().is_empty());
 
         // Answer by a prefix of the reply id: resolves to the root.
-        let ans = answer(&db, &session, &reply.id[..8], "The lexer has no parser state.").unwrap();
+        let ans =
+            answer(&db, &session, &reply.id[..8], "The lexer has no parser state.", None).unwrap();
         assert_eq!(ans.parent_id.as_deref(), Some(root.id.as_str()));
         assert_eq!(ans.author, "claude");
         assert_eq!(db.get_delivery(&d.id).unwrap().unwrap().status, DeliveryStatus::Answered);
@@ -441,7 +443,7 @@ pub(crate) mod tests {
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].body, "still there?");
         // Answered: gone from the inbox.
-        answer(&db, &session, &root.id, "yes").unwrap();
+        answer(&db, &session, &root.id, "yes", None).unwrap();
         assert!(open_events(&db, &session.id).unwrap().is_empty());
     }
 }

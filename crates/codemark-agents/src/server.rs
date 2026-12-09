@@ -49,7 +49,7 @@ pub fn watch_command(exe: Option<&Path>, db_path: &Path, session_id: &str) -> St
 
 const ANSWERING: &str = "Each one is a person answering a comment you left on bookmarked \
 code, or a comment that @mentions you by name. Read the code at that location if you need to, then answer with the codemark_reply \
-tool, passing the thread_id. Keep answers short, like a code-review reply. If you change \
+tool, passing the thread_id and, when the reply carries one, its delivery_id. Keep answers short, like a code-review reply. If you change \
 code because of a reply, say so in your answer.";
 
 fn starting_threads(session_id: &str) -> String {
@@ -129,8 +129,9 @@ impl AgentServer {
     fn reply(&self, args: &Value) -> std::result::Result<String, String> {
         let thread = arg_str(args, "thread_id")?;
         let body = arg_str(args, "body")?;
-        let c =
-            runtime::answer(&self.db, &self.session, thread, body).map_err(|e| e.to_string())?;
+        let delivery = args.get("delivery_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+        let c = runtime::answer(&self.db, &self.session, thread, body, delivery)
+            .map_err(|e| e.to_string())?;
         Ok(format!("Replied in thread {} (comment {}).", c.parent_id.unwrap_or_default(), c.id))
     }
 
@@ -204,7 +205,8 @@ impl Handler for AgentServer {
                 "description": "Answer a codemark comment thread, using the thread_id of a reply you received (from codemark_inbox, a watcher line or a channel event).",
                 "inputSchema": {"type": "object", "properties": {
                     "thread_id": {"type": "string", "description": "Thread (root comment) id"},
-                    "body": {"type": "string", "description": "Markdown answer"}
+                    "body": {"type": "string", "description": "Markdown answer"},
+                    "delivery_id": {"type": "string", "description": "The delivery_id of the comment you are answering, when you have one: later comments on the thread stay open for you"}
                 }, "required": ["thread_id", "body"]}
             }),
             json!({

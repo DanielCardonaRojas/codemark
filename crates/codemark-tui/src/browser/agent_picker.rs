@@ -9,6 +9,7 @@
 //! arrive like any agent answer.
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ratatui::buffer::Buffer;
@@ -24,11 +25,11 @@ use codemark_core::storage::db::Database;
 
 use super::BrowserLayout;
 
-/// Whether an inbox run is in flight, and whether another was asked for
-/// meanwhile (it runs right after, so a comment saved mid-run isn't left
-/// for the next tick).
+/// Databases with inbox work requested and not yet run, and whether a
+/// worker is draining them. Keyed by path, so a request for one repo while
+/// another's run is in flight is queued, not lost.
+static INBOX_PENDING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static INBOX_RUNNING: AtomicBool = AtomicBool::new(false);
-static INBOX_AGAIN: AtomicBool = AtomicBool::new(false);
 
 /// Mirror the repo's Claude Code sessions and write every queued delivery
 /// for one to its inbox, on a background thread with its own connection:
@@ -37,49 +38,59 @@ static INBOX_AGAIN: AtomicBool = AtomicBool::new(false);
 /// the TUI's `data_version` poll picks them up and reloads the step's
 /// agent state, keeping heartbeats (and "offline") current.
 pub(super) fn run_inbox_in_background(db_path: PathBuf) {
-    if INBOX_RUNNING.swap(true, Ordering::AcqRel) {
-        INBOX_AGAIN.store(true, Ordering::Release);
-        return;
+    if let Ok(mut pending) = INBOX_PENDING.lock()
+        && !pending.contains(&db_path)
+    {
+        pending.push(db_path);
     }
-    std::thread::spawn(move || {
+    if INBOX_RUNNING.swap(true, Ordering::AcqRel) {
+        return; // the running worker drains the queue
+    }
+    std::thread::spawn(|| {
         loop {
-            INBOX_AGAIN.store(false, Ordering::Release);
-            match Database::open(&db_path) {
-                Ok(db) => {
-                    let root = codemark_core::storage::Workspace::project_root(&db);
-                    match claude_inbox::sync_and_dispatch(&db, &root) {
-                        Ok(sent) => {
-                            for d in &sent {
-                                match &d.error {
-                                    None => {
-                                        tracing::debug!(target: "codemark::agent", delivery = %d.delivery_id, session = %d.session, "written to claude inbox")
-                                    }
-                                    Some(e) => {
-                                        tracing::warn!(target: "codemark::agent", delivery = %d.delivery_id, session = %d.session, error = %e, "claude inbox send failed")
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            tracing::debug!(target: "codemark::agent", error = %e, "claude inbox run failed")
-                        }
+            let next =
+                INBOX_PENDING.lock().ok().and_then(|mut p| (!p.is_empty()).then(|| p.remove(0)));
+            match next {
+                Some(path) => run_inbox(&path),
+                None => {
+                    INBOX_RUNNING.store(false, Ordering::Release);
+                    // A request that queued between the empty check and the
+                    // store found the flag still set; take it unless another
+                    // worker already did.
+                    let queued = INBOX_PENDING.lock().map(|p| !p.is_empty()).unwrap_or(false);
+                    if !queued || INBOX_RUNNING.swap(true, Ordering::AcqRel) {
+                        break;
                     }
-                }
-                Err(e) => {
-                    tracing::debug!(target: "codemark::agent", error = %e, "claude inbox run could not open the database")
-                }
-            }
-            if !INBOX_AGAIN.load(Ordering::Acquire) {
-                INBOX_RUNNING.store(false, Ordering::Release);
-                // A request that landed between the check and the store.
-                if !INBOX_AGAIN.load(Ordering::Acquire)
-                    || INBOX_RUNNING.swap(true, Ordering::AcqRel)
-                {
-                    break;
                 }
             }
         }
     });
+}
+
+fn run_inbox(db_path: &std::path::Path) {
+    let db = match Database::open(db_path) {
+        Ok(db) => db,
+        Err(e) => {
+            tracing::debug!(target: "codemark::agent", error = %e, db = %db_path.display(), "claude inbox run could not open the database");
+            return;
+        }
+    };
+    let root = codemark_core::storage::Workspace::project_root(&db);
+    match claude_inbox::sync_and_dispatch(&db, &root) {
+        Ok(sent) => {
+            for d in &sent {
+                match &d.error {
+                    None => {
+                        tracing::debug!(target: "codemark::agent", delivery = %d.delivery_id, session = %d.session, "written to claude inbox")
+                    }
+                    Some(e) => {
+                        tracing::warn!(target: "codemark::agent", delivery = %d.delivery_id, session = %d.session, error = %e, "claude inbox send failed")
+                    }
+                }
+            }
+        }
+        Err(e) => tracing::debug!(target: "codemark::agent", error = %e, "claude inbox run failed"),
+    }
 }
 
 /// One session the picker offers.
