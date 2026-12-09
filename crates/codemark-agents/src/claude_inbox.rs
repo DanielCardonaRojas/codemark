@@ -139,7 +139,14 @@ pub fn list_sessions() -> Vec<ClaudeSession> {
 /// The sessions working in the repo at `project_root`: in it, in a folder
 /// under it (`.worktrees/…`), or in another worktree of the same repo.
 pub fn sessions_for_repo(sessions: Vec<ClaudeSession>, project_root: &Path) -> Vec<ClaudeSession> {
-    let root = canonical(project_root);
+    // A relative root (`--db .codemark/codemark.db` yields an empty one)
+    // would prefix every path; resolve it against the current directory.
+    let root = if project_root.as_os_str().is_empty() {
+        std::env::current_dir().unwrap_or_default()
+    } else {
+        absolute(project_root)
+    };
+    let root = canonical(&root);
     let root_common = git_common_dir(&root);
     sessions
         .into_iter()
@@ -538,6 +545,23 @@ mod tests {
         assert_eq!(lines[1]["type"], "user");
         assert_eq!(lines[1]["priority"], "next");
         assert_eq!(lines[1]["message"]["content"], "hello\nthere");
+    }
+
+    #[test]
+    fn an_empty_project_root_matches_only_the_current_directory() {
+        let here = std::env::current_dir().unwrap();
+        let mk = |cwd: &Path| ClaudeSession {
+            pid: 1,
+            session_id: "s".into(),
+            cwd: cwd.to_path_buf(),
+            name: None,
+            status: None,
+            socket: "/tmp/x.sock".into(),
+        };
+        let elsewhere = tempfile::tempdir().unwrap();
+        let kept = sessions_for_repo(vec![mk(&here), mk(elsewhere.path())], Path::new(""));
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].cwd, here);
     }
 
     #[test]
