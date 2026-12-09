@@ -4612,6 +4612,7 @@ mod tests {
         let preview = layout.right_pane.steps.get_step_preview_mut().unwrap();
         preview.set_code((0..20).map(|i| format!("line{i}\n")).collect());
         preview.set_threads(vec![InlineThread {
+            agent: None,
             root_id: "first".into(),
             anchor_start: 2,
             anchor_end: 2,

@@ -875,7 +875,7 @@ mod tests {
     }
 
     fn body_text(entries: &[InlineComment], width: usize) -> Vec<String> {
-        bubble_lines(entries, None, width)
+        bubble_lines(entries, None, None, width)
             .iter()
             .filter_map(|l| match l {
                 BubbleLine::Body(line) | BubbleLine::ReplyBody(line) => Some(row_text(line)),
@@ -897,8 +897,10 @@ mod tests {
             text: Color::Blue,
             dim: Color::Reset,
             accent: Color::Reset,
+            warning: Color::Reset,
+            error: Color::Reset,
         };
-        let lines = bubble_lines(&entries, None, 40);
+        let lines = bubble_lines(&entries, None, None, 40);
         let row = render_bubble_line(&lines[1], 4, 40, false, &style);
         let code = row.spans.iter().find(|s| s.content == "parse").unwrap().style;
         assert!(code.add_modifier.contains(Modifier::BOLD), "{code:?}");
@@ -938,9 +940,11 @@ mod tests {
             text: Color::Reset,
             dim: Color::Reset,
             accent: Color::Reset,
+            warning: Color::Reset,
+            error: Color::Reset,
         };
         let entries = [comment("> 界界")];
-        for line in bubble_lines(&entries, None, 3) {
+        for line in bubble_lines(&entries, None, None, 3) {
             let row = row_text(&render_bubble_line(&line, 4, 12, false, &style));
             assert_eq!(row.width(), 12, "{row:?}");
         }
@@ -965,12 +969,14 @@ mod tests {
             text: Color::Reset,
             dim: Color::Reset,
             accent: Color::Reset,
+            warning: Color::Reset,
+            error: Color::Reset,
         };
         let body = "# Heading\n\n1. a **bold** item that wraps\n   - nested `code` item\n\n> quoted text that wraps\n\n```\n        deeply_indented_code();\n```";
         let entries = [comment(body), comment(body)];
         for width in [12, 14, 18, 24, 30] {
             let text_width = width - 4 - BUBBLE_CHROME;
-            for line in bubble_lines(&entries, None, text_width) {
+            for line in bubble_lines(&entries, None, None, text_width) {
                 let row = row_text(&render_bubble_line(&line, 4, width, true, &style));
                 assert_eq!(row.width(), width, "width {width}: {row:?}");
             }
