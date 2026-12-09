@@ -1309,11 +1309,9 @@ pub enum AgentCommand {
     /// Write every queued reply for a Claude Code session to its inbox
     Dispatch(AgentDispatchArgs),
 
-    /// Register a session for an agent that pulls replies itself; prints its id
+    /// Register a session for an agent; prints its id. With --address,
+    /// replies are pushed to the agent's socket; without, it pulls them
     Register(AgentRegisterArgs),
-
-    /// Stream replies addressed to a session as JSON lines (for adapters)
-    Watch(AgentWatchArgs),
 
     /// Print and claim the replies waiting for a session, then exit
     Inbox(AgentInboxArgs),
@@ -1365,18 +1363,13 @@ pub struct AgentRegisterArgs {
     /// Name shown in the TUI (defaults to the kind)
     #[arg(long)]
     pub label: Option<String>,
-}
-
-#[derive(Debug, clap::Args)]
-pub struct AgentWatchArgs {
-    #[command(flatten)]
-    pub db: DbFormatArgs,
-    /// Kind for the session
-    #[arg(long, default_value = "pull")]
-    pub kind: String,
-    /// Label for the session (shown in the TUI, and its @name)
+    /// Unix socket the agent's extension listens on: replies are pushed to it
+    /// as inbox frames, and the session lives as long as the socket does
     #[arg(long)]
-    pub label: Option<String>,
+    pub address: Option<std::path::PathBuf>,
+    /// Process serving `--address`; the session ends when it exits
+    #[arg(long, requires = "address")]
+    pub pid: Option<u32>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -1407,6 +1400,10 @@ pub struct AgentSetupArgs {
     /// Print the configuration instead of writing it
     #[arg(long)]
     pub print: bool,
+    /// opencode: install the plugin for every repo (~/.config/opencode)
+    /// instead of this one. pi's extension is always installed for every repo
+    #[arg(long)]
+    pub global: bool,
 }
 
 /// Agents `codemark agent setup` can configure.
@@ -1416,8 +1413,10 @@ pub enum SetupAgent {
     Codex,
     /// Gemini CLI: an MCP server in the repo's .gemini/settings.json
     Gemini,
-    /// opencode: an MCP server in the repo's opencode.json
+    /// opencode: a plugin in the repo's .opencode/plugins/ (comments are pushed)
     Opencode,
+    /// pi: an extension in ~/.pi/agent/extensions/codemark/ (comments are pushed)
+    Pi,
 }
 
 #[derive(Debug, clap::Args)]

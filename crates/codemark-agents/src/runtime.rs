@@ -2,9 +2,7 @@
 //! the event the agent sees, and write the agent's answer back.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -13,16 +11,16 @@ use codemark_core::engine::bookmark::BookmarkComment;
 use codemark_core::error::{Error, Result};
 use codemark_core::storage::db::Database;
 
-/// How often adapters look for queued deliveries.
+/// How often the MCP server looks for queued deliveries.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(300);
-/// How often adapters refresh their session's heartbeat.
+/// How often the MCP server refreshes its session's heartbeat.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 /// Thread history sent with a delivery is capped at this many bytes, newest
 /// kept, so a long thread can't flood the agent's context.
 const THREAD_HISTORY_BYTES: usize = 4 * 1024;
 
-/// One reply pushed to an agent: what `codemark agent watch` prints as a JSON
-/// line, and what the Claude channel turns into a `<channel>` event.
+/// One reply for an agent: what `codemark agent inbox` and the
+/// `codemark_inbox` tool return, and what a pushed envelope describes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryEvent {
     /// `reply` (a reply on a thread the session owns) or `mention` (the
@@ -223,35 +221,6 @@ pub fn answer(
     };
     db.insert_agent_answer(&comment, &root.id, &session.id, delivery_id)?;
     Ok(comment)
-}
-
-/// Run `on_events` with each batch of newly claimed deliveries for
-/// `session_id` until `stop` is set, keeping the session's heartbeat fresh.
-/// Used by `codemark agent watch`, which streams them to an adapter (the pi
-/// extension). Opens its own connection, so it can run on a background
-/// thread.
-pub fn watch_loop(
-    db_path: &Path,
-    session_id: &str,
-    stop: Arc<AtomicBool>,
-    mut on_events: impl FnMut(Vec<DeliveryEvent>) -> Result<()>,
-) -> Result<()> {
-    let db = Database::open(db_path)?;
-    db.heartbeat_agent_session(session_id)?;
-    let mut last_beat = Instant::now();
-    while !stop.load(Ordering::Relaxed) {
-        if last_beat.elapsed() >= HEARTBEAT_INTERVAL {
-            db.heartbeat_agent_session(session_id)?;
-            last_beat = Instant::now();
-        }
-        let events = claim_pending(&db, session_id)?;
-        if !events.is_empty() {
-            tracing::debug!(target: "codemark::agent", session = session_id, n = events.len(), "deliveries claimed");
-            on_events(events)?;
-        }
-        std::thread::sleep(POLL_INTERVAL);
-    }
-    Ok(())
 }
 
 /// The database the current directory's repo uses.

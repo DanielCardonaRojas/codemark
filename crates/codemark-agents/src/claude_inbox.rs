@@ -21,6 +21,13 @@
 //! thread ownership and the TUI's status row work as for any other agent.
 //! [`dispatch`] claims queued deliveries for such rows and writes them to the
 //! socket; the agent answers with `codemark comment reply --session`.
+//!
+//! The same frame is codemark's push transport for every agent: an agent
+//! extension (pi's, opencode's plugin) listens on a socket of its own,
+//! speaking this frame without the auth line, and registers it with
+//! `codemark agent register --address <socket> --pid <pid>`. [`dispatch`]
+//! sends to any session with an address; [`sync`] drops addresses whose
+//! socket or process is gone and keeps the live ones' heartbeats fresh.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -365,16 +372,23 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
+/// The author slug an agent's answers carry: `claude` for Claude Code,
+/// else the session's kind (`pi`, `opencode`, ...).
+fn author_slug(kind: &str) -> &str {
+    if kind == KIND { "claude" } else { kind }
+}
+
 /// What the session reads: the comment, the thread so far, and the exact
 /// command that answers it, wrapped as a message from `codemark`.
 pub fn envelope(event: &DeliveryEvent, session: &AgentSession, via: &ReplyVia) -> String {
     let command = format!(
-        "{} --db {} comment reply {} --session {} --delivery {} --created-by claude --body \"<your answer>\"",
+        "{} --db {} comment reply {} --session {} --delivery {} --created-by {} --body \"<your answer>\"",
         shell_quote(&via.exe.to_string_lossy()),
         shell_quote(&via.db.to_string_lossy()),
         event.thread_id,
         session.id,
         event.delivery_id,
+        shell_quote(author_slug(&session.kind)),
     );
     let body = format!(
         "{}\n\nThis is a code-review comment from codemark, sent to this session by the user. \
@@ -421,7 +435,42 @@ pub fn sync(db: &Database, sessions: &[ClaudeSession]) -> Result<Vec<AgentSessio
             tracing::debug!(target: "codemark::agent", session = %row.id, "claude session gone; inbox address dropped");
         }
     }
+    sweep_endpoints(db)?;
     Ok(live)
+}
+
+/// Whether a registered (non-Claude) endpoint is still served: its socket
+/// file exists and its process, when recorded, is running.
+fn endpoint_alive(session: &AgentSession) -> bool {
+    let Some(address) = session.address.as_deref() else { return false };
+    let pid_ok = session.pid.and_then(|p| u32::try_from(p).ok()).is_none_or(process_alive);
+    pid_ok && Path::new(address).exists()
+}
+
+/// Sessions an agent extension registered with its own socket have no
+/// process of codemark's beating for them: a running endpoint is their sign
+/// of life. Refresh the heartbeat of each one still served and end the rest.
+fn sweep_endpoints(db: &Database) -> Result<()> {
+    for row in db.list_agent_sessions(false)? {
+        if row.kind == KIND || row.address.is_none() {
+            continue;
+        }
+        if endpoint_alive(&row) {
+            db.heartbeat_agent_session(&row.id)?;
+        } else {
+            // A killed extension leaves its socket file behind; with its
+            // process gone nothing serves it.
+            if let Some(address) = row.address.as_deref()
+                && row.pid.and_then(|p| u32::try_from(p).ok()).is_some_and(|p| !process_alive(p))
+            {
+                let _ = std::fs::remove_file(address);
+            }
+            db.update_agent_session_address(&row.id, None, None, None)?;
+            db.end_agent_session(&row.id)?;
+            tracing::debug!(target: "codemark::agent", session = %row.id, kind = %row.kind, "agent endpoint gone; session ended");
+        }
+    }
+    Ok(())
 }
 
 /// What [`dispatch`] did with one delivery.
@@ -445,7 +494,9 @@ pub fn dispatch(db: &Database, via: &ReplyVia) -> Result<Vec<Dispatched>> {
             continue;
         }
         let socket = PathBuf::from(&address);
-        let token = dir.as_deref().and_then(|d| {
+        // Only Claude Code's inbox takes a token; an extension's socket is
+        // guarded by its file permissions.
+        let token = dir.as_deref().filter(|_| session.kind == KIND).and_then(|d| {
             let pid = session.pid.and_then(|p| u32::try_from(p).ok())?;
             let probe = ClaudeSession {
                 pid,
@@ -725,5 +776,55 @@ mod tests {
         assert_eq!(db.get_delivery(&d.id).unwrap().unwrap().status, DeliveryStatus::Delivered);
         // Nothing left to send.
         assert!(dispatch(&db, &via).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_keeps_served_endpoints_and_ends_the_rest() {
+        let (db, _, _) = seeded();
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("pi-1.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let register = |address: &Path, pid: i64| {
+            let s = AgentSession::new("pi", Some("pi".into()));
+            db.insert_agent_session(&s).unwrap();
+            db.update_agent_session_address(
+                &s.id,
+                Some(&address.to_string_lossy()),
+                None,
+                Some(pid),
+            )
+            .unwrap();
+            s.id
+        };
+        let served = register(&sock, i64::from(std::process::id()));
+        let no_socket = register(&tmp.path().join("gone.sock"), i64::from(std::process::id()));
+
+        sync(&db, &[]).unwrap();
+        let row = |id: &str| db.get_agent_session(id).unwrap().unwrap();
+        assert!(row(&served).ended_at.is_none() && row(&served).address.is_some());
+        assert!(row(&no_socket).ended_at.is_some() && row(&no_socket).address.is_none());
+    }
+
+    #[test]
+    fn the_reply_command_signs_as_the_agent() {
+        let (_, session, _) = seeded();
+        let pi = AgentSession { kind: "pi".into(), ..session.clone() };
+        let claude = AgentSession { kind: KIND.into(), ..session };
+        let event = DeliveryEvent {
+            kind: "reply".into(),
+            comment_id: "c".into(),
+            delivery_id: "d".into(),
+            session_id: "s".into(),
+            thread_id: "t".into(),
+            author: "daniel".into(),
+            body: "ping".into(),
+            bookmark: crate::runtime::BookmarkRef { id: "b".into(), file: "src/lib.rs".into() },
+            anchor_hint: None,
+            thread: vec![],
+        };
+        let via = ReplyVia { exe: "codemark".into(), db: "/x.db".into() };
+        assert!(envelope(&event, &pi, &via).contains("--created-by pi "));
+        assert!(envelope(&event, &claude, &via).contains("--created-by claude "));
     }
 }

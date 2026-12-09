@@ -337,6 +337,20 @@ impl Database {
         let tx = self.conn().unchecked_transaction()?;
         self.insert_comment(comment)?;
         let mut owner = self.agent_session_for_thread(root_id)?;
+        // An owner that ended for good (no agent-side id to come back under,
+        // as a resumed Claude Code session does) hands the thread to the live
+        // session going by its name: the agent restarted, under a new row.
+        if let Some(o) = &owner
+            && o.ended_at.is_some()
+            && o.external_ref.is_none()
+            && let Some(heir) = self
+                .mentioned_session(o.display_name())?
+                .filter(|s| s.id != o.id && s.kind == o.kind && s.is_live())
+        {
+            tracing::debug!(target: "codemark::agent", thread = root_id, from = %o.id, to = %heir.id, "thread handed to the agent's new session");
+            self.bind_agent_thread(root_id, &heir.id)?;
+            owner = Some(heir);
+        }
         let mut targets: Vec<AgentSession> = Vec::new();
         if comment.id != root_id
             && let Some(o) = &owner
@@ -738,6 +752,39 @@ mod tests {
         // The status row names the agent the newest delivery waits on.
         let state = &db.agent_thread_states(&[root.id.as_str()]).unwrap()[&root.id];
         assert_eq!(state.session.id, codex.id);
+    }
+
+    #[test]
+    fn a_reply_to_an_ended_agent_goes_to_its_new_session() {
+        let db = Database::open_in_memory().unwrap();
+        let bm = bookmark(&db);
+        let old = session(&db, "pi", "pi");
+        let root = BookmarkComment::new(&bm.id, "daniel", "@pi is this safe?");
+        db.insert_comment_routed(&root, &root.id).unwrap();
+        db.end_agent_session(&old.id).unwrap();
+        let new = session(&db, "pi", "pi");
+
+        let routed = db.insert_comment_routed(&reply_to(&root, "and now?"), &root.id).unwrap();
+        let to: Vec<&str> = routed.deliveries.iter().map(|d| d.session_id.as_str()).collect();
+        assert_eq!(to, [new.id.as_str()]);
+        assert_eq!(db.agent_session_for_thread(&root.id).unwrap().unwrap().id, new.id);
+    }
+
+    #[test]
+    fn a_reply_to_an_ended_claude_session_waits_for_it() {
+        // A resumed Claude Code session comes back under its own row.
+        let db = Database::open_in_memory().unwrap();
+        let bm = bookmark(&db);
+        let mut old = AgentSession::new("claude-code", Some("claude".into()));
+        old.external_ref = Some("cc-1".into());
+        db.insert_agent_session(&old).unwrap();
+        let root = BookmarkComment::new(&bm.id, "daniel", "@claude is this safe?");
+        db.insert_comment_routed(&root, &root.id).unwrap();
+        db.end_agent_session(&old.id).unwrap();
+        session(&db, "claude-code", "claude");
+
+        let routed = db.insert_comment_routed(&reply_to(&root, "and now?"), &root.id).unwrap();
+        assert_eq!(routed.deliveries[0].session_id, old.id);
     }
 
     #[test]

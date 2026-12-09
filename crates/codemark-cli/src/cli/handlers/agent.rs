@@ -2,14 +2,11 @@
 //!
 //! The bus is the repo database (see `codemark_core::engine::agent`). Claude
 //! Code sessions are found through their cross-session inbox and need no
-//! setup (`sessions`, `send`, `dispatch`). For other agents: `watch` streams
-//! replies as JSON lines (the pi extension wraps it), `inbox` hands them over
-//! once, and `mcp <kind>` serves the codemark tools to any MCP client, which
-//! pulls its replies.
-
-use std::io::Write;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+//! setup (`sessions`, `send`, `dispatch`). Agents with an extension (pi,
+//! opencode) listen on a socket of their own and `register --address` it,
+//! so replies are pushed to them the same way; `setup` installs the
+//! extension. Agents without one pull: `inbox` hands replies over once, and
+//! `mcp <kind>` serves the codemark tools to any MCP client.
 
 use serde::Serialize;
 
@@ -28,7 +25,6 @@ pub async fn handle_agent(cli: &Cli, mode: &OutputMode, args: &AgentArgs) -> Res
         AgentCommand::Send(a) => send(cli, mode, a),
         AgentCommand::Dispatch(_) => dispatch(cli, mode),
         AgentCommand::Register(a) => register(cli, a),
-        AgentCommand::Watch(a) => watch(cli, a),
         AgentCommand::Inbox(a) => inbox(cli, a),
         AgentCommand::Mcp(a) => mcp(cli, a),
         AgentCommand::Setup(a) => setup(cli, a),
@@ -172,39 +168,29 @@ fn dispatch(cli: &Cli, mode: &OutputMode) -> Result<()> {
 
 fn register(cli: &Cli, args: &AgentRegisterArgs) -> Result<()> {
     let db = open_db(cli)?;
-    // A registered session fetches its replies itself (`inbox`, `watch`).
-    let session = runtime::register_session(&db, &args.kind, args.label.clone(), None, false)?;
+    // Without an address the session fetches its replies itself (`inbox`).
+    let push = args.address.is_some();
+    let session = runtime::register_session(&db, &args.kind, args.label.clone(), None, push)?;
+    if let Some(address) = &args.address {
+        let address = claude_inbox::absolute(address);
+        if !address.exists() {
+            let _ = db.end_agent_session(&session.id);
+            return Err(Error::Input(format!("no socket at {}", address.display())));
+        }
+        let address = address.to_string_lossy();
+        db.update_agent_session_address(
+            &session.id,
+            Some(&address),
+            None,
+            args.pid.map(i64::from),
+        )?;
+        tracing::debug!(target: "codemark::agent", session = %session.id, kind = %args.kind, %address, "agent endpoint registered");
+        // Anything already waiting for the kind goes out now.
+        let root = Workspace::project_root(&db);
+        claude_inbox::sync_and_dispatch(&db, &root)?;
+    }
     println!("{}", session.id);
     Ok(())
-}
-
-/// Register a session and stream its replies as JSON lines until stdout
-/// closes: `{"type":"session",...}` first, then one event per line. The
-/// agent wrapping this process (the pi extension) gets them as they arrive;
-/// the session ends with it.
-fn watch(cli: &Cli, args: &AgentWatchArgs) -> Result<()> {
-    let db = open_db(cli)?;
-    let session = runtime::register_session(&db, &args.kind, args.label.clone(), None, true)?;
-    let path = db.path().to_path_buf();
-    drop(db);
-
-    let mut out = std::io::stdout().lock();
-    writeln!(out, "{}", serde_json::json!({"type": "session", "session": &session}))?;
-    out.flush()?;
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let res = runtime::watch_loop(&path, &session.id, stop, |events| {
-        for e in &events {
-            let line = serde_json::to_string(e).map_err(|e| Error::Operation(e.to_string()))?;
-            // A closed stdout means the consumer went away: stop watching.
-            writeln!(out, "{line}").and_then(|_| out.flush())?;
-        }
-        Ok(())
-    });
-    if let Ok(db) = codemark_core::storage::db::Database::open(&path) {
-        let _ = db.end_agent_session(&session.id);
-    }
-    res
 }
 
 fn inbox(cli: &Cli, args: &AgentInboxArgs) -> Result<()> {
@@ -314,6 +300,44 @@ fn codex_config_path() -> Result<std::path::PathBuf> {
         .ok_or_else(|| Error::Input("cannot find your home directory; set CODEX_HOME".into()))
 }
 
+/// `~/.config/<app>` (or `$XDG_CONFIG_HOME/<app>`), where opencode keeps
+/// its user config on every platform.
+fn user_config_dir(app: &str) -> Result<std::path::PathBuf> {
+    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
+        return Ok(std::path::PathBuf::from(x).join(app));
+    }
+    codemark_core::config::home_dir()
+        .map(|h| h.join(".config").join(app))
+        .ok_or_else(|| Error::Input("cannot find your home directory".into()))
+}
+
+/// Write an embedded extension file, replacing an older copy.
+fn write_asset(path: &std::path::Path, text: &str) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, text)?;
+    tracing::debug!(target: "codemark::agent", path = %path.display(), "wrote agent extension");
+    Ok(())
+}
+
+/// An `opencode.json` that still runs the codemark MCP server (an earlier
+/// `setup opencode`) would register a second, pull-only session beside the
+/// plugin's.
+fn warn_opencode_mcp(path: &std::path::Path) {
+    let has_mcp = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .is_some_and(|v| v["mcp"]["codemark"].is_object());
+    if has_mcp {
+        println!(
+            "Note: {} still runs the codemark MCP server; remove its mcp.codemark entry, or \
+             opencode registers twice.",
+            path.display()
+        );
+    }
+}
+
 fn setup(cli: &Cli, args: &AgentSetupArgs) -> Result<()> {
     match args.agent {
         SetupAgent::Gemini => {
@@ -330,21 +354,44 @@ fn setup(cli: &Cli, args: &AgentSetupArgs) -> Result<()> {
             Ok(())
         }
         SetupAgent::Opencode => {
-            // opencode's local servers: a command array under `mcp`.
-            let entry = serde_json::json!({
-                "type": "local",
-                "command": [exe_path(), "agent", "mcp", "opencode"],
-                "enabled": true,
-            });
             if args.print {
-                let cfg = serde_json::json!({"mcp": {"codemark": entry}});
-                println!("{}", serde_json::to_string_pretty(&cfg).unwrap_or_default());
+                print!("{}", codemark_agents::assets::OPENCODE_PLUGIN);
                 return Ok(());
             }
-            let path = config_root(cli)?.join("opencode.json");
-            write_mcp_json(&path, "mcp", entry)?;
-            println!("Wrote the codemark MCP server to {}", path.display());
-            println!("Start opencode in this repo; it fetches replies with codemark_inbox.");
+            let dir = if args.global {
+                user_config_dir("opencode")?.join("plugins")
+            } else {
+                config_root(cli)?.join(".opencode").join("plugins")
+            };
+            let path = dir.join("codemark.ts");
+            write_asset(&path, codemark_agents::assets::OPENCODE_PLUGIN)?;
+            println!("Wrote the codemark plugin to {}", path.display());
+            println!(
+                "Start opencode in a repo with a codemark database; comments are pushed to it."
+            );
+            warn_opencode_mcp(&config_root(cli)?.join("opencode.json"));
+            Ok(())
+        }
+        SetupAgent::Pi => {
+            if args.print {
+                for (name, text) in codemark_agents::assets::PI_EXTENSION {
+                    println!("==> {name} <==\n{text}");
+                }
+                return Ok(());
+            }
+            // pi loads user extensions from ~/.pi/agent/extensions; the
+            // bridge is wanted in every repo, and stays idle outside one.
+            let dir = codemark_core::config::home_dir()
+                .ok_or_else(|| Error::Input("cannot find your home directory".into()))?
+                .join(".pi")
+                .join("agent")
+                .join("extensions")
+                .join("codemark");
+            for (name, text) in codemark_agents::assets::PI_EXTENSION {
+                write_asset(&dir.join(name), text)?;
+            }
+            println!("Wrote the codemark extension to {}", dir.display());
+            println!("Start pi in a repo with a codemark database; comments are pushed to it.");
             Ok(())
         }
         SetupAgent::Codex => {
