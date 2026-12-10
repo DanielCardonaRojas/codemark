@@ -119,6 +119,8 @@ agent that owns the thread. Typing `@` lists the agents a mention can reach.
 `codemark agent sessions` lists the sessions a comment can go to, and
 `codemark agent send <comment> --to <name>` sends one from the CLI.
 
+📘 Guide: [**Live Agent Threads**](./docs/guide/live-agent-threads.md)
+
 ---
 
 ## 🖥️ Native Dashboard (TUI)

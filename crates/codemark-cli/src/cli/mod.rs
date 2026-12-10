@@ -1306,7 +1306,8 @@ pub enum AgentCommand {
     /// The thread becomes the session's when no agent owns it yet.
     Send(AgentSendArgs),
 
-    /// Write every queued reply for a Claude Code session to its inbox
+    /// Write every queued comment for a session with an inbox (a Claude Code
+    /// session, or an agent extension's socket) to it
     Dispatch(AgentDispatchArgs),
 
     /// Register a session for an agent; prints its id. With --address,

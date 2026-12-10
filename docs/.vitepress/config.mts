@@ -37,6 +37,7 @@ export default withMermaid(defineConfig({
         items: [
           { text: 'Workflows', link: '/guide/workflows' },
           { text: 'Agent Walkthrough', link: '/guide/agent-workflow-walkthrough' },
+          { text: 'Live Agent Threads', link: '/guide/live-agent-threads' },
         ]
       },
       {

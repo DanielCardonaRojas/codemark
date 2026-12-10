@@ -168,7 +168,7 @@ fn dispatch(cli: &Cli, mode: &OutputMode) -> Result<()> {
                 }
             }
             if sent.is_empty() {
-                println!("nothing queued for a Claude Code inbox");
+                println!("nothing queued for an agent inbox");
             }
         }
     }
