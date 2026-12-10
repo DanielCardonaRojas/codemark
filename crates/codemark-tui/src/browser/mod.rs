@@ -12,6 +12,7 @@ mod dialog;
 mod events;
 mod inline_threads;
 mod left_pane;
+mod mention_complete;
 mod right_pane;
 mod search;
 mod tabbed_panel;

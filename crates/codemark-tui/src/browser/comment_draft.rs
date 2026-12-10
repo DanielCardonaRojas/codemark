@@ -18,6 +18,7 @@ use codemark_core::engine::comment_anchor::{self, CommentAnchor};
 
 use super::BrowserLayout;
 use super::inline_threads::{bookmark_span, trimmed_line_span};
+use super::mention_complete::{self, MentionCandidate};
 use super::text_area::TextArea;
 
 /// What saving the draft will create.
@@ -57,6 +58,12 @@ pub(crate) struct CommentDraft {
     query_scroll_max: std::cell::Cell<usize>,
     /// Where the Query tab was last drawn, so only the wheel over it scrolls.
     query_area: std::cell::Cell<ratatui::layout::Rect>,
+    /// Agents an `@` can complete to, read when the first `@` is typed.
+    mentions: Option<Vec<MentionCandidate>>,
+    /// The highlighted row of the `@` list.
+    mention_sel: usize,
+    /// The `@` (byte offset) whose list Esc closed, until another is typed.
+    mention_dismissed: Option<usize>,
 }
 
 impl CommentDraft {
@@ -75,7 +82,28 @@ impl CommentDraft {
             query_scroll: 0,
             query_scroll_max: Default::default(),
             query_area: Default::default(),
+            mentions: None,
+            mention_sel: 0,
+            mention_dismissed: None,
         }
+    }
+
+    /// The `@` list to show: where the `@` is, the names matching what
+    /// follows it, and the highlighted row. `None` when there is none.
+    fn mention_list(&self) -> Option<(usize, Vec<&MentionCandidate>, usize)> {
+        if self.tab != DraftTab::Body {
+            return None;
+        }
+        let (at, query) = mention_complete::active_query(self.body.text(), self.body.cursor())?;
+        if self.mention_dismissed == Some(at) {
+            return None;
+        }
+        let shown = mention_complete::filter(self.mentions.as_deref()?, query);
+        if shown.is_empty() {
+            return None;
+        }
+        let sel = self.mention_sel.min(shown.len() - 1);
+        Some((at, shown, sel))
     }
 
     /// Move the Query tab by `delta` wrapped rows, clamped to what its last
@@ -294,6 +322,60 @@ impl BrowserLayout {
     /// its body and its (read-only) query, Ctrl+S to save, Esc to cancel.
     /// Always handled (the modal swallows input).
     pub(super) fn handle_comment_draft_key(&mut self, key: &ratatui::crossterm::event::KeyEvent) {
+        if self.handle_mention_key(key) {
+            return;
+        }
+        self.edit_comment_draft(key);
+        self.load_mention_candidates();
+        if let Some(draft) = self.comment_draft.as_mut() {
+            // What's typed changes the matches: start at the top again. Off
+            // the `@` word, a closed list may open again on the next `@`.
+            draft.mention_sel = 0;
+            if mention_complete::active_query(draft.body.text(), draft.body.cursor()).is_none() {
+                draft.mention_dismissed = None;
+            }
+        }
+    }
+
+    /// Keys for an open `@` list: ↑/↓ move through it, Tab or Enter put the
+    /// name in (with a space after it), Esc closes it and keeps the draft.
+    /// Returns whether the key went to the list.
+    fn handle_mention_key(&mut self, key: &ratatui::crossterm::event::KeyEvent) -> bool {
+        use ratatui::crossterm::event::KeyCode;
+        let Some(draft) = self.comment_draft.as_mut() else { return false };
+        let Some((at, shown, sel)) = draft.mention_list() else { return false };
+        let (len, name) = (shown.len(), shown[sel].name.clone());
+        match key.code {
+            KeyCode::Up => draft.mention_sel = sel.checked_sub(1).unwrap_or(len - 1),
+            KeyCode::Down => draft.mention_sel = (sel + 1) % len,
+            KeyCode::Tab | KeyCode::Enter if key.modifiers.is_empty() => {
+                draft.body.replace_before_cursor(at, &format!("@{name} "));
+                draft.mention_sel = 0;
+            }
+            KeyCode::Esc => draft.mention_dismissed = Some(at),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Read the agents an `@` can name, once per draft, when the first `@`
+    /// is typed (it syncs Claude Code's sessions, so not on every key).
+    fn load_mention_candidates(&mut self) {
+        let Some(draft) = self.comment_draft.as_ref() else { return };
+        if draft.mentions.is_some()
+            || mention_complete::active_query(draft.body.text(), draft.body.cursor()).is_none()
+        {
+            return;
+        }
+        let db = self.workspace.db_for(draft.repo_root.as_deref());
+        let found = mention_complete::candidates(db);
+        if let Some(draft) = self.comment_draft.as_mut() {
+            draft.mentions = Some(found);
+        }
+    }
+
+    /// The draft's own keys (the `@` list had none of it).
+    fn edit_comment_draft(&mut self, key: &ratatui::crossterm::event::KeyEvent) {
         use ratatui::crossterm::event::{KeyCode, KeyModifiers};
         let Some(draft) = self.comment_draft.as_mut() else { return };
         match key.code {
@@ -451,7 +533,11 @@ impl BrowserLayout {
             .border_style(Style::default().fg(palette.accent))
             .title(Span::styled(draft.title(), Style::default().add_modifier(Modifier::BOLD)))
             .title_bottom(Line::from(Span::styled(
-                draft.footer(),
+                if draft.mention_list().is_some() {
+                    " ↑↓ choose · Tab/Enter insert · Esc close list "
+                } else {
+                    draft.footer()
+                },
                 Style::default().fg(palette.dim),
             )));
         let inner = block.inner(popup);
@@ -532,7 +618,69 @@ impl BrowserLayout {
         // Scroll just enough to keep the cursor's row in view.
         let scroll = (cursor_row + 1).saturating_sub(body_area.height as usize);
         Paragraph::new(rows).scroll((scroll as u16, 0)).render(body_area, buf);
+
+        if let Some((_, shown, sel)) = draft.mention_list() {
+            let caret =
+                Position { x: (cursor_col % width.max(1)) as u16, y: (cursor_row - scroll) as u16 };
+            render_mention_list(body_area, caret, &shown, sel, buf);
+        }
     }
+}
+
+/// Where the caret is inside the draft body, in cells from its top-left.
+struct Position {
+    x: u16,
+    y: u16,
+}
+
+/// The `@` list: a small box under the caret (over it when there's no room
+/// below), each name with its kind beside it, `sel` highlighted.
+fn render_mention_list(
+    area: Rect,
+    caret: Position,
+    shown: &[&MentionCandidate],
+    sel: usize,
+    buf: &mut Buffer,
+) {
+    let palette = crate::theme::palette();
+    let name_w = shown.iter().map(|c| c.name.chars().count()).max().unwrap_or(0);
+    let detail_w = shown.iter().map(|c| c.detail.chars().count()).max().unwrap_or(0);
+    let width = ((name_w + detail_w + 6) as u16).min(area.width);
+    let height = (shown.len() as u16 + 2).min(area.height);
+    if width < 8 || height < 3 {
+        return;
+    }
+    let below = area.y + caret.y + 1;
+    let y = if below + height <= area.y + area.height {
+        below
+    } else {
+        (area.y + caret.y).saturating_sub(height).max(area.y)
+    };
+    let x = (area.x + caret.x).min(area.x + area.width - width);
+    let popup = Rect { x, y, width, height };
+    crate::selection::clear_popup(popup, buf);
+    let block = Block::bordered()
+        .border_type(crate::browser::tabs::popup_border_type())
+        .border_style(Style::default().fg(palette.dim));
+    let inner = block.inner(popup);
+    block.render(popup, buf);
+    let lines: Vec<Line> = shown
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut name = Style::default().fg(palette.emphasis);
+            let mut detail = Style::default().fg(palette.dim);
+            if i == sel {
+                name = name.add_modifier(Modifier::REVERSED | Modifier::BOLD);
+                detail = detail.add_modifier(Modifier::REVERSED);
+            }
+            Line::from(vec![
+                Span::styled(format!("@{:<name_w$}", c.name), name),
+                Span::styled(format!("  {:<detail_w$}", c.detail), detail),
+            ])
+        })
+        .collect();
+    Paragraph::new(lines).render(inner, buf);
 }
 
 /// Append `text`'s rows, wrapped at `width` display columns, to `rows`. With
@@ -742,6 +890,63 @@ mod tests {
             TextArea::new("typed "),
         ));
         (layout, dir)
+    }
+
+    #[test]
+    fn at_offers_agents_and_tab_or_enter_puts_one_in() {
+        use crate::event::Event;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut layout, _dir) = layout_with_draft();
+        let cand = |name: &str, detail: &str| MentionCandidate {
+            name: name.into(),
+            detail: detail.into(),
+        };
+        layout.comment_draft.as_mut().unwrap().mentions = Some(vec![
+            cand("agent-messaging", "claude-code · busy"),
+            cand("tagging-improvements", "claude-code · idle"),
+            cand("opencode", "opencode"),
+        ]);
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let body = |l: &BrowserLayout| l.comment_draft.as_ref().unwrap().body.text().to_string();
+        let shown = |l: &BrowserLayout| {
+            l.comment_draft
+                .as_ref()
+                .unwrap()
+                .mention_list()
+                .map(|(_, s, sel)| (s.iter().map(|c| c.name.clone()).collect::<Vec<_>>(), sel))
+        };
+
+        layout.handle_event(&key(KeyCode::Char('@')));
+        assert_eq!(shown(&layout).unwrap().0.len(), 3, "every agent on a bare @");
+        layout.handle_event(&key(KeyCode::Char('a')));
+        layout.handle_event(&key(KeyCode::Char('g')));
+        assert_eq!(
+            shown(&layout).unwrap(),
+            (vec!["agent-messaging".into(), "tagging-improvements".into()], 0),
+            "prefix match first, then a match inside the name"
+        );
+        layout.handle_event(&key(KeyCode::Down));
+        layout.handle_event(&key(KeyCode::Tab));
+        assert_eq!(body(&layout), "typed @tagging-improvements ");
+        assert!(shown(&layout).is_none(), "the list closes once the name is in");
+
+        // The list is drawn with the hint for its keys.
+        layout.handle_event(&key(KeyCode::Char('@')));
+        layout.handle_event(&key(KeyCode::Char('o')));
+        let area = Rect::new(0, 0, 70, 14);
+        let mut buf = Buffer::empty(area);
+        layout.render_comment_draft(area, &mut buf);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("@opencode") && text.contains("Tab/Enter insert"), "{text}");
+        layout.handle_event(&key(KeyCode::Enter));
+        assert_eq!(body(&layout), "typed @tagging-improvements @opencode ");
+
+        // Esc closes the list but keeps the draft; Enter is a newline again.
+        layout.handle_event(&key(KeyCode::Char('@')));
+        layout.handle_event(&key(KeyCode::Esc));
+        assert!(layout.comment_draft.is_some() && shown(&layout).is_none());
+        layout.handle_event(&key(KeyCode::Enter));
+        assert!(body(&layout).ends_with("@\n"));
     }
 
     #[test]
