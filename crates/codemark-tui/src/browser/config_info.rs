@@ -56,9 +56,7 @@ fn executable_row() -> (String, Option<String>) {
     (abbreviate(&exe), dir)
 }
 
-/// A labeled row shown in the Settings overlay's Configuration tab:
-/// `(label, display_value, optional_open_target_path)`.
-pub type ConfigRow = (&'static str, String, Option<String>);
+use crate::settings::{ConfigRow, ConfigTarget};
 
 impl BrowserLayout {
     /// Re-apply the active syntax theme to the right-pane code previews.
@@ -101,8 +99,11 @@ impl BrowserLayout {
         let registry_path = codemark_core::storage::registry::registry_path().ok();
         let registry_tuple = path_tuple(registry_path);
 
-        let logs_path = std::env::temp_dir().join("codemark-tui.log");
-        let logs = abbreviate(&std::env::temp_dir().join("codemark-tui.log.*"));
+        let logs_path = std::env::temp_dir().join(format!(
+            "codemark-tui.log.{}",
+            chrono::Utc::now().format("%Y-%m-%d")
+        ));
+        let logs = abbreviate(&logs_path);
 
         let theme = config.tui.theme.clone().unwrap_or_else(|| "default".to_string());
 
@@ -115,14 +116,14 @@ impl BrowserLayout {
 
         let mut rows = vec![
             ("Version", crate::VERSION.to_string(), None),
-            ("Executable", executable, executable_dir),
-            ("Database", abbreviate(db_path), Some(db_path.to_string_lossy().to_string())),
-            ("Registry", registry_tuple.0, registry_tuple.1),
-            ("Global config", global_config.0, global_config.1),
-            ("Data dir", data_dir.0, data_dir.1),
-            ("Templates", templates_dir.0, templates_dir.1),
-            ("Grammars dir", grammars_dir.0, grammars_dir.1),
-            ("Logs", logs, Some(logs_path.to_string_lossy().to_string())),
+            ("Executable", executable, executable_dir.map(ConfigTarget::Directory)),
+            ("Database", abbreviate(db_path), Some(ConfigTarget::File(db_path.to_string_lossy().to_string()))),
+            ("Registry", registry_tuple.0, registry_tuple.1.map(ConfigTarget::File)),
+            ("Global config", global_config.0, global_config.1.map(ConfigTarget::File)),
+            ("Data dir", data_dir.0, data_dir.1.map(ConfigTarget::Directory)),
+            ("Templates", templates_dir.0, templates_dir.1.map(ConfigTarget::Directory)),
+            ("Grammars dir", grammars_dir.0, grammars_dir.1.map(ConfigTarget::Directory)),
+            ("Logs", logs, Some(ConfigTarget::File(logs_path.to_string_lossy().to_string()))),
         ];
 
         // Semantic-search config only applies when the feature is compiled in.
@@ -134,7 +135,7 @@ impl BrowserLayout {
                 .clone()
                 .unwrap_or_else(|| "all-MiniLM-L6-v2 (default)".to_string());
             let models_dir = path_tuple(config.semantic.get_models_dir());
-            rows.push(("Models dir", models_dir.0, models_dir.1));
+            rows.push(("Models dir", models_dir.0, models_dir.1.map(ConfigTarget::Directory)));
             rows.push(("Embeddings model", model, None));
         }
 

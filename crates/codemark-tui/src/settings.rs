@@ -162,6 +162,14 @@ fn resolve_config_open_command(path: &str, open_config: &OpenConfig) -> Option<E
     Some(ExternalCommand::from(cmd))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigTarget {
+    File(String),
+    Directory(String),
+}
+
+pub type ConfigRow = (&'static str, String, Option<ConfigTarget>);
+
 /// Modal, tabbed settings overlay: owns its visibility and selected-tab state.
 pub struct SettingsOverlay {
     visible: bool,
@@ -381,7 +389,7 @@ impl SettingsOverlay {
     pub fn handle_key(
         &mut self,
         code: KeyCode,
-        config: &[(&'static str, String, Option<String>)],
+        config: &[ConfigRow],
         open_config: &OpenConfig,
     ) -> SettingsAction {
         match code {
@@ -446,11 +454,17 @@ impl SettingsOverlay {
                         return SettingsAction::Notify(format!("Failed to open {url}: {e}"));
                     }
                 } else if self.tab == SettingsTab::Configuration
-                    && let Some((_, _, Some(path))) = config.get(self.selected_config_row)
+                    && let Some((_, _, Some(target))) = config.get(self.selected_config_row)
                 {
-                    if let Some(cmd) = resolve_config_open_command(path, open_config) {
-                        return SettingsAction::OpenExternal(cmd);
-                    }
+                    let path = match target {
+                        ConfigTarget::Directory(path) => path,
+                        ConfigTarget::File(path) => {
+                            if let Some(cmd) = resolve_config_open_command(path, open_config) {
+                                return SettingsAction::OpenExternal(cmd);
+                            }
+                            path
+                        }
+                    };
                     if let Err(e) = open::that(path) {
                         return SettingsAction::Notify(format!("Failed to open {path}: {e}"));
                     }
@@ -468,7 +482,7 @@ impl SettingsOverlay {
         &self,
         area: Rect,
         buf: &mut Buffer,
-        config: &[(&'static str, String, Option<String>)],
+        config: &[ConfigRow],
         portrait: bool,
     ) {
         let width_pct = if portrait { PORTRAIT_WIDTH_PCT } else { LANDSCAPE_WIDTH_PCT };
@@ -634,7 +648,7 @@ const COMPACT_VALUE_INDENT: usize = 4;
 fn render_configuration(
     area: Rect,
     buf: &mut Buffer,
-    rows: &[(&'static str, String, Option<String>)],
+    rows: &[ConfigRow],
     selected_row: usize,
 ) {
     let palette = crate::theme::palette();
@@ -978,7 +992,7 @@ mod tests {
 
     #[test]
     fn configuration_scrolls_to_keep_selected_row_visible() {
-        let rows: Vec<(&'static str, String, Option<String>)> =
+        let rows: Vec<ConfigRow> =
             (0..20).map(|i| ("Row", format!("value-{i}"), None)).collect();
         let area = Rect::new(0, 0, 40, 5);
         let mut buf = Buffer::empty(area);
@@ -992,7 +1006,7 @@ mod tests {
 
     #[test]
     fn narrow_configuration_puts_values_under_labels() {
-        let rows: Vec<(&'static str, String, Option<String>)> = vec![
+        let rows: Vec<ConfigRow> = vec![
             ("Content tab order", "Bookmarks".to_string(), None),
             ("Executable", "/opt/codemark/bin/codemark".to_string(), None),
         ];
@@ -1017,7 +1031,7 @@ mod tests {
     #[test]
     fn oversized_selected_row_shows_its_start() {
         let long = format!("/start/{}", "x".repeat(200));
-        let rows: Vec<(&'static str, String, Option<String>)> =
+        let rows: Vec<ConfigRow> =
             vec![("Version", "1.0".to_string(), None), ("Executable", long, None)];
         let area = Rect::new(0, 0, 40, 5);
         let mut buf = Buffer::empty(area);
@@ -1145,7 +1159,7 @@ mod tests {
 
         let rows = vec![
             ("Version", "1.0.0".to_string(), None),
-            ("Global config", "~/config.toml".to_string(), Some(config_path.clone())),
+            ("Global config", "~/config.toml".to_string(), Some(ConfigTarget::File(config_path.clone()))),
         ];
         let mut open = OpenConfig::default();
         open.extensions.insert("toml".to_string(), "nvim {FILE}".to_string());
