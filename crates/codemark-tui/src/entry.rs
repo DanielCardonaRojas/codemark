@@ -286,7 +286,7 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
                 f.buffer_mut(),
                 state.mode(),
                 &layout.get_status_bindings(),
-                Some(layout.get_status_metadata()),
+                Some(layout.get_status_metadata(ui::status_metadata_budget(chunks[1].width))),
                 state.get_string("filter_buffer"),
             );
 

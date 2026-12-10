@@ -158,6 +158,13 @@ fn select_bindings(bindings: &[KeyBinding], available_width: usize) -> (Vec<&Key
 ///
 /// The status bar shows mode, context-aware keybindings on the left,
 /// and active filters/metadata on the right.
+/// Columns the status bar's right-hand metadata may use on a row `width`
+/// columns wide (half the row, minus its padding). Metadata wider than this is
+/// clipped, so producers that can shorten themselves (a long URL) fit to it.
+pub fn status_metadata_budget(width: u16) -> usize {
+    usize::from((width / 2).saturating_sub(2))
+}
+
 pub fn render_status_bar(
     area: Rect,
     buf: &mut Buffer,
@@ -182,7 +189,7 @@ pub fn render_status_bar(
     // horizontal padding from the `Margin` applied below.
     let right_width = right_text.as_ref().map(|m| m.width() as u16 + 2).unwrap_or(0);
     // Don't let metadata consume more than half the row on narrow terminals.
-    let right_width = right_width.min(area.width / 2);
+    let right_width = right_width.min(status_metadata_budget(area.width) as u16 + 2);
 
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
