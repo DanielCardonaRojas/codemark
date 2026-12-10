@@ -261,6 +261,10 @@ pub(crate) mod tests {
         db.insert_bookmark(&bm).unwrap();
         let session =
             register_session(&db, "claude-code", Some("claude".into()), None, true).unwrap();
+        // A pushed session is reachable through its inbox address.
+        db.update_agent_session_address(&session.id, Some("/tmp/cc-socks/1.sock"), None, None)
+            .unwrap();
+        let session = db.get_agent_session(&session.id).unwrap().unwrap();
         let root = BookmarkComment {
             anchor_hint: Some("L43-L47: match tokens.peek() {".into()),
             ..BookmarkComment::new(&bm.id, "claude", "This arm swallows EOF.")

@@ -301,6 +301,13 @@ fn report_routing(routed: &codemark_core::storage::agent_repo::Routed) {
     for name in &routed.unmatched {
         eprintln!("codemark: no running agent answers to @{name}");
     }
+    for (name, names) in &routed.ambiguous {
+        let names: Vec<String> = names.iter().map(|n| format!("@{n}")).collect();
+        eprintln!(
+            "codemark: @{name} matches {}; not sent. Mention one by name, or send with `codemark agent send`",
+            names.join(", ")
+        );
+    }
 }
 
 /// Mirror the repo's running Claude Code sessions before routing, so an

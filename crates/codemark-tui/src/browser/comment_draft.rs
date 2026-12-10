@@ -668,6 +668,10 @@ fn routed_message(routed: &codemark_core::storage::agent_repo::Routed) -> String
         let names: Vec<String> = routed.unmatched.iter().map(|n| format!("@{n}")).collect();
         parts.push(format!("no running agent answers to {}", names.join(", ")));
     }
+    for (name, names) in &routed.ambiguous {
+        let names: Vec<String> = names.iter().map(|n| format!("@{n}")).collect();
+        parts.push(format!("@{name} matches {}: mention one, or press a", names.join(", ")));
+    }
     parts.join("; ")
 }
 
@@ -686,6 +690,7 @@ mod tests {
             sessions,
             deliveries: Vec::new(),
             unmatched: unmatched.iter().map(|s| s.to_string()).collect(),
+            ambiguous: Vec::new(),
         };
         assert_eq!(routed_message(&routed(vec![], &[])), "Comment added");
         assert_eq!(routed_message(&routed(vec![live.clone()], &[])), "Sent to claude");
@@ -693,6 +698,12 @@ mod tests {
         assert_eq!(
             routed_message(&routed(vec![live, offline], &["gemini"])),
             "Sent to claude; codex is offline; no running agent answers to @gemini"
+        );
+        let mut both = routed(vec![], &[]);
+        both.ambiguous = vec![("claude".into(), vec!["a".into(), "b".into()])];
+        assert_eq!(
+            routed_message(&both),
+            "Comment added; @claude matches @a, @b: mention one, or press a"
         );
     }
 

@@ -16,6 +16,7 @@ use codemark_agents::{claude_inbox, runtime, server};
 use codemark_core::engine::agent::AgentSession;
 use codemark_core::error::{Error, Result};
 use codemark_core::storage::Workspace;
+use codemark_core::storage::agent_repo::MentionTarget;
 
 use super::open_db;
 
@@ -98,12 +99,20 @@ fn send(cli: &Cli, mode: &OutputMode, args: &AgentSendArgs) -> Result<()> {
     let session = match claude_inbox::find_session(&claude, &args.to) {
         Ok((_, row)) => row.clone(),
         // Not a Claude Code session here: any agent session by label or id.
-        Err(not_claude) => match db
-            .mentioned_session(args.to.trim_start_matches('@'))?
-            .or(db.get_agent_session(&args.to)?)
-        {
-            Some(s) => s,
-            None => return Err(not_claude),
+        Err(not_claude) => match db.resolve_mention(args.to.trim_start_matches('@'))? {
+            MentionTarget::One(s) => s,
+            MentionTarget::Ambiguous(all) => {
+                let names: Vec<&str> = all.iter().map(|s| s.display_name()).collect();
+                return Err(Error::Input(format!(
+                    "{} matches {}; name one",
+                    args.to,
+                    names.join(", ")
+                )));
+            }
+            MentionTarget::Unknown => match db.get_agent_session(&args.to)? {
+                Some(s) => s,
+                None => return Err(not_claude),
+            },
         },
     };
     let comment = db

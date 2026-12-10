@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::engine::agent::{
-    AgentSession, Delivery, DeliveryStatus, ThreadAgentState, answers_to, mentions, now_rfc3339,
+    AgentSession, Delivery, DeliveryStatus, ThreadAgentState, answers_to, is_reachable, mentions,
+    now_rfc3339,
 };
 use crate::engine::bookmark::BookmarkComment;
 use crate::error::{Error, Result};
@@ -22,6 +23,18 @@ pub struct Routed {
     pub deliveries: Vec<Delivery>,
     /// `@names` that matched no running agent session.
     pub unmatched: Vec<String>,
+    /// `@names` that matched several running sessions, so went to none,
+    /// with the names that tell them apart.
+    pub ambiguous: Vec<(String, Vec<String>)>,
+}
+
+/// Who an `@name` refers to.
+#[derive(Debug, Clone)]
+pub enum MentionTarget {
+    One(AgentSession),
+    /// Several running sessions answer to it; none is picked.
+    Ambiguous(Vec<AgentSession>),
+    Unknown,
 }
 
 const SESSION_COLS: &str =
@@ -310,25 +323,59 @@ impl Database {
 
     // ── deliveries ──────────────────────────────────────────────────────
 
-    /// The session `@name` refers to: a running (not ended) session whose
-    /// label or kind is `name`, the live one with the freshest heartbeat
-    /// first. `None` when no such session exists.
+    /// The session `@name` refers to, when exactly one does (see
+    /// [`Self::resolve_mention`]).
     pub fn mentioned_session(&self, name: &str) -> Result<Option<AgentSession>> {
-        Ok(self
+        Ok(match self.resolve_mention(name)? {
+            MentionTarget::One(s) => Some(s),
+            _ => None,
+        })
+    }
+
+    /// Who `@name` refers to, among sessions not ended that something can
+    /// reach ([`is_reachable`]):
+    ///
+    /// - sessions labelled `name` first, else sessions of that kind
+    ///   (`@claude` is any Claude Code session);
+    /// - among those, the live ones; one is the answer, several are
+    ///   ambiguous, and codemark won't guess between them;
+    /// - none live: the freshest offline one, which gets it when it is back.
+    pub fn resolve_mention(&self, name: &str) -> Result<MentionTarget> {
+        let candidates: Vec<AgentSession> = self
             .list_agent_sessions(false)?
             .into_iter()
-            .filter(|s| answers_to(s, name))
-            .max_by(|a, b| (a.is_live(), &a.heartbeat_at).cmp(&(b.is_live(), &b.heartbeat_at))))
+            .filter(|s| answers_to(s, name) && is_reachable(s))
+            .collect();
+        let labelled =
+            |s: &AgentSession| s.label.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(name));
+        let pool: Vec<AgentSession> = if candidates.iter().any(labelled) {
+            candidates.into_iter().filter(labelled).collect()
+        } else {
+            candidates
+        };
+        let (mut live, offline): (Vec<_>, Vec<_>) = pool.into_iter().partition(|s| s.is_live());
+        Ok(match live.len() {
+            1 => MentionTarget::One(live.remove(0)),
+            0 => offline
+                .into_iter()
+                .max_by(|a, b| a.heartbeat_at.cmp(&b.heartbeat_at))
+                .map_or(MentionTarget::Unknown, MentionTarget::One),
+            _ => MentionTarget::Ambiguous(live),
+        })
     }
 
     /// Insert a person's comment in the thread rooted at `root_id` (the
     /// comment itself for a new thread) and queue it for the agents it
     /// concerns, in one transaction:
     ///
-    /// - a reply goes to the session that owns the thread;
     /// - each `@name` in the body goes to that agent's session. A thread no
     ///   agent owns becomes the first mentioned agent's; on an owned thread
-    ///   a mention is a one-off delivery and ownership stays put.
+    ///   a mention is a one-off delivery and ownership stays put;
+    /// - a reply that addresses no agent goes to the session that owns the
+    ///   thread. One that does (a mention resolved, or one that named several
+    ///   sessions) is for them, not the owner;
+    /// - an `@name` several running sessions answer to goes to none of them
+    ///   ([`Routed::ambiguous`]).
     pub fn insert_comment_routed(
         &self,
         comment: &BookmarkComment,
@@ -352,16 +399,20 @@ impl Database {
             owner = Some(heir);
         }
         let mut targets: Vec<AgentSession> = Vec::new();
-        if comment.id != root_id
-            && let Some(o) = &owner
-        {
-            targets.push(o.clone());
-        }
         let mut unmatched = Vec::new();
+        let mut ambiguous = Vec::new();
         for name in mentions(&comment.body) {
-            let Some(session) = self.mentioned_session(&name)? else {
-                unmatched.push(name);
-                continue;
+            let session = match self.resolve_mention(&name)? {
+                MentionTarget::One(s) => s,
+                MentionTarget::Ambiguous(all) => {
+                    let names = all.iter().map(|s| s.display_name().to_string()).collect();
+                    ambiguous.push((name, names));
+                    continue;
+                }
+                MentionTarget::Unknown => {
+                    unmatched.push(name);
+                    continue;
+                }
             };
             if owner.is_none() {
                 self.bind_agent_thread(root_id, &session.id)?;
@@ -370,6 +421,14 @@ impl Database {
             if !targets.iter().any(|t| t.id == session.id) {
                 targets.push(session);
             }
+        }
+        // A reply addressed to no agent is for the thread's owner.
+        let addressed = !targets.is_empty() || !ambiguous.is_empty();
+        if comment.id != root_id
+            && !addressed
+            && let Some(o) = &owner
+        {
+            targets.push(o.clone());
         }
         let mut deliveries = Vec::with_capacity(targets.len());
         for t in &targets {
@@ -381,10 +440,10 @@ impl Database {
         for d in &deliveries {
             tracing::debug!(target: "codemark::agent", delivery = %d.id, session = %d.session_id, thread = root_id, "comment queued for agent");
         }
-        if !unmatched.is_empty() {
-            tracing::debug!(target: "codemark::agent", ?unmatched, "mentions with no agent session");
+        if !unmatched.is_empty() || !ambiguous.is_empty() {
+            tracing::debug!(target: "codemark::agent", ?unmatched, ?ambiguous, "mentions that reached no agent");
         }
-        Ok(Routed { sessions: targets, deliveries, unmatched })
+        Ok(Routed { sessions: targets, deliveries, unmatched, ambiguous })
     }
 
     /// Insert a user's reply, routed as [`Self::insert_comment_routed`].
@@ -701,8 +760,14 @@ mod tests {
         assert!(db.agent_thread_states(&[root.id.as_str()]).unwrap().is_empty());
     }
 
-    fn session(db: &Database, kind: &str, label: &str) -> AgentSession {
+    /// A pushed session with an address (so mentions can reach it).
+    fn reachable(kind: &str, label: &str) -> AgentSession {
         let s = AgentSession::new(kind, Some(label.into()));
+        AgentSession { address: Some(format!("/tmp/{}.sock", s.id)), ..s }
+    }
+
+    fn session(db: &Database, kind: &str, label: &str) -> AgentSession {
+        let s = reachable(kind, label);
         db.insert_agent_session(&s).unwrap();
         s
     }
@@ -747,7 +812,7 @@ mod tests {
         let routed =
             db.insert_comment_routed(&reply_to(&root, "@codex do you agree?"), &root.id).unwrap();
         let to: Vec<&str> = routed.deliveries.iter().map(|d| d.session_id.as_str()).collect();
-        assert_eq!(to, [claude.id.as_str(), codex.id.as_str()]);
+        assert_eq!(to, [codex.id.as_str()], "addressed to codex, not the owner");
         assert_eq!(db.agent_session_for_thread(&root.id).unwrap().unwrap().id, claude.id);
         // The status row names the agent the newest delivery waits on.
         let state = &db.agent_thread_states(&[root.id.as_str()]).unwrap()[&root.id];
@@ -775,7 +840,7 @@ mod tests {
         // A resumed Claude Code session comes back under its own row.
         let db = Database::open_in_memory().unwrap();
         let bm = bookmark(&db);
-        let mut old = AgentSession::new("claude-code", Some("claude".into()));
+        let mut old = reachable("claude-code", "claude");
         old.external_ref = Some("cc-1".into());
         db.insert_agent_session(&old).unwrap();
         let root = BookmarkComment::new(&bm.id, "daniel", "@claude is this safe?");
@@ -805,12 +870,72 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let stale = AgentSession {
             heartbeat_at: "2026-01-01T00:00:00.000Z".into(),
-            ..AgentSession::new("claude-code", Some("claude".into()))
+            ..reachable("claude-code", "claude")
         };
         db.insert_agent_session(&stale).unwrap();
         let live = session(&db, "claude-code", "claude");
         assert_eq!(db.mentioned_session("claude").unwrap().unwrap().id, live.id);
         assert_eq!(db.mentioned_session("CLAUDE-code").unwrap().unwrap().id, live.id);
         assert!(db.mentioned_session("codex").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_mention_in_a_reply_goes_to_that_agent_not_the_owner() {
+        let db = Database::open_in_memory().unwrap();
+        let bm = bookmark(&db);
+        let opencode = session(&db, "opencode", "opencode");
+        let claude = session(&db, "claude-code", "agent-messaging");
+        let root = BookmarkComment::new(&bm.id, "daniel", "@opencode is this safe?");
+        db.insert_comment_routed(&root, &root.id).unwrap();
+
+        let routed =
+            db.insert_comment_routed(&reply_to(&root, "@claude any thoughts?"), &root.id).unwrap();
+        let to: Vec<&str> = routed.deliveries.iter().map(|d| d.session_id.as_str()).collect();
+        assert_eq!(to, [claude.id.as_str()], "@claude names the Claude Code session by kind");
+        // The owner keeps the thread, and gets the next unaddressed reply.
+        assert_eq!(db.agent_session_for_thread(&root.id).unwrap().unwrap().id, opencode.id);
+        let routed = db.insert_comment_routed(&reply_to(&root, "thanks"), &root.id).unwrap();
+        assert_eq!(routed.deliveries[0].session_id, opencode.id);
+    }
+
+    #[test]
+    fn a_mention_several_sessions_answer_to_goes_to_none() {
+        let db = Database::open_in_memory().unwrap();
+        let bm = bookmark(&db);
+        let opencode = session(&db, "opencode", "opencode");
+        session(&db, "claude-code", "agent-messaging");
+        session(&db, "claude-code", "tagging-improvements");
+        let root = BookmarkComment::new(&bm.id, "daniel", "@opencode is this safe?");
+        db.insert_comment_routed(&root, &root.id).unwrap();
+
+        let routed =
+            db.insert_comment_routed(&reply_to(&root, "@claude any thoughts?"), &root.id).unwrap();
+        assert!(routed.deliveries.is_empty(), "neither Claude, nor the owner");
+        assert_eq!(routed.ambiguous.len(), 1);
+        let (name, mut names) = routed.ambiguous[0].clone();
+        names.sort();
+        assert_eq!(
+            (name.as_str(), names),
+            ("claude", vec!["agent-messaging".to_string(), "tagging-improvements".to_string()])
+        );
+        // The session's own name tells them apart.
+        let routed = db
+            .insert_comment_routed(&reply_to(&root, "@tagging-improvements then?"), &root.id)
+            .unwrap();
+        assert_eq!(routed.sessions[0].display_name(), "tagging-improvements");
+        assert_eq!(db.agent_session_for_thread(&root.id).unwrap().unwrap().id, opencode.id);
+    }
+
+    #[test]
+    fn a_session_nothing_can_reach_is_not_mentioned() {
+        let db = Database::open_in_memory().unwrap();
+        // A leftover pushed session with no address (an old adapter).
+        db.insert_agent_session(&AgentSession::new("claude-code", Some("claude".into()))).unwrap();
+        let inbox = session(&db, "claude-code", "agent-messaging");
+        assert_eq!(db.mentioned_session("claude").unwrap().unwrap().id, inbox.id);
+        // A pull session is reachable without an address.
+        let codex = AgentSession::new("codex", None).with_push(false);
+        db.insert_agent_session(&codex).unwrap();
+        assert_eq!(db.mentioned_session("codex").unwrap().unwrap().id, codex.id);
     }
 }
