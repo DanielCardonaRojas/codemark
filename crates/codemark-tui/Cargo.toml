@@ -49,6 +49,8 @@ tokio = { workspace = true }
 # default-features = false so the TUI's own `semantic` feature (on by default)
 # is what pulls in core's semantic stack; a lean TUI build drops it.
 codemark-core = { path = "../codemark-core", default-features = false }
+# The Claude Code inbox transport: the TUI dispatches replies in-process.
+codemark-agents = { path = "../codemark-agents" }
 rusqlite = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }

@@ -139,6 +139,9 @@ pub enum Command {
     /// Comment on a bookmark, or on one node inside it
     Comment(CommentArgs),
 
+    /// Live agent sessions that answer comment replies (experimental)
+    Agent(AgentArgs),
+
     /// Open a bookmarked file in your editor
     Open(OpenArgs),
 
@@ -1241,7 +1244,7 @@ pub struct CommentAddArgs {
     pub bookmark_id: String,
 
     /// Markdown body of the comment
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub body: String,
 
     /// Code to comment on, in the bookmark's file: a line range (42, 42-67,
@@ -1253,6 +1256,11 @@ pub struct CommentAddArgs {
     /// Author: "user" (default) or the agent slug (claude, codex, ...)
     #[arg(long, default_value = "user")]
     pub created_by: String,
+
+    /// Agent session that owns the new thread: replies to it are pushed to
+    /// that session (see `codemark agent`).
+    #[arg(long)]
+    pub session: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -1263,12 +1271,153 @@ pub struct CommentReplyArgs {
     pub comment_id: String,
 
     /// Markdown body of the reply
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub body: String,
 
     /// Author: "user" (default) or the agent slug (claude, codex, ...)
     #[arg(long, default_value = "user")]
     pub created_by: String,
+
+    /// Answer as this agent session: closes the replies waiting on it in
+    /// the thread, so the TUI stops showing them as pending.
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// With --session: the delivery being answered. Closes it and the ones
+    /// the session received before it; a comment pushed after it stays open.
+    #[arg(long, requires = "session")]
+    pub delivery: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct AgentArgs {
+    #[command(subcommand)]
+    pub command: AgentCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentCommand {
+    /// List agent sessions and whether each is live, including the repo's
+    /// running Claude Code sessions (found through their inbox)
+    Sessions(AgentSessionsArgs),
+
+    /// Send a comment to a running agent session: a Claude Code session in
+    /// this repo (by name, pid or session id prefix) or any agent session.
+    /// The thread becomes the session's when no agent owns it yet.
+    Send(AgentSendArgs),
+
+    /// Write every queued reply for a Claude Code session to its inbox
+    Dispatch(AgentDispatchArgs),
+
+    /// Register a session for an agent that pulls replies itself; prints its id
+    Register(AgentRegisterArgs),
+
+    /// Stream replies addressed to a session as JSON lines (for adapters)
+    Watch(AgentWatchArgs),
+
+    /// Print and claim the replies waiting for a session, then exit
+    Inbox(AgentInboxArgs),
+
+    /// Run the codemark MCP server for any MCP client (Codex, Gemini CLI, ...)
+    /// on stdio. Replies are not pushed: the agent fetches them with
+    /// codemark_inbox
+    Mcp(AgentMcpArgs),
+
+    /// Configure an agent to use the bridge
+    Setup(AgentSetupArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct AgentSessionsArgs {
+    #[command(flatten)]
+    pub db: DbFormatArgs,
+    /// Include sessions that ended
+    #[arg(long)]
+    pub all: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct AgentSendArgs {
+    #[command(flatten)]
+    pub db: DbFormatArgs,
+    /// Comment to send (full id or unambiguous prefix); a reply sends its
+    /// thread's context too
+    pub comment_id: String,
+    /// The session: a Claude Code session's name (`codemark-47`), pid or
+    /// session id prefix, or an agent session's label or id
+    #[arg(long)]
+    pub to: String,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct AgentDispatchArgs {
+    #[command(flatten)]
+    pub db: DbFormatArgs,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct AgentRegisterArgs {
+    #[command(flatten)]
+    pub db: DbFormatArgs,
+    /// Agent kind: pull (default), pi, codex, ...
+    #[arg(long, default_value = "pull")]
+    pub kind: String,
+    /// Name shown in the TUI (defaults to the kind)
+    #[arg(long)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct AgentWatchArgs {
+    #[command(flatten)]
+    pub db: DbFormatArgs,
+    /// Kind for the session
+    #[arg(long, default_value = "pull")]
+    pub kind: String,
+    /// Label for the session (shown in the TUI, and its @name)
+    #[arg(long)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct AgentInboxArgs {
+    #[command(flatten)]
+    pub db: DbFormatArgs,
+    /// Session whose replies to fetch
+    #[arg(long)]
+    pub session: String,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct AgentMcpArgs {
+    #[command(flatten)]
+    pub db: DbFormatArgs,
+    /// Agent kind recorded for the session: codex, gemini, cursor, ...
+    pub kind: String,
+    /// Name shown in the TUI (defaults to the kind)
+    #[arg(long)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct AgentSetupArgs {
+    /// Which agent to configure
+    #[arg(value_enum)]
+    pub agent: SetupAgent,
+    /// Print the configuration instead of writing it
+    #[arg(long)]
+    pub print: bool,
+}
+
+/// Agents `codemark agent setup` can configure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SetupAgent {
+    /// Codex CLI: an MCP server in ~/.codex/config.toml ($CODEX_HOME)
+    Codex,
+    /// Gemini CLI: an MCP server in the repo's .gemini/settings.json
+    Gemini,
+    /// opencode: an MCP server in the repo's opencode.json
+    Opencode,
 }
 
 #[derive(Debug, clap::Args)]

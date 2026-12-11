@@ -364,29 +364,59 @@ impl BrowserLayout {
             return;
         }
         let db = self.workspace.db_for(draft.repo_root.as_deref());
-        let insert = |comment: BookmarkComment| {
-            db.insert_comment(&comment).map(|()| {
-                tracing::debug!(target: "codemark::comments", id = %comment.id, "comment saved from TUI");
-                (true, "Comment added")
-            })
-        };
+        // An `@name` must find a Claude Code session started since the last
+        // 5 s refresh: mirror the repo's sessions before routing. Only file
+        // reads (and a cached git call); no socket I/O on this thread.
+        if !matches!(draft.kind, DraftKind::Edit { .. })
+            && !codemark_core::engine::agent::mentions(&body).is_empty()
+        {
+            let root = codemark_core::storage::Workspace::project_root(db);
+            let found = codemark_agents::claude_inbox::sessions_for_repo(
+                codemark_agents::claude_inbox::list_sessions(),
+                &root,
+            );
+            if let Err(e) = codemark_agents::claude_inbox::sync(db, &found) {
+                tracing::warn!(target: "codemark::agent", error = %e, "claude session sync failed");
+            }
+        }
         let new_comment = || BookmarkComment::new(&draft.bookmark_id, comment_author(), &body);
         // `(success, message)` once written; the modal then closes.
         let written = match &draft.kind {
-            DraftKind::Anchored(anchor) => insert(new_comment().with_anchor(anchor.clone())),
+            // A new thread that @mentions an agent becomes that agent's; a
+            // reply goes to the thread's agent and any it mentions. Queued in
+            // the same transaction (see `Database::insert_comment_routed`).
+            DraftKind::Anchored(anchor) => {
+                let comment = new_comment().with_anchor(anchor.clone());
+                db.insert_comment_routed(&comment, &comment.id).map(|routed| {
+                    tracing::debug!(target: "codemark::comments", id = %comment.id, agents = routed.sessions.len(), "comment saved from TUI");
+                    (true, routed_message(&routed))
+                })
+            }
             DraftKind::Reply { root_id } => {
-                insert(BookmarkComment { parent_id: Some(root_id.clone()), ..new_comment() })
+                let comment = BookmarkComment { parent_id: Some(root_id.clone()), ..new_comment() };
+                db.insert_comment_routed(&comment, root_id).map(|routed| {
+                    tracing::debug!(target: "codemark::comments", id = %comment.id, agents = routed.sessions.len(), "reply saved from TUI");
+                    (true, routed_message(&routed))
+                })
             }
             DraftKind::Edit { comment_id } => db.update_comment_body(comment_id, &body).map(|found| {
                 tracing::debug!(target: "codemark::comments", id = %comment_id, found, "comment edited from TUI");
-                if found { (true, "Comment updated") } else { (false, "The comment was deleted meanwhile") }
+                if found {
+                    (true, "Comment updated".to_string())
+                } else {
+                    (false, "The comment was deleted meanwhile".to_string())
+                }
             }),
         };
         match written {
             Ok((success, message)) => {
+                // What the save queued for a Claude Code session goes to its
+                // inbox now, off the event loop. (The 5 s tick keeps the
+                // repo's sessions mirrored, so `@codemark-47` reached one.)
+                super::agent_picker::run_inbox_in_background(db.path().to_path_buf());
                 self.right_pane.reload_step_comments(db);
                 self.close_comment_draft();
-                self.notify(success, message.into());
+                self.notify(success, message);
             }
             Err(e) => {
                 tracing::warn!(target: "codemark::comments", error = %e, "failed to save comment");
@@ -615,8 +645,57 @@ fn comment_author() -> String {
         .unwrap_or_else(|| "user".to_string())
 }
 
+/// The toast after saving a comment: which agents it went to, which are
+/// offline, and which `@names` matched no running agent.
+fn routed_message(routed: &codemark_core::storage::agent_repo::Routed) -> String {
+    let names = |live: bool| -> Vec<&str> {
+        routed.sessions.iter().filter(|s| s.is_live() == live).map(|s| s.display_name()).collect()
+    };
+    let (live, offline) = (names(true), names(false));
+    let mut parts = Vec::new();
+    if !live.is_empty() {
+        parts.push(format!("Sent to {}", live.join(", ")));
+    }
+    if !offline.is_empty() {
+        let lead = if live.is_empty() { "Saved; " } else { "" };
+        let verb = if offline.len() == 1 { "is" } else { "are" };
+        parts.push(format!("{lead}{} {verb} offline", offline.join(", ")));
+    }
+    if parts.is_empty() {
+        parts.push("Comment added".into());
+    }
+    if !routed.unmatched.is_empty() {
+        let names: Vec<String> = routed.unmatched.iter().map(|n| format!("@{n}")).collect();
+        parts.push(format!("no running agent answers to {}", names.join(", ")));
+    }
+    parts.join("; ")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn routed_message_names_agents_offline_and_unknown() {
+        use codemark_core::engine::agent::AgentSession;
+        use codemark_core::storage::agent_repo::Routed;
+        let live = AgentSession::new("claude-code", Some("claude".into()));
+        let offline = AgentSession {
+            heartbeat_at: "2026-01-01T00:00:00.000Z".into(),
+            ..AgentSession::new("codex", None)
+        };
+        let routed = |sessions: Vec<AgentSession>, unmatched: &[&str]| Routed {
+            sessions,
+            deliveries: Vec::new(),
+            unmatched: unmatched.iter().map(|s| s.to_string()).collect(),
+        };
+        assert_eq!(routed_message(&routed(vec![], &[])), "Comment added");
+        assert_eq!(routed_message(&routed(vec![live.clone()], &[])), "Sent to claude");
+        assert_eq!(routed_message(&routed(vec![offline.clone()], &[])), "Saved; codex is offline");
+        assert_eq!(
+            routed_message(&routed(vec![live, offline], &["gemini"])),
+            "Sent to claude; codex is offline; no running agent answers to @gemini"
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -932,6 +1011,7 @@ mod tests {
             start_col: 0,
             end_col: 4,
             entries: vec![entry("root", "ana"), entry("reply", "bo")],
+            agent: None,
         }]);
         layout.set_focus(super::super::FocusArea::Main);
         layout.right_pane.steps.get_step_preview_mut().unwrap().jump_to_line(1);

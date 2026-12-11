@@ -104,7 +104,20 @@ async fn handle_add(cli: &Cli, mode: &OutputMode, args: &CommentAddArgs) -> Resu
     if let Some(ref range) = args.range {
         comment = comment.with_anchor(anchor_for_range(&bm, db, range).await?);
     }
-    db.insert_comment(&comment)?;
+    let session = args.session.as_deref().map(|id| require_session(db, id)).transpose()?;
+    match session {
+        // An agent starting a thread: it owns it.
+        Some(session) => {
+            db.insert_comment(&comment)?;
+            db.bind_agent_thread(&comment.id, &session.id)?;
+        }
+        // A person: an @mention hands the new thread to that agent.
+        None => {
+            sync_claude_sessions(db);
+            report_routing(&db.insert_comment_routed(&comment, &comment.id)?);
+            dispatch_to_inboxes(db);
+        }
+    }
     tracing::debug!(target: "codemark::comments", id = %comment.id, anchored = comment.is_anchored(), "comment added");
 
     let view = CommentView::fresh(&comment);
@@ -122,7 +135,22 @@ async fn handle_reply(cli: &Cli, mode: &OutputMode, args: &CommentReplyArgs) -> 
         parent_id: Some(root_id),
         ..BookmarkComment::new(&parent.bookmark_id, &args.created_by, &args.body)
     };
-    db.insert_comment(&reply)?;
+    match args.session.as_deref() {
+        // An agent answering: close the replies that waited on it.
+        Some(id) => {
+            let session = require_session(db, id)?;
+            let root = reply.parent_id.clone().unwrap_or_default();
+            db.insert_agent_answer(&reply, &root, &session.id, args.delivery.as_deref())?;
+        }
+        // A person replying: queue it for the agent that owns the thread
+        // and any agent it @mentions.
+        None => {
+            let root = reply.parent_id.clone().unwrap_or_default();
+            sync_claude_sessions(db);
+            report_routing(&db.insert_comment_routed(&reply, &root)?);
+            dispatch_to_inboxes(db);
+        }
+    }
     let view = CommentView::fresh(&reply);
     write_one(mode, &view, "Added reply")
 }
@@ -261,6 +289,54 @@ async fn handle_reanchor(cli: &Cli, mode: &OutputMode, args: &CommentReanchorArg
         &view,
         if anchor.is_some() { "Re-anchored comment" } else { "Detached comment" },
     )
+}
+
+/// Say on stderr which agents a person's comment was sent to, and which
+/// `@names` matched no running agent (stdout stays the command's output).
+fn report_routing(routed: &codemark_core::storage::agent_repo::Routed) {
+    for s in &routed.sessions {
+        let state = if s.is_live() { "" } else { " (offline: delivered when it reconnects)" };
+        eprintln!("codemark: sent to {}{state}", s.display_name());
+    }
+    for name in &routed.unmatched {
+        eprintln!("codemark: no running agent answers to @{name}");
+    }
+}
+
+/// Mirror the repo's running Claude Code sessions before routing, so an
+/// `@name` can reach one. Best effort: Claude Code's files are not ours.
+fn sync_claude_sessions(db: &Database) {
+    let root = Workspace::project_root(db);
+    let found = codemark_agents::claude_inbox::sessions_for_repo(
+        codemark_agents::claude_inbox::list_sessions(),
+        &root,
+    );
+    if let Err(e) = codemark_agents::claude_inbox::sync(db, &found) {
+        tracing::warn!(target: "codemark::agent", error = %e, "claude session sync failed");
+    }
+}
+
+/// Write what was just queued for a Claude Code session to its inbox.
+fn dispatch_to_inboxes(db: &Database) {
+    let via = codemark_agents::claude_inbox::ReplyVia::current(db.path());
+    match codemark_agents::claude_inbox::dispatch(db, &via) {
+        Ok(sent) => {
+            for d in sent {
+                match d.error {
+                    None => eprintln!("codemark: written to {}'s inbox", d.session),
+                    Some(e) => eprintln!("codemark: could not reach {}: {e}", d.session),
+                }
+            }
+        }
+        Err(e) => tracing::warn!(target: "codemark::agent", error = %e, "inbox dispatch failed"),
+    }
+}
+
+/// The agent session `id`, or an error naming it.
+fn require_session(db: &Database, id: &str) -> Result<codemark_core::engine::agent::AgentSession> {
+    db.get_agent_session(id)?.ok_or_else(|| {
+        Error::Input(format!("no agent session {id} in this repo (see `codemark agent sessions`)"))
+    })
 }
 
 /// Find a comment by id or unambiguous prefix across `dbs`, with the

@@ -17,6 +17,8 @@ RUN mkdir -p crates/codemark-cli/src && echo "fn main() {}" > crates/codemark-cl
 COPY crates/codemark-cli/Cargo.toml crates/codemark-cli/Cargo.toml
 RUN mkdir -p crates/codemark-tui/src && echo "fn main() {}" > crates/codemark-tui/src/main.rs
 COPY crates/codemark-tui/Cargo.toml crates/codemark-tui/Cargo.toml
+RUN mkdir -p crates/codemark-agents/src && echo "" > crates/codemark-agents/src/lib.rs
+COPY crates/codemark-agents/Cargo.toml crates/codemark-agents/Cargo.toml
 
 # Pre-build dependencies (this layer is cached as long as Cargo.toml/lock don't change)
 RUN cargo build --release -p codetours-server 2>&1 || true

@@ -236,6 +236,12 @@ impl BrowserLayout {
             dirty = true;
         }
 
+        // Agent answers and delivery status on the open step's threads. The
+        // panel reload above ignores agent tables on purpose; this doesn't.
+        if self.poll_agent_bridge() {
+            dirty = true;
+        }
+
         // Animate the right-pane "Loading preview…" spinner while resolving.
         if self.right_pane.is_loading() {
             self.right_pane.advance_loading_spinner();
@@ -423,6 +429,47 @@ impl BrowserLayout {
         // the previous item.
         if preview_was_loading {
             self.update_content_live_preview();
+        }
+    }
+
+    /// Live comments: when another process wrote to the database of the
+    /// step on screen (`PRAGMA data_version` moved), reload that step's
+    /// comments and agent state; when the step changed, load its agent
+    /// state. Every 20 ticks (5 s) threads waiting on an agent are rebuilt so
+    /// "offline" and "no answer yet" appear without a write. Returns whether
+    /// anything was reloaded.
+    fn poll_agent_bridge(&mut self) -> bool {
+        // Every 5 s: mirror the repo's Claude Code sessions (so they read as
+        // live and @mentions reach them) and write any reply still queued for
+        // one to its inbox, on a background thread.
+        if self.tick_count.is_multiple_of(20) {
+            let db = self.workspace.db_for(self.right_pane.active_repo_root.as_deref());
+            super::agent_picker::run_inbox_in_background(db.path().to_path_buf());
+        }
+        if self.right_pane.current_step_bookmark_id().is_none() {
+            return false;
+        }
+        let db = self.workspace.db_for(self.right_pane.active_repo_root.as_deref());
+        let Ok(version) = db.data_version() else { return false };
+        let path = db.path().to_path_buf();
+        let previous = self.bridge_seen.replace((path.clone(), version));
+        match previous {
+            Some((p, v)) if p == path && v != version => {
+                tracing::debug!(target: "codemark::agent", version, "database changed; reloading step comments");
+                self.right_pane.reload_step_comments(db);
+                true
+            }
+            _ if !self.right_pane.agent_states_current() => {
+                if self.right_pane.reload_agent_states(db) {
+                    self.right_pane.refresh_inline_comments();
+                }
+                true
+            }
+            _ if self.tick_count.is_multiple_of(20) && self.right_pane.has_agent_threads() => {
+                self.right_pane.refresh_inline_comments();
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1663,6 +1710,16 @@ impl BrowserLayout {
                     && self.should_handle_keybindings()
                     && self.comment_thread_focused()
                     && self.open_reply_draft() =>
+            {
+                return Some(true);
+            }
+            // `a` on a thread in the code preview sends it to a running agent
+            // session (Claude Code through its inbox, or any agent session).
+            ratatui::crossterm::event::KeyCode::Char('a')
+                if key.modifiers.is_empty()
+                    && self.should_handle_keybindings()
+                    && self.comment_thread_focused()
+                    && self.open_agent_picker() =>
             {
                 return Some(true);
             }

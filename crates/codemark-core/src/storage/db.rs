@@ -44,6 +44,7 @@ const MIGRATION_025: &str =
 const MIGRATION_026: &str = include_str!("../../../../migrations/V26__add_artifact_link_kind.sql");
 const MIGRATION_027: &str = include_str!("../../../../migrations/V27__add_bookmark_forks.sql");
 const MIGRATION_028: &str = include_str!("../../../../migrations/V28__add_comment_anchor.sql");
+const MIGRATION_029: &str = include_str!("../../../../migrations/V29__add_agent_bridge.sql");
 
 /// Whether `schema.table` has a column named `column`. Used to read packs and
 /// databases written by older versions, which lack columns added since.
@@ -88,7 +89,7 @@ const CONTENT_TABLES: &[&str] = &[
 
 impl Database {
     /// Current schema version supported by this crate.
-    pub const CURRENT_VERSION: i64 = 28;
+    pub const CURRENT_VERSION: i64 = 29;
 
     /// Open the database at the given path, run migrations.
     /// Returns an error if the parent directory does not exist.
@@ -197,6 +198,7 @@ impl Database {
             (26, MIGRATION_026),
             (27, MIGRATION_027),
             (28, MIGRATION_028),
+            (29, MIGRATION_029),
         ];
 
         for (version, sql) in migrations {
@@ -248,6 +250,22 @@ impl Database {
                 // Post-migration hooks
                 if version == 5 {
                     Self::init_embeddings_table_on(conn)?;
+                }
+            }
+        }
+
+        // Databases migrated by pre-release builds of the agent bridge (which
+        // split V29 across V29-V32) may lack the columns V29 now creates.
+        // Packs drop the agent tables entirely; nothing to repair there.
+        if Self::get_schema_version(conn) >= 29 && has_column(conn, "main", "agent_sessions", "id")
+        {
+            for (column, ddl) in [
+                ("push", "ALTER TABLE agent_sessions ADD COLUMN push INTEGER NOT NULL DEFAULT 1"),
+                ("address", "ALTER TABLE agent_sessions ADD COLUMN address TEXT"),
+            ] {
+                if !has_column(conn, "main", "agent_sessions", column) {
+                    tracing::debug!(target: "codemark::db", column, "adding agent_sessions column");
+                    conn.execute_batch(ddl)?;
                 }
             }
         }

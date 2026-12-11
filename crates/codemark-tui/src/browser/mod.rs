@@ -3,6 +3,7 @@
 //! This module provides the main browser layout with a left sidebar
 //! containing search, repos, and tours, and a right main content area.
 
+mod agent_picker;
 mod bindings;
 mod comment_draft;
 mod config_info;
@@ -209,6 +210,9 @@ pub struct BrowserLayout {
     /// When the last key, mouse or paste input arrived. An external-write
     /// reload waits until input has been idle so lists don't shift mid-navigation.
     last_input_at: std::time::Instant,
+    /// Database and `PRAGMA data_version` last seen by the agent-bridge poll;
+    /// a change means another process (an agent, the CLI) wrote to it.
+    bridge_seen: Option<(std::path::PathBuf, i64)>,
     /// Last-fetched remote tours (cached to avoid re-fetching after pull)
     cached_remote_tours: Vec<codemark_core::sync::RemoteTourSummary>,
     /// Repos scope (comma-joined `owner/name`) used for the in-flight remote
@@ -294,6 +298,8 @@ pub struct BrowserLayout {
     /// Branch picker for copying/moving a collection (`c` / `m`). Modal like
     /// `dialog`; the two are never open at once.
     branch_picker: Option<BranchPicker>,
+    /// `a` on a thread: the agent session list (see [`agent_picker`]).
+    agent_picker: Option<agent_picker::AgentPicker>,
     /// Comment being written from the code preview (`c` / `r`). Modal like
     /// `dialog`.
     comment_draft: Option<comment_draft::CommentDraft>,
@@ -438,6 +444,7 @@ impl BrowserLayout {
             db_versions,
             pending_external_reload: None,
             last_input_at: std::time::Instant::now(),
+            bridge_seen: None,
             cached_remote_tours: Vec::new(),
             collection_live_health: HashMap::new(),
             bookmark_live_health: HashMap::new(),
@@ -456,6 +463,7 @@ impl BrowserLayout {
             last_step_move_tick: None,
             dialog: None,
             branch_picker: None,
+            agent_picker: None,
             comment_draft: None,
             transfer_planning: false,
             queued_dialog: None,
@@ -3620,6 +3628,7 @@ impl BrowserLayout {
         // Modal dialogs draw last so they overlay every pane.
         self.render_dialog(area, buf);
         self.render_branch_picker(area, buf);
+        self.render_agent_picker(area, buf);
         self.render_comment_draft(area, buf);
     }
 }
@@ -4375,6 +4384,7 @@ mod tests {
                 when: "today".into(),
                 body: body.into(),
             }],
+            agent: None,
         };
         let code: String = (0..12).map(|i| format!("line{i}\n")).collect();
         let preview = layout.right_pane.steps.get_step_preview_mut().unwrap();
@@ -4441,6 +4451,7 @@ mod tests {
                 when: "today".into(),
                 body: body.into(),
             }],
+            agent: None,
         };
         let code: String = (0..20).map(|i| format!("line{i}\n")).collect();
         let preview = layout.right_pane.steps.get_step_preview_mut().unwrap();
@@ -4601,6 +4612,7 @@ mod tests {
         let preview = layout.right_pane.steps.get_step_preview_mut().unwrap();
         preview.set_code((0..20).map(|i| format!("line{i}\n")).collect());
         preview.set_threads(vec![InlineThread {
+            agent: None,
             root_id: "first".into(),
             anchor_start: 2,
             anchor_end: 2,
