@@ -1,19 +1,29 @@
 # Codemark bridge for pi (experimental)
 
-Replies to comment threads pi started in codemark are pushed into the running
-pi session, and pi's answers appear in the codemark TUI live.
+Comments sent to pi from codemark (an `@pi` mention, a reply on a thread pi
+owns, or `codemark agent send --to pi`) are pushed into the running pi
+session, and pi's answers appear in the codemark TUI live.
 
 ```sh
-mkdir -p ~/.pi/agent/extensions
-cp -r extras/pi-extension ~/.pi/agent/extensions/codemark
+codemark agent setup pi
 ```
 
-Then, in a repo with a codemark database, start `pi`. The extension runs
-`codemark agent watch --kind pi`, which registers a session. Threads pi opens
-with the `codemark_comment` tool are owned by that session; a reply to one in
-the TUI is delivered to pi as a follow-up message, and pi answers with
-`codemark_reply`.
+This writes the extension to `~/.pi/agent/extensions/codemark/`, matching
+your codemark version (re-run it after upgrading codemark). Then start `pi`
+in a repo with a codemark database.
 
-Set `CODEMARK_BIN` if `codemark` is not on `PATH`. Untested against a live pi
-build: it follows the documented extension API (`sendUserMessage`,
-`registerTool`, `session_start` / `session_shutdown`, `exec`).
+On session start the extension listens on a Unix socket under
+`/tmp/codemark-<uid>/` and registers it with
+`codemark agent register --kind pi --address <socket> --pid <pid>`. Codemark
+writes each comment to that socket as one JSON line, the same frame a Claude
+Code session's inbox takes:
+
+```json
+{"type":"user","message":{"role":"user","content":"<the comment and how to answer>"}}
+```
+
+The extension hands the content to pi as a follow-up message. pi answers with
+the `codemark comment reply` command the message spells out, or the
+`codemark_reply` tool. The session ends when pi exits and the socket goes.
+
+Set `CODEMARK_BIN` if `codemark` is not on `PATH`.

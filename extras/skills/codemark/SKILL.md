@@ -685,20 +685,43 @@ codemark comment rm <comment-id>
 - **orphaned** means the bookmark resolves but the commented code is gone: re-anchor or detach it. **suspended** means the bookmark itself is broken; heal the bookmark first.
 
 ### Live threads (experimental): answer the user's replies as they come
-When the `codemark` MCP server is configured, you run the pi extension, or you are a Claude Code session working in the repo, you have a codemark *agent session*. Threads you start through it are yours: when the user replies in the TUI, the reply is routed to you and the TUI shows its status until you answer. The user can also hand you a thread by `@mentioning` your name (your session's label, such as `@claude`, or its kind): a new thread that mentions you becomes yours, and a mention on another agent's thread reaches you once without changing its owner. Mentions arrive like replies (`codemark mention ...` on the watcher, "mentioned you" in the inbox); answer them with `codemark_reply` the same way.
-- **Tools** (MCP server): `codemark_comment` starts a thread, `codemark_reply` answers one (pass the `thread_id`, and the `delivery_id` when the reply carries one), `codemark_bind_thread` takes over an existing thread, `codemark_inbox` fetches replies you haven't answered.
-- **Claude Code with cross-session messaging** (v2.1.224+, pushed): comments arrive on their own as messages from `@codemark`, each with the exact `codemark comment reply ... --session <id> --delivery <id>` command that answers it (or use `codemark_reply` if the MCP server is loaded). Nothing to start: no Monitor, no channel flag, and no MCP server needed. Run the command as given; it names the right database even from another worktree. Claude Code older than v2.1.224 has no inbox: use the CLI-only flow below.
-- **pi** (pushed by the extension): replies and mentions arrive as `[codemark]` follow-up messages. The extension registers only `codemark_reply` (pass the `thread_id` and `delivery_id` from the message) and `codemark_comment`; there is no `codemark_bind_thread` or `codemark_inbox` in pi.
-- **Codex, Gemini CLI, opencode, other MCP clients** (pulled): nothing is pushed. Call `codemark_inbox` when you start working in the repo and whenever the user mentions a codemark comment or reply; until then the TUI shows "waiting for <agent>'s next turn".
-- **CLI only, no MCP server**: register a session and use it for every thread and answer:
+When you are a running agent session in the repo (Claude Code, or pi / opencode with codemark's extension, or any agent with the `codemark` MCP server), the user can send you code comments from the TUI and you answer them in the thread. Threads you start through your session are yours: when the user replies, the reply comes to you and the TUI shows its status until you answer.
+
+**How a comment reaches you**
+- **Claude Code** (v2.1.224+, pushed through its cross-session inbox): comments arrive on their own as messages from `@codemark`. Nothing to start: no Monitor, channel flag or MCP server needed.
+- **pi and opencode** (pushed through a socket codemark's extension/plugin opens): comments arrive on their own as messages from `codemark`, in the same envelope.
+- **Codex, Gemini CLI, other MCP clients** (pulled): nothing is pushed. Call `codemark_inbox` when you start working in the repo and whenever the user mentions a codemark comment or reply; until then the TUI shows "waiting for <agent>'s next turn".
+
+**How to answer**: a pushed message spells out the exact `codemark comment reply <thread> --session <id> --delivery <id> --created-by <you> --body "..."` command; run it as given (it names the right database even from another worktree). With the MCP server, `codemark_reply` (pass the `thread_id`, and the `delivery_id` when there is one) does the same. Keep answers short, like a code-review reply, and say so if you changed code because of it.
+
+**Who gets a comment**
+- `@name` sends the comment to that agent. Names are a session's own name (a Claude Code session's name, such as `@agent-messaging`) or an agent kind (`@claude`, `@pi`, `@opencode`, `@codex`) when exactly one running session has it. A kind several sessions share reaches none of them: the user is told the names to choose from.
+- A new thread that mentions you becomes yours. A mention on another agent's thread reaches only the agents mentioned (not the owner), once; the thread stays its owner's.
+- A reply that mentions no agent goes to the thread's owner.
+- In the TUI, typing `@` in a comment lists the agents a mention can reach; `a` on a thread sends it to a session picked from a list. From the CLI: `codemark agent send <comment-id> --to <name>`, and `codemark agent sessions` lists them.
+
+**MCP tools** (when the server is loaded): `codemark_comment` starts a thread, `codemark_reply` answers one, `codemark_bind_thread` takes over an existing thread, `codemark_inbox` fetches replies you haven't answered.
+
+**CLI only, no MCP server**: register a session and use it for every thread and answer:
 ```bash
 codemark agent register --label codex            # prints <session-id>
 codemark comment add <bookmark-id> --range 57 --body "..." --created-by codex --session <session-id>
 codemark agent inbox --session <session-id>       # claim waiting replies
 codemark comment reply <comment-id> --body "..." --created-by codex --session <session-id>
 ```
-- Keep answers short, like a code-review reply, and say so if you changed code because of the reply.
-- Setup for the user: none for Claude Code (sessions in the repo are found through their inbox; send from the TUI with `a` on a thread, or `codemark agent send <comment> --to <session-name>`). For pulled agents: `codemark agent setup codex` (adds the server to `~/.codex/config.toml`), `codemark agent setup gemini` (writes `.gemini/settings.json`) or `codemark agent setup opencode` (writes `opencode.json`). Any other MCP client: run `codemark agent mcp <agent-name>` as a stdio server.
+
+**Setting up each agent** (tell the user when they ask how to connect an agent; run it only if they ask you to):
+
+| Agent | Setup | Comments are |
+|---|---|---|
+| Claude Code | none; running sessions in the repo are found through their inbox | pushed |
+| pi | `codemark agent setup pi` (extension in `~/.pi/agent/extensions/codemark/`) | pushed |
+| opencode | `codemark agent setup opencode` (plugin in `.opencode/plugins/`; `--global` for every repo) | pushed |
+| Codex | `codemark agent setup codex` (MCP server in `~/.codex/config.toml`) | pulled |
+| Gemini CLI | `codemark agent setup gemini` (MCP server in `.gemini/settings.json`) | pulled |
+| Any other MCP client | run `codemark agent mcp <agent-name>` as a stdio server | pulled |
+
+The extension and plugin are embedded in the codemark binary; re-run `agent setup` after upgrading codemark so they match. Set `CODEMARK_BIN` if the agent's `codemark` on PATH is a different build.
 
 ### Health and maintenance
 ```bash

@@ -29,6 +29,22 @@ impl TextArea {
         &self.text
     }
 
+    /// The cursor's byte offset.
+    pub(crate) fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// Replace the bytes `start..end` (around the cursor) with `s`, and put
+    /// the cursor after it (completing the word being typed).
+    pub(crate) fn replace_around_cursor(&mut self, start: usize, end: usize, s: &str) {
+        let start = start.min(self.cursor);
+        let end = end.clamp(self.cursor, self.text.len());
+        self.text.replace_range(start..end, s);
+        self.cursor = start + s.len();
+        self.snap_to_grapheme(true);
+        self.wanted_col = None;
+    }
+
     /// The cursor as `(line, column)`, 0-indexed, column in graphemes.
     pub(crate) fn cursor_line_col(&self) -> (usize, usize) {
         let before = &self.text[..self.cursor];

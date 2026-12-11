@@ -138,8 +138,15 @@ that code.
 | `w` / `b` / `e` | Next word / previous word / end of word (column cursor only) |
 | `0` / `^` / `$` | Line start / first non-blank / last character (column cursor only) |
 | `r` | Reply to the comment the cursor is on |
+| `E` | Edit your latest comment in the thread under the cursor |
+| `d` | Delete the thread under the cursor, with its replies (asks first) |
+| `a` | Send the thread under the cursor to a running agent session, picked from a list |
 | `z` / `Z` | Fold the comment under the cursor / fold all comments |
 | `n` / `N` | Next / previous comment |
+
+In the comment draft, `Ctrl+S` saves and `Esc` cancels. Typing `@` lists the
+agents a mention can reach: `↑`/`↓` choose, `Tab` or `Enter` insert the name,
+`Esc` closes the list. See [Live Agent Threads](./live-agent-threads.md).
 
 Selecting with `v` gives the most precise anchor: the comment points at the
 smallest node covering the selection. The selection must stay inside the
