@@ -237,6 +237,9 @@ pub fn run_pull(
             let mut row = db.get_or_insert_agent_session_by_external_ref(&fresh)?;
             let socket = claude.socket.as_ref().map(|s| s.to_string_lossy().into_owned());
             db.update_agent_session_address(&row.id, socket.as_deref(), None, None)?;
+            // Without a socket nothing pushes to it: the row must say so, or
+            // the TUI shows its comments as sending until it pulls them.
+            db.set_agent_session_push(&row.id, socket.is_some())?;
             row.push = socket.is_some();
             row.address = socket;
             row.ended_at = None;
