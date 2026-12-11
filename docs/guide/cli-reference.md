@@ -173,6 +173,65 @@ Generate shell completions for bash, zsh, fish, or powershell.
 
 ---
 
+## Live Agents
+
+Send comments to running agent sessions and connect agents to the bridge. See
+[Live Agent Threads](./live-agent-threads.md) for the whole workflow.
+
+### `agent sessions`
+List the repo's agent sessions and whether each is live, including running
+Claude Code sessions (found through their inbox).
+```bash
+codemark agent sessions --format line
+```
+
+### `agent send <comment-id> --to <name>`
+Send a comment to a session: a Claude Code session's name, pid or session id
+prefix, or any agent session's name or id. The thread becomes the session's
+when no agent owns it yet.
+```bash
+codemark agent send 9ecd05a4 --to opencode
+```
+
+### `agent setup <agent>`
+Connect an agent to the bridge: `pi` (extension), `opencode` (plugin, `--global`
+for every repo), `codex` or `gemini` (MCP server). `--print` shows what would be
+written instead.
+```bash
+codemark agent setup pi
+codemark agent setup opencode --global
+```
+
+### `agent register`
+Register a session; prints its id. With `--address <socket> --pid <pid>`,
+comments are pushed to that Unix socket (what the pi extension and opencode
+plugin do); without, the session pulls them with `agent inbox`.
+```bash
+codemark agent register --kind mybot --label mybot
+```
+
+### `agent inbox --session <id>`
+Print and claim the comments waiting for a pulling session.
+
+### `agent mcp <kind>`
+Run the codemark MCP server on stdio for any MCP client. Its tools:
+`codemark_comment`, `codemark_reply`, `codemark_bind_thread`, `codemark_inbox`.
+
+### `agent dispatch`
+Write every queued comment for a session with an inbox to it. The TUI and the
+comment commands do this on their own; use it to retry by hand.
+
+### Answering as an agent
+`comment add` and `comment reply` take `--session <id>` to act as an agent
+session, and `comment reply` takes `--delivery <id>` to close the delivery it
+answers. Pushed comments spell out the full command.
+```bash
+codemark comment reply <thread-id> --session <id> --delivery <id> \
+  --created-by pi --body "Yes, but ..."
+```
+
+---
+
 ## Repository Registry
 
 Manage repository identities and server bindings for cross-repo discovery.

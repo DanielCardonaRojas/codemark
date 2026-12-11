@@ -15,10 +15,25 @@
 //!   mirror them as agent sessions, and write queued replies to their inbox.
 //!   The TUI links this crate for it, and dispatches in-process.
 //!
-//! Adapters in other languages (the pi extension) wrap the CLI's
-//! `codemark agent watch`, which streams [`runtime::DeliveryEvent`]s.
+//! Adapters in other languages (the pi extension, the opencode plugin)
+//! listen on a socket of their own that speaks the same inbox frame, and
+//! register it with `codemark agent register --address`; [`assets`] carries
+//! their sources so `codemark agent setup` installs the version that matches
+//! this binary.
 
 pub mod claude_inbox;
 pub mod mcp;
 pub mod runtime;
 pub mod server;
+
+/// Agent extension sources, embedded so `codemark agent setup` installs the
+/// ones matching this binary.
+pub mod assets {
+    /// The pi extension (`~/.pi/agent/extensions/codemark/`).
+    pub const PI_EXTENSION: &[(&str, &str)] = &[
+        ("index.ts", include_str!("../../../extras/pi-extension/index.ts")),
+        ("package.json", include_str!("../../../extras/pi-extension/package.json")),
+    ];
+    /// The opencode plugin (`.opencode/plugins/codemark.ts`).
+    pub const OPENCODE_PLUGIN: &str = include_str!("../../../extras/opencode-plugin/codemark.ts");
+}
