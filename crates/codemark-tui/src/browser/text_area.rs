@@ -34,11 +34,12 @@ impl TextArea {
         self.cursor
     }
 
-    /// Replace the text from byte `start` up to the cursor with `s`, and put
+    /// Replace the bytes `start..end` (around the cursor) with `s`, and put
     /// the cursor after it (completing the word being typed).
-    pub(crate) fn replace_before_cursor(&mut self, start: usize, s: &str) {
+    pub(crate) fn replace_around_cursor(&mut self, start: usize, end: usize, s: &str) {
         let start = start.min(self.cursor);
-        self.text.replace_range(start..self.cursor, s);
+        let end = end.clamp(self.cursor, self.text.len());
+        self.text.replace_range(start..end, s);
         self.cursor = start + s.len();
         self.snap_to_grapheme(true);
         self.wanted_col = None;

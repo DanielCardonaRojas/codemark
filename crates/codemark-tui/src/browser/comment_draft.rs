@@ -349,7 +349,13 @@ impl BrowserLayout {
             KeyCode::Up => draft.mention_sel = sel.checked_sub(1).unwrap_or(len - 1),
             KeyCode::Down => draft.mention_sel = (sel + 1) % len,
             KeyCode::Tab | KeyCode::Enter if key.modifiers.is_empty() => {
-                draft.body.replace_before_cursor(at, &format!("@{name} "));
+                // The whole word goes, not just what's before the cursor:
+                // completing `@open|code` gives `@opencode`, not
+                // `@opencode code`.
+                let (text, cursor) = (draft.body.text(), draft.body.cursor());
+                let end = mention_complete::word_end(text, cursor);
+                let space = if text[end..].starts_with(char::is_whitespace) { "" } else { " " };
+                draft.body.replace_around_cursor(at, end, &format!("@{name}{space}"));
                 draft.mention_sel = 0;
             }
             KeyCode::Esc => draft.mention_dismissed = Some(at),

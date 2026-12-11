@@ -277,6 +277,37 @@ impl Database {
         Ok(ids)
     }
 
+    /// Hand `heir` what the agent's earlier sessions left behind: an agent
+    /// that restarted under a new row (same kind and name, no agent-side id
+    /// to resume under, the old row ended) takes over the threads those rows
+    /// owned and the comments still queued for them, so what was sent while
+    /// it was down reaches it. Returns the deliveries moved.
+    pub fn take_over_ended_sessions(&self, heir: &AgentSession) -> Result<usize> {
+        let predecessors = "SELECT id FROM agent_sessions
+             WHERE ended_at IS NOT NULL AND external_ref IS NULL
+               AND kind = ?2 AND COALESCE(label, kind) = ?3 AND id != ?1";
+        let tx = self.conn().unchecked_transaction()?;
+        let args = params![heir.id, heir.kind, heir.display_name()];
+        let threads = self.conn().execute(
+            &format!(
+                "UPDATE agent_threads SET session_id = ?1 WHERE session_id IN ({predecessors})"
+            ),
+            args,
+        )?;
+        let moved = self.conn().execute(
+            &format!(
+                "UPDATE agent_deliveries SET session_id = ?1
+                  WHERE status = 'queued' AND session_id IN ({predecessors})"
+            ),
+            args,
+        )?;
+        tx.commit()?;
+        if threads + moved > 0 {
+            tracing::debug!(target: "codemark::agent", heir = %heir.id, threads, deliveries = moved, "agent's new session took over");
+        }
+        Ok(moved)
+    }
+
     /// The session that owns the thread rooted at `root_id`, if any.
     pub fn agent_session_for_thread(&self, root_id: &str) -> Result<Option<AgentSession>> {
         Ok(self
@@ -850,6 +881,27 @@ mod tests {
         let to: Vec<&str> = routed.deliveries.iter().map(|d| d.session_id.as_str()).collect();
         assert_eq!(to, [new.id.as_str()]);
         assert_eq!(db.agent_session_for_thread(&root.id).unwrap().unwrap().id, new.id);
+    }
+
+    #[test]
+    fn a_restarted_agent_gets_what_was_sent_while_it_was_down() {
+        let db = Database::open_in_memory().unwrap();
+        let bm = bookmark(&db);
+        let old = session(&db, "pi", "pi");
+        let root = BookmarkComment::new(&bm.id, "daniel", "@pi is this safe?");
+        db.insert_comment_routed(&root, &root.id).unwrap();
+        db.end_agent_session(&old.id).unwrap();
+        // Sent while pi is down: it waits on the old row.
+        let waiting = db.insert_comment_routed(&reply_to(&root, "and now?"), &root.id).unwrap();
+        assert_eq!(waiting.deliveries[0].session_id, old.id);
+        let other = session(&db, "pi", "reviewer");
+
+        let new = session(&db, "pi", "pi");
+        assert_eq!(db.take_over_ended_sessions(&new).unwrap(), 2);
+        let queued = db.deliveries_for_session(&new.id, DeliveryStatus::Queued).unwrap();
+        assert!(queued.iter().any(|d| d.id == waiting.deliveries[0].id));
+        assert_eq!(db.agent_session_for_thread(&root.id).unwrap().unwrap().id, new.id);
+        assert_eq!(db.take_over_ended_sessions(&other).unwrap(), 0, "another name");
     }
 
     #[test]

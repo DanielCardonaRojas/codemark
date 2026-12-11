@@ -1366,7 +1366,7 @@ pub struct AgentRegisterArgs {
     pub label: Option<String>,
     /// Unix socket the agent's extension listens on: replies are pushed to it
     /// as inbox frames, and the session lives as long as the socket does
-    #[arg(long)]
+    #[arg(long, requires = "pid")]
     pub address: Option<std::path::PathBuf>,
     /// Process serving `--address`; the session ends when it exits
     #[arg(long, requires = "address")]

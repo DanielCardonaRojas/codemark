@@ -194,9 +194,15 @@ fn register(cli: &Cli, args: &AgentRegisterArgs) -> Result<()> {
             args.pid.map(i64::from),
         )?;
         tracing::debug!(target: "codemark::agent", session = %session.id, kind = %args.kind, %address, "agent endpoint registered");
-        // Anything already waiting for the kind goes out now.
+        // End the agent's dead sessions first, so this one takes over their
+        // threads and what was queued for them; then send it all.
         let root = Workspace::project_root(&db);
-        claude_inbox::sync_and_dispatch(&db, &root)?;
+        claude_inbox::sync(
+            &db,
+            &claude_inbox::sessions_for_repo(claude_inbox::list_sessions(), &root),
+        )?;
+        db.take_over_ended_sessions(&session)?;
+        claude_inbox::dispatch(&db, &claude_inbox::ReplyVia::current(db.path()))?;
     }
     println!("{}", session.id);
     Ok(())
