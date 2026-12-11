@@ -135,6 +135,14 @@ impl Database {
         Ok(())
     }
 
+    /// Record whether queued comments are pushed to `id` (`false`: it pulls
+    /// them with `codemark_inbox`).
+    pub fn set_agent_session_push(&self, id: &str, push: bool) -> Result<()> {
+        self.conn()
+            .execute("UPDATE agent_sessions SET push = ?2 WHERE id = ?1", params![id, push])?;
+        Ok(())
+    }
+
     /// The session of `s.kind` whose agent-side id is `s.external_ref`,
     /// inserting `s` when there is none. One statement, so two processes
     /// discovering the same agent session at once (the TUI reading Claude
@@ -618,6 +626,15 @@ mod tests {
         db.insert_agent_session(&push).unwrap();
         assert!(!db.get_agent_session(&pull.id).unwrap().unwrap().push);
         assert!(db.get_agent_session(&push.id).unwrap().unwrap().push);
+    }
+
+    #[test]
+    fn a_session_without_a_socket_is_saved_as_pulling() {
+        let db = Database::open_in_memory().unwrap();
+        let s = AgentSession::new("claude-code", None);
+        db.insert_agent_session(&s).unwrap();
+        db.set_agent_session_push(&s.id, false).unwrap();
+        assert!(!db.get_agent_session(&s.id).unwrap().unwrap().push);
     }
 
     #[test]
