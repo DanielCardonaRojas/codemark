@@ -670,9 +670,15 @@ fn render_mention_list(
         .border_style(Style::default().fg(palette.dim));
     let inner = block.inner(popup);
     block.render(popup, buf);
+    // A short terminal shows fewer rows than names: scroll so the selected
+    // one stays in view (Enter inserts what the highlight is on).
+    let rows = usize::from(inner.height).max(1);
+    let first = sel.saturating_sub(rows - 1);
     let lines: Vec<Line> = shown
         .iter()
         .enumerate()
+        .skip(first)
+        .take(rows)
         .map(|(i, c)| {
             let mut name = Style::default().fg(palette.emphasis);
             let mut detail = Style::default().fg(palette.dim);

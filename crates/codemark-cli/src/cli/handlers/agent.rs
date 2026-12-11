@@ -193,6 +193,7 @@ fn register(cli: &Cli, args: &AgentRegisterArgs) -> Result<()> {
             None,
             args.pid.map(i64::from),
         )?;
+        db.end_other_sessions_at(&address, &session.id)?;
         tracing::debug!(target: "codemark::agent", session = %session.id, kind = %args.kind, %address, "agent endpoint registered");
         // End the agent's dead sessions first, so this one takes over their
         // threads and what was queued for them; then send it all.

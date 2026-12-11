@@ -213,6 +213,22 @@ impl Database {
         Ok(())
     }
 
+    /// End every session other than `id` registered at `address`: a socket
+    /// serves one session, so whoever registers it last replaces the rest
+    /// (an extension starting a new session in the same process reuses its
+    /// socket path). Returns how many ended.
+    pub fn end_other_sessions_at(&self, address: &str, id: &str) -> Result<usize> {
+        let n = self.conn().execute(
+            "UPDATE agent_sessions SET ended_at = ?3, address = NULL
+              WHERE address = ?1 AND id != ?2 AND ended_at IS NULL",
+            params![address, id, now_rfc3339()],
+        )?;
+        if n > 0 {
+            tracing::debug!(target: "codemark::agent", address, replaced_by = id, n, "sessions on a reused socket ended");
+        }
+        Ok(n)
+    }
+
     pub fn get_agent_session(&self, id: &str) -> Result<Option<AgentSession>> {
         Ok(self
             .conn()
@@ -902,6 +918,26 @@ mod tests {
         assert!(queued.iter().any(|d| d.id == waiting.deliveries[0].id));
         assert_eq!(db.agent_session_for_thread(&root.id).unwrap().unwrap().id, new.id);
         assert_eq!(db.take_over_ended_sessions(&other).unwrap(), 0, "another name");
+    }
+
+    #[test]
+    fn registering_a_socket_again_replaces_its_old_session() {
+        let db = Database::open_in_memory().unwrap();
+        let bm = bookmark(&db);
+        let old = session(&db, "pi", "pi");
+        let addr = old.address.clone().unwrap();
+        let root = BookmarkComment::new(&bm.id, "daniel", "@pi is this safe?");
+        db.insert_comment_routed(&root, &root.id).unwrap();
+        let mut new = reachable("pi", "pi");
+        new.address = Some(addr.clone());
+        db.insert_agent_session(&new).unwrap();
+
+        assert_eq!(db.end_other_sessions_at(&addr, &new.id).unwrap(), 1);
+        db.take_over_ended_sessions(&new).unwrap();
+        assert!(
+            matches!(db.resolve_mention("pi").unwrap(), MentionTarget::One(s) if s.id == new.id)
+        );
+        assert_eq!(db.agent_session_for_thread(&root.id).unwrap().unwrap().id, new.id);
     }
 
     #[test]
