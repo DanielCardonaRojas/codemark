@@ -56,6 +56,8 @@ fn executable_row() -> (String, Option<String>) {
     (abbreviate(&exe), dir)
 }
 
+use crate::settings::{ConfigRow, ConfigTarget};
+
 impl BrowserLayout {
     /// Re-apply the active syntax theme to the right-pane code previews.
     ///
@@ -71,10 +73,23 @@ impl BrowserLayout {
     /// Each entry is a `(label, value)` pair; missing paths render as
     /// `<unavailable>` rather than being omitted, so the set of rows is stable.
     /// Paths under the home directory are abbreviated with `~`.
-    pub fn config_info(&self) -> Vec<(&'static str, String, Option<String>)> {
+    pub fn config_info(&self) -> Vec<ConfigRow> {
+        self.config_info_with_open().0
+    }
+
+    /// Load the active layered `[open]` configuration (global + repo-local).
+    pub fn open_config(&self) -> codemark_core::config::OpenConfig {
+        self.db().path().parent().map(Config::load_layered).unwrap_or_else(Config::load_global).open
+    }
+
+    /// Build the Configuration tab rows alongside the active layered `[open]`
+    /// config from a single config load.
+    pub(crate) fn config_info_with_open(
+        &self,
+    ) -> (Vec<ConfigRow>, codemark_core::config::OpenConfig) {
         let db_path = self.db().path();
         let codemark_dir = db_path.parent();
-        let config = codemark_dir.map(Config::load_layered).unwrap_or_default();
+        let config = codemark_dir.map(Config::load_layered).unwrap_or_else(Config::load_global);
 
         let path_tuple = |p: Option<std::path::PathBuf>| {
             p.map(|p| (abbreviate(&p), Some(p.to_string_lossy().to_string())))
@@ -84,8 +99,9 @@ impl BrowserLayout {
         let registry_path = codemark_core::storage::registry::registry_path().ok();
         let registry_tuple = path_tuple(registry_path);
 
-        let logs_path = std::env::temp_dir().join("codemark-tui.log");
-        let logs = abbreviate(&std::env::temp_dir().join("codemark-tui.log.*"));
+        let logs_path = std::env::temp_dir()
+            .join(format!("codemark-tui.log.{}", chrono::Utc::now().format("%Y-%m-%d")));
+        let logs = abbreviate(&logs_path);
 
         let theme = config.tui.theme.clone().unwrap_or_else(|| "default".to_string());
 
@@ -98,14 +114,18 @@ impl BrowserLayout {
 
         let mut rows = vec![
             ("Version", crate::VERSION.to_string(), None),
-            ("Executable", executable, executable_dir),
-            ("Database", abbreviate(db_path), Some(db_path.to_string_lossy().to_string())),
-            ("Registry", registry_tuple.0, registry_tuple.1),
-            ("Global config", global_config.0, global_config.1),
-            ("Data dir", data_dir.0, data_dir.1),
-            ("Templates", templates_dir.0, templates_dir.1),
-            ("Grammars dir", grammars_dir.0, grammars_dir.1),
-            ("Logs", logs, Some(logs_path.to_string_lossy().to_string())),
+            ("Executable", executable, executable_dir.map(ConfigTarget::Directory)),
+            (
+                "Database",
+                abbreviate(db_path),
+                Some(ConfigTarget::File(db_path.to_string_lossy().to_string())),
+            ),
+            ("Registry", registry_tuple.0, registry_tuple.1.map(ConfigTarget::File)),
+            ("Global config", global_config.0, global_config.1.map(ConfigTarget::File)),
+            ("Data dir", data_dir.0, data_dir.1.map(ConfigTarget::Directory)),
+            ("Templates", templates_dir.0, templates_dir.1.map(ConfigTarget::Directory)),
+            ("Grammars dir", grammars_dir.0, grammars_dir.1.map(ConfigTarget::Directory)),
+            ("Logs", logs, Some(ConfigTarget::File(logs_path.to_string_lossy().to_string()))),
         ];
 
         // Semantic-search config only applies when the feature is compiled in.
@@ -117,7 +137,7 @@ impl BrowserLayout {
                 .clone()
                 .unwrap_or_else(|| "all-MiniLM-L6-v2 (default)".to_string());
             let models_dir = path_tuple(config.semantic.get_models_dir());
-            rows.push(("Models dir", models_dir.0, models_dir.1));
+            rows.push(("Models dir", models_dir.0, models_dir.1.map(ConfigTarget::Directory)));
             rows.push(("Embeddings model", model, None));
         }
 
@@ -133,6 +153,37 @@ impl BrowserLayout {
             .collect::<Vec<_>>()
             .join(", ");
         rows.push(("Content tab order", tab_order, None));
-        rows
+        (rows, config.open)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{EventHandler, EventHandlerConfig};
+    use codemark_core::storage::db::Database;
+
+    #[test]
+    fn config_info_with_open_loads_repo_local_open_overrides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let codemark_dir = dir.path().join(".codemark");
+        std::fs::create_dir_all(&codemark_dir).expect("create .codemark");
+        std::fs::write(
+            codemark_dir.join("config.toml"),
+            "[open.extensions]\ntoml = \"hx {FILE}\"\n",
+        )
+        .expect("write local config");
+
+        let db = Database::open(&codemark_dir.join("codemark.db")).expect("open db");
+        let handler = EventHandler::new(EventHandlerConfig::default()).expect("event handler");
+        let layout = BrowserLayout::new(db, handler);
+
+        let (rows, open_config) = layout.config_info_with_open();
+        assert!(rows.iter().any(|(label, _, path)| *label == "Global config" && path.is_some()));
+        assert_eq!(open_config.extensions.get("toml").map(String::as_str), Some("hx {FILE}"));
+        assert_eq!(
+            layout.open_config().extensions.get("toml").map(String::as_str),
+            Some("hx {FILE}")
+        );
     }
 }

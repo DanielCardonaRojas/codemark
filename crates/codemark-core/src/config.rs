@@ -594,13 +594,49 @@ impl EditorTypesConfig {
 }
 
 /// A fully-resolved editor command ready to be spawned.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditorCommand {
     pub program: String,
     pub args: Vec<String>,
     pub should_wait: bool,
     /// Working directory to run the command in (`None` = inherit).
     pub cwd: Option<String>,
+}
+
+/// Replace `{FILE}`, `{LINE_START}`, `{LINE_END}`, and `{ID}` in `token` in a
+/// single pass, so placeholder-like text inside an inserted value (e.g. a file
+/// path containing `{ID}`) is kept verbatim rather than expanded again.
+fn substitute_file_placeholders(
+    token: &str,
+    file_path: &str,
+    line_start: &str,
+    line_end: &str,
+    bookmark_id: &str,
+) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut rest = token;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        if let Some(after) = tail.strip_prefix("{FILE}") {
+            out.push_str(file_path);
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("{LINE_START}") {
+            out.push_str(line_start);
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("{LINE_END}") {
+            out.push_str(line_end);
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("{ID}") {
+            out.push_str(bookmark_id);
+            rest = after;
+        } else {
+            out.push('{');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Replace `{DIR}` and `{NAME}` in `token` in a single pass, so placeholder-like
@@ -635,6 +671,69 @@ fn default_shell() -> String {
 }
 
 impl OpenConfig {
+    /// Look up the explicitly configured command template for `extension`,
+    /// checking `[open.extensions]` first and then `[open] default`.
+    ///
+    /// Does not fall back to `$EDITOR` or `"vim"`.
+    pub fn configured_template(&self, extension: &str) -> Option<&String> {
+        (!extension.is_empty())
+            .then(|| self.get_command_for_extension(extension))
+            .flatten()
+            .or(self.default.as_ref())
+    }
+
+    fn build_command_from_template(
+        &self,
+        template: &str,
+        file_path: &str,
+        line_start: usize,
+        line_end: usize,
+        bookmark_id: &str,
+    ) -> Option<EditorCommand> {
+        let line_start = line_start.to_string();
+        let line_end = line_end.to_string();
+        // Tokenize before substituting so a file path with spaces (such as
+        // macOS's `~/Library/Application Support/codemark/config.toml`) or
+        // backslashes stays a single argument.
+        let tokens: Vec<String> = shlex::split(template)?
+            .iter()
+            .map(|token| {
+                substitute_file_placeholders(token, file_path, &line_start, &line_end, bookmark_id)
+            })
+            .collect();
+        let (program, args) = tokens.split_first()?;
+        let program_name =
+            std::path::Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let should_wait = self.should_wait_for_editor(program_name);
+
+        Some(EditorCommand {
+            program: program.clone(),
+            args: args.to_vec(),
+            should_wait,
+            cwd: None,
+        })
+    }
+
+    /// Build a ready-to-spawn editor command using only configured `[open]`
+    /// templates (`[open.extensions]` → `[open.default]`), without falling
+    /// back to `$EDITOR` or `"vim"`.
+    ///
+    /// Returns `None` when neither an extension override nor `open.default` is
+    /// configured, or if the template fails to tokenize or produces empty
+    /// tokens. Callers such as the TUI Settings Configuration tab use `None`
+    /// to fall back to the OS default handler (`open::that`).
+    pub fn build_configured_editor_command(
+        &self,
+        file_path: &str,
+        extension: &str,
+        line_start: usize,
+        line_end: usize,
+        bookmark_id: &str,
+    ) -> Option<EditorCommand> {
+        let template = self.configured_template(extension)?;
+        self.build_command_from_template(template, file_path, line_start, line_end, bookmark_id)
+    }
+
     /// Build a ready-to-spawn editor command from a bookmark's file info.
     ///
     /// Returns `None` if the command template fails to tokenize or produces empty tokens.
@@ -654,37 +753,18 @@ impl OpenConfig {
         bookmark_id: &str,
     ) -> Option<EditorCommand> {
         // Select command template: extension lookup → default → $EDITOR fallback
-        let command_template = if let Some(cmd) =
-            self.get_command_for_extension(extension).or(self.default.as_ref())
-        {
-            cmd.clone()
-        } else {
-            let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
-            format!("{} {{FILE}}", editor)
-        };
-
-        // Substitute placeholders
-        let substituted = command_template
-            .replace("{FILE}", file_path)
-            .replace("{LINE_START}", &line_start.to_string())
-            .replace("{LINE_END}", &line_end.to_string())
-            .replace("{ID}", bookmark_id);
-
-        // Tokenize the command safely
-        let tokens = shlex::split(&substituted)?;
-        if tokens.is_empty() {
-            return None;
+        if let Some(template) = self.configured_template(extension) {
+            return self.build_command_from_template(
+                template,
+                file_path,
+                line_start,
+                line_end,
+                bookmark_id,
+            );
         }
-
-        let program = tokens[0].clone();
-        let args = tokens[1..].to_vec();
-
-        // Determine should_wait from program name
-        let program_name =
-            std::path::Path::new(&program).file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let should_wait = self.should_wait_for_editor(program_name);
-
-        Some(EditorCommand { program, args, should_wait, cwd: None })
+        let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
+        let fallback = format!("{} {{FILE}}", editor);
+        self.build_command_from_template(&fallback, file_path, line_start, line_end, bookmark_id)
     }
 
     /// Build a ready-to-spawn command that opens a repository directory.
@@ -1391,6 +1471,73 @@ repo = "zed {DIR}"
         );
         // No match
         assert!(config.get_command_for_extension("py").is_none());
+    }
+
+    #[test]
+    fn build_configured_editor_command_prefers_extension_then_default_else_none() {
+        let mut config = OpenConfig::default();
+        // Nothing configured: returns None rather than falling back to $EDITOR / vim.
+        assert_eq!(
+            config.build_configured_editor_command("/tmp/config.toml", "toml", 1, 1, ""),
+            None
+        );
+
+        config.default = Some("vim +{LINE_START} {FILE}".to_string());
+        let from_default = config
+            .build_configured_editor_command("/tmp/config.toml", "toml", 1, 1, "")
+            .expect("default command");
+        assert_eq!(from_default.program, "vim");
+        assert_eq!(from_default.args, vec!["+1", "/tmp/config.toml"]);
+        assert!(from_default.should_wait);
+
+        // Extension match overrides default (case-insensitively).
+        config.extensions.insert("toml".to_string(), "nvim {FILE}".to_string());
+        let from_ext = config
+            .build_configured_editor_command("/tmp/config.toml", "TOML", 1, 1, "")
+            .expect("extension command");
+        assert_eq!(from_ext.program, "nvim");
+        assert_eq!(from_ext.args, vec!["/tmp/config.toml"]);
+        assert!(from_ext.should_wait);
+
+        // Empty extension uses default, not an extension lookup.
+        let no_ext = config
+            .build_configured_editor_command("/tmp/README", "", 1, 1, "")
+            .expect("default for extensionless file");
+        assert_eq!(no_ext.program, "vim");
+        assert_eq!(no_ext.args, vec!["+1", "/tmp/README"]);
+    }
+
+    #[test]
+    fn build_configured_editor_command_preserves_spaces_and_single_pass_substitution() {
+        let mut config = OpenConfig::default();
+        config.extensions.insert(
+            "toml".to_string(),
+            "code --goto {FILE}:{LINE_START}:{LINE_END} --id={ID}".to_string(),
+        );
+        let mac_path = "/Users/alice/Library/Application Support/codemark/{ID}/config.toml";
+        let cmd = config
+            .build_configured_editor_command(mac_path, "toml", 1, 1, "bm-42")
+            .expect("command for path with spaces");
+        assert_eq!(cmd.program, "code");
+        assert_eq!(cmd.args, vec!["--goto", &format!("{mac_path}:1:1"), "--id=bm-42"]);
+        assert!(!cmd.should_wait);
+        assert_eq!(cmd.cwd, None);
+    }
+
+    #[test]
+    fn build_configured_editor_command_returns_none_for_invalid_or_empty_template() {
+        let mut config = OpenConfig::default();
+        config.extensions.insert("toml".to_string(), "nvim 'unclosed {FILE}".to_string());
+        assert_eq!(
+            config.build_configured_editor_command("/tmp/config.toml", "toml", 1, 1, ""),
+            None
+        );
+
+        config.extensions.insert("toml".to_string(), "   ".to_string());
+        assert_eq!(
+            config.build_configured_editor_command("/tmp/config.toml", "toml", 1, 1, ""),
+            None
+        );
     }
 
     #[test]

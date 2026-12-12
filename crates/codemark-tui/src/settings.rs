@@ -1,5 +1,6 @@
+use crate::browser::ExternalCommand;
 use crate::theme::ThemeRegistry;
-use codemark_core::config::global_config_dir;
+use codemark_core::config::{OpenConfig, global_config_dir};
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     buffer::Buffer,
@@ -9,6 +10,7 @@ use ratatui::{
     widgets::{Block, List, ListItem, ListState, Paragraph, Widget, Wrap},
 };
 use std::cell::RefCell;
+use std::path::Path;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SettingsAction {
@@ -25,6 +27,8 @@ pub enum SettingsAction {
     /// Download and install a registry grammar on a background task and report
     /// back via `Event::GrammarInstalled`.
     InstallGrammar(String),
+    /// Launch an external editor command (e.g. from the Configuration tab).
+    OpenExternal(ExternalCommand),
 }
 
 /// The tabs available in the settings overlay, in display order.
@@ -86,6 +90,85 @@ fn read_global_config_theme() -> Option<String> {
         .and_then(|theme| theme.as_str())
         .map(|s| s.to_string())
 }
+
+/// Whether `path` refers to a file rather than a directory.
+///
+/// Existing directories always return `false` (even when their name contains a
+/// dot), as do paths ending with a path separator. Existing files always return
+/// `true`, and non-existent paths with a file extension (such as `config.toml`
+/// before it is created, or the daily-rotated log path) are also treated as
+/// files so `[open]` can launch an editor for them instead of failing in the OS
+/// opener.
+fn is_file_target(path: &Path) -> bool {
+    if path.is_dir()
+        || path.to_str().is_some_and(|s| s.chars().last().is_some_and(std::path::is_separator))
+    {
+        return false;
+    }
+    path.is_file() || path.extension().is_some()
+}
+
+/// Resolve the configured `[open]` editor command for a Configuration-tab path
+/// row, if it targets a file and an `[open]` template is configured.
+///
+/// Resolution order for file rows is `[open.extensions]` → `[open]` `default`
+/// (with `{LINE_START}` = `1`, `{LINE_END}` = `1`, `{ID}` = `""`), without
+/// falling back to `$EDITOR` or `"vim"`. Returns `None` for directory rows or
+/// when no `[open]` template applies (or fails to tokenize), so the caller
+/// falls back to `open::that`.
+fn resolve_config_open_command(path: &str, open_config: &OpenConfig) -> Option<ExternalCommand> {
+    let target = Path::new(path);
+    if !is_file_target(target) {
+        tracing::debug!(
+            target: "codemark::shell",
+            path = %path,
+            "settings open: directory target, falling back to OS default"
+        );
+        return None;
+    }
+
+    let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let Some(template) = open_config.configured_template(ext) else {
+        tracing::debug!(
+            target: "codemark::shell",
+            path = %path,
+            extension = %ext,
+            "settings open: no [open] template configured, falling back to OS default"
+        );
+        return None;
+    };
+
+    let Some(cmd) = open_config.build_configured_editor_command(path, ext, 1, 1, "") else {
+        tracing::warn!(
+            target: "codemark::shell",
+            path = %path,
+            extension = %ext,
+            template = %template,
+            "settings open: [open] template failed to tokenize, falling back to OS default"
+        );
+        return None;
+    };
+
+    tracing::debug!(
+        target: "codemark::shell",
+        path = %path,
+        extension = %ext,
+        program = %cmd.program,
+        args = ?cmd.args,
+        should_wait = cmd.should_wait,
+        "settings open: resolved editor command"
+    );
+
+    Some(ExternalCommand::from(cmd))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigTarget {
+    File(String),
+    Directory(String),
+}
+
+pub type ConfigRow = (&'static str, String, Option<ConfigTarget>);
 
 /// Modal, tabbed settings overlay: owns its visibility and selected-tab state.
 pub struct SettingsOverlay {
@@ -306,7 +389,8 @@ impl SettingsOverlay {
     pub fn handle_key(
         &mut self,
         code: KeyCode,
-        config: &[(&'static str, String, Option<String>)],
+        config: &[ConfigRow],
+        open_config: &OpenConfig,
     ) -> SettingsAction {
         match code {
             KeyCode::Esc | KeyCode::Char(',') => {
@@ -370,10 +454,20 @@ impl SettingsOverlay {
                         return SettingsAction::Notify(format!("Failed to open {url}: {e}"));
                     }
                 } else if self.tab == SettingsTab::Configuration
-                    && let Some((_, _, Some(path))) = config.get(self.selected_config_row)
-                    && let Err(e) = open::that(path)
+                    && let Some((_, _, Some(target))) = config.get(self.selected_config_row)
                 {
-                    return SettingsAction::Notify(format!("Failed to open {path}: {e}"));
+                    let path = match target {
+                        ConfigTarget::Directory(path) => path,
+                        ConfigTarget::File(path) => {
+                            if let Some(cmd) = resolve_config_open_command(path, open_config) {
+                                return SettingsAction::OpenExternal(cmd);
+                            }
+                            path
+                        }
+                    };
+                    if let Err(e) = open::that(path) {
+                        return SettingsAction::Notify(format!("Failed to open {path}: {e}"));
+                    }
                 }
             }
             _ => {}
@@ -384,13 +478,7 @@ impl SettingsOverlay {
     /// Render the overlay as a centered modal over `area`. In the
     /// single-column (`portrait`) layout the screen is narrow, so the modal
     /// takes nearly its full width instead of about half.
-    pub fn render(
-        &self,
-        area: Rect,
-        buf: &mut Buffer,
-        config: &[(&'static str, String, Option<String>)],
-        portrait: bool,
-    ) {
+    pub fn render(&self, area: Rect, buf: &mut Buffer, config: &[ConfigRow], portrait: bool) {
         let width_pct = if portrait { PORTRAIT_WIDTH_PCT } else { LANDSCAPE_WIDTH_PCT };
         let popup = centered_rect(area, width_pct, 0.7);
         crate::selection::clear_popup(popup, buf);
@@ -551,12 +639,7 @@ const COMPACT_VALUE_INDENT: usize = 4;
 /// so each row's height is known up front. The text is then scrolled line by
 /// line to keep the selected row visible on short terminals — showing its
 /// first lines even when the row is taller than the whole area.
-fn render_configuration(
-    area: Rect,
-    buf: &mut Buffer,
-    rows: &[(&'static str, String, Option<String>)],
-    selected_row: usize,
-) {
+fn render_configuration(area: Rect, buf: &mut Buffer, rows: &[ConfigRow], selected_row: usize) {
     let palette = crate::theme::palette();
     let label_width = rows.iter().map(|(label, _, _)| label.len()).max().unwrap_or(0);
     // Side-by-side: marker (2) + label + two-space gap, then the value. When
@@ -716,17 +799,18 @@ mod tests {
     #[test]
     fn navigation_keys_cycle_tabs_and_wrap() {
         let mut overlay = SettingsOverlay::new(None);
+        let open = OpenConfig::default();
         overlay.toggle();
 
         // Forward wraps from the last tab back to the first.
         for _ in 0..SettingsTab::ALL.len() {
-            let action = overlay.handle_key(KeyCode::Char(']'), &[]);
+            let action = overlay.handle_key(KeyCode::Char(']'), &[], &open);
             assert_eq!(action, expected_on_arrival(overlay.tab()));
         }
         assert_eq!(overlay.tab(), SettingsTab::Configuration);
 
         // Backward from the first tab wraps to the last.
-        assert_eq!(overlay.handle_key(KeyCode::Char('['), &[]), SettingsAction::Handled);
+        assert_eq!(overlay.handle_key(KeyCode::Char('['), &[], &open), SettingsAction::Handled);
         assert_eq!(overlay.tab(), *SettingsTab::ALL.last().unwrap());
     }
 
@@ -742,29 +826,30 @@ mod tests {
     #[test]
     fn the_languages_tab_fetches_the_registry_once() {
         let mut overlay = SettingsOverlay::new(None);
+        let open = OpenConfig::default();
         overlay.toggle();
         while overlay.tab() != SettingsTab::Theme {
-            overlay.handle_key(KeyCode::Char(']'), &[]);
+            overlay.handle_key(KeyCode::Char(']'), &[], &open);
         }
         assert_eq!(
-            overlay.handle_key(KeyCode::Char(']'), &[]),
+            overlay.handle_key(KeyCode::Char(']'), &[], &open),
             SettingsAction::FetchRegistry { refresh: false }
         );
         assert_eq!(overlay.tab(), SettingsTab::Languages);
 
         // Leaving and coming back doesn't fetch again while one is in flight.
-        overlay.handle_key(KeyCode::Char(']'), &[]);
-        assert_eq!(overlay.handle_key(KeyCode::Char('['), &[]), SettingsAction::Handled);
+        overlay.handle_key(KeyCode::Char(']'), &[], &open);
+        assert_eq!(overlay.handle_key(KeyCode::Char('['), &[], &open), SettingsAction::Handled);
 
         // Closing and reopening on the tab doesn't either.
-        overlay.handle_key(KeyCode::Esc, &[]);
+        overlay.handle_key(KeyCode::Esc, &[], &open);
         assert_eq!(overlay.toggle(), SettingsAction::Handled);
         assert_eq!(overlay.tab(), SettingsTab::Languages);
 
         // Keys on the tab go to it: `r` asks for a forced refresh.
         overlay.languages_mut().on_index_loaded(Err("offline".into()));
         assert_eq!(
-            overlay.handle_key(KeyCode::Char('r'), &[]),
+            overlay.handle_key(KeyCode::Char('r'), &[], &open),
             SettingsAction::FetchRegistry { refresh: true }
         );
     }
@@ -772,13 +857,14 @@ mod tests {
     #[test]
     fn esc_and_comma_close_overlay() {
         let mut overlay = SettingsOverlay::new(None);
+        let open = OpenConfig::default();
 
         overlay.toggle();
-        assert_eq!(overlay.handle_key(KeyCode::Esc, &[]), SettingsAction::Handled);
+        assert_eq!(overlay.handle_key(KeyCode::Esc, &[], &open), SettingsAction::Handled);
         assert!(!overlay.is_visible());
 
         overlay.toggle();
-        assert_eq!(overlay.handle_key(KeyCode::Char(','), &[]), SettingsAction::Handled);
+        assert_eq!(overlay.handle_key(KeyCode::Char(','), &[], &open), SettingsAction::Handled);
         assert!(!overlay.is_visible());
     }
 
@@ -879,9 +965,10 @@ mod tests {
     #[test]
     fn handle_key_is_modal_and_swallows_all_keys() {
         let mut overlay = SettingsOverlay::new(None);
+        let open = OpenConfig::default();
         overlay.toggle();
         // An unrelated key is still consumed while the overlay is open.
-        assert_eq!(overlay.handle_key(KeyCode::Char('q'), &[]), SettingsAction::Handled);
+        assert_eq!(overlay.handle_key(KeyCode::Char('q'), &[], &open), SettingsAction::Handled);
         assert!(overlay.is_visible());
     }
 
@@ -894,8 +981,7 @@ mod tests {
 
     #[test]
     fn configuration_scrolls_to_keep_selected_row_visible() {
-        let rows: Vec<(&'static str, String, Option<String>)> =
-            (0..20).map(|i| ("Row", format!("value-{i}"), None)).collect();
+        let rows: Vec<ConfigRow> = (0..20).map(|i| ("Row", format!("value-{i}"), None)).collect();
         let area = Rect::new(0, 0, 40, 5);
         let mut buf = Buffer::empty(area);
         render_configuration(area, &mut buf, &rows, 19);
@@ -908,7 +994,7 @@ mod tests {
 
     #[test]
     fn narrow_configuration_puts_values_under_labels() {
-        let rows: Vec<(&'static str, String, Option<String>)> = vec![
+        let rows: Vec<ConfigRow> = vec![
             ("Content tab order", "Bookmarks".to_string(), None),
             ("Executable", "/opt/codemark/bin/codemark".to_string(), None),
         ];
@@ -933,7 +1019,7 @@ mod tests {
     #[test]
     fn oversized_selected_row_shows_its_start() {
         let long = format!("/start/{}", "x".repeat(200));
-        let rows: Vec<(&'static str, String, Option<String>)> =
+        let rows: Vec<ConfigRow> =
             vec![("Version", "1.0".to_string(), None), ("Executable", long, None)];
         let area = Rect::new(0, 0, 40, 5);
         let mut buf = Buffer::empty(area);
@@ -944,5 +1030,151 @@ mod tests {
             .join("\n");
         assert!(rendered.contains("Executable"), "oversized row not shown:\n{rendered}");
         assert!(rendered.contains("/start/"), "oversized row start not shown:\n{rendered}");
+    }
+
+    #[test]
+    fn is_file_target_distinguishes_files_and_directories() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Real directory (plain and dotted name) → directory.
+        assert!(!is_file_target(dir.path()));
+        let dotted_dir = dir.path().join("configs.toml");
+        std::fs::create_dir(&dotted_dir).expect("create dotted dir");
+        assert!(!is_file_target(&dotted_dir));
+
+        // Real files (with and without extension) → file.
+        let toml_file = dir.path().join("config.toml");
+        std::fs::write(&toml_file, "").expect("write config.toml");
+        assert!(is_file_target(&toml_file));
+
+        let plain_file = dir.path().join("README");
+        std::fs::write(&plain_file, "").expect("write README");
+        assert!(is_file_target(&plain_file));
+
+        // Non-existent file with extension (e.g. uncreated config.toml or daily log) → file.
+        assert!(is_file_target(&dir.path().join("missing.toml")));
+        assert!(is_file_target(&dir.path().join("codemark-tui.log")));
+
+        // Non-existent directory without extension (e.g. models/grammars dir) → directory.
+        assert!(!is_file_target(&dir.path().join("models")));
+        // Non-existent dotted path with trailing separator → directory.
+        assert!(!is_file_target(Path::new("/tmp/not-here.d/")));
+    }
+
+    #[test]
+    fn resolve_config_open_command_uses_extension_then_default_and_skips_dirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_file = dir.path().join("config.toml");
+        std::fs::write(&config_file, "").expect("write config.toml");
+        let log_file = dir.path().join("codemark-tui.log");
+        let dotted_dir = dir.path().join("dir.toml");
+        std::fs::create_dir(&dotted_dir).expect("create dotted dir");
+
+        let mut open = OpenConfig {
+            default: Some("vim +{LINE_START} {FILE} --id={ID}".to_string()),
+            ..Default::default()
+        };
+        open.extensions.insert("toml".to_string(), "nvim {FILE}".to_string());
+
+        // Extension match wins over default.
+        let config_str = config_file.to_string_lossy().to_string();
+        assert_eq!(
+            resolve_config_open_command(&config_str, &open),
+            Some(ExternalCommand {
+                program: "nvim".to_string(),
+                args: vec![config_str.clone()],
+                should_wait: true,
+                cwd: None,
+            })
+        );
+
+        // Unmatched file extension falls back to `[open] default` with sane placeholders.
+        let log_str = log_file.to_string_lossy().to_string();
+        assert_eq!(
+            resolve_config_open_command(&log_str, &open),
+            Some(ExternalCommand {
+                program: "vim".to_string(),
+                args: vec!["+1".to_string(), log_str, "--id=".to_string()],
+                should_wait: true,
+                cwd: None,
+            })
+        );
+
+        // Directory rows always return None (fall back to OS default), even if
+        // their name ends in a configured extension.
+        assert_eq!(resolve_config_open_command(&dir.path().to_string_lossy(), &open), None);
+        assert_eq!(resolve_config_open_command(&dotted_dir.to_string_lossy(), &open), None);
+    }
+
+    #[test]
+    fn resolve_config_open_command_returns_none_without_configured_template() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_file = dir.path().join("config.toml");
+        std::fs::write(&config_file, "").expect("write config.toml");
+
+        let empty = OpenConfig::default();
+        assert_eq!(resolve_config_open_command(&config_file.to_string_lossy(), &empty), None);
+
+        // An invalid configured template also falls back cleanly instead of panicking.
+        let mut invalid = OpenConfig::default();
+        invalid.extensions.insert("toml".to_string(), "nvim 'unterminated {FILE}".to_string());
+        assert_eq!(resolve_config_open_command(&config_file.to_string_lossy(), &invalid), None);
+    }
+
+    #[test]
+    fn resolve_config_open_command_handles_gui_editor_and_spaces_in_path() {
+        let mut open = OpenConfig::default();
+        open.extensions
+            .insert("toml".to_string(), "code --goto {FILE}:{LINE_START}:{LINE_END}".to_string());
+        let path = "/Users/alice/Library/Application Support/codemark/config.toml";
+        assert_eq!(
+            resolve_config_open_command(path, &open),
+            Some(ExternalCommand {
+                program: "code".to_string(),
+                args: vec!["--goto".to_string(), format!("{path}:1:1")],
+                should_wait: false,
+                cwd: None,
+            })
+        );
+    }
+
+    #[test]
+    fn configuration_enter_returns_open_external_for_configured_file_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_file = dir.path().join("config.toml");
+        std::fs::write(&config_file, "").expect("write config.toml");
+        let config_path = config_file.to_string_lossy().to_string();
+
+        let rows = vec![
+            ("Version", "1.0.0".to_string(), None),
+            (
+                "Global config",
+                "~/config.toml".to_string(),
+                Some(ConfigTarget::File(config_path.clone())),
+            ),
+        ];
+        let mut open = OpenConfig::default();
+        open.extensions.insert("toml".to_string(), "nvim {FILE}".to_string());
+
+        let mut overlay = SettingsOverlay::new(None);
+        overlay.toggle();
+        assert_eq!(overlay.tab(), SettingsTab::Configuration);
+
+        // Pressing Enter on a non-path row (`None`) is a no-op.
+        assert_eq!(overlay.handle_key(KeyCode::Enter, &rows, &open), SettingsAction::Handled);
+
+        // Move down to Global config and press Enter → OpenExternal for nvim.
+        assert_eq!(overlay.handle_key(KeyCode::Char('j'), &rows, &open), SettingsAction::Handled);
+        assert_eq!(
+            overlay.handle_key(KeyCode::Enter, &rows, &open),
+            SettingsAction::OpenExternal(ExternalCommand {
+                program: "nvim".to_string(),
+                args: vec![config_path],
+                should_wait: true,
+                cwd: None,
+            })
+        );
+        // Overlay stays visible so the user returns right where they left off.
+        assert!(overlay.is_visible());
     }
 }
