@@ -478,13 +478,7 @@ impl SettingsOverlay {
     /// Render the overlay as a centered modal over `area`. In the
     /// single-column (`portrait`) layout the screen is narrow, so the modal
     /// takes nearly its full width instead of about half.
-    pub fn render(
-        &self,
-        area: Rect,
-        buf: &mut Buffer,
-        config: &[ConfigRow],
-        portrait: bool,
-    ) {
+    pub fn render(&self, area: Rect, buf: &mut Buffer, config: &[ConfigRow], portrait: bool) {
         let width_pct = if portrait { PORTRAIT_WIDTH_PCT } else { LANDSCAPE_WIDTH_PCT };
         let popup = centered_rect(area, width_pct, 0.7);
         crate::selection::clear_popup(popup, buf);
@@ -645,12 +639,7 @@ const COMPACT_VALUE_INDENT: usize = 4;
 /// so each row's height is known up front. The text is then scrolled line by
 /// line to keep the selected row visible on short terminals — showing its
 /// first lines even when the row is taller than the whole area.
-fn render_configuration(
-    area: Rect,
-    buf: &mut Buffer,
-    rows: &[ConfigRow],
-    selected_row: usize,
-) {
+fn render_configuration(area: Rect, buf: &mut Buffer, rows: &[ConfigRow], selected_row: usize) {
     let palette = crate::theme::palette();
     let label_width = rows.iter().map(|(label, _, _)| label.len()).max().unwrap_or(0);
     // Side-by-side: marker (2) + label + two-space gap, then the value. When
@@ -992,8 +981,7 @@ mod tests {
 
     #[test]
     fn configuration_scrolls_to_keep_selected_row_visible() {
-        let rows: Vec<ConfigRow> =
-            (0..20).map(|i| ("Row", format!("value-{i}"), None)).collect();
+        let rows: Vec<ConfigRow> = (0..20).map(|i| ("Row", format!("value-{i}"), None)).collect();
         let area = Rect::new(0, 0, 40, 5);
         let mut buf = Buffer::empty(area);
         render_configuration(area, &mut buf, &rows, 19);
@@ -1159,7 +1147,11 @@ mod tests {
 
         let rows = vec![
             ("Version", "1.0.0".to_string(), None),
-            ("Global config", "~/config.toml".to_string(), Some(ConfigTarget::File(config_path.clone()))),
+            (
+                "Global config",
+                "~/config.toml".to_string(),
+                Some(ConfigTarget::File(config_path.clone())),
+            ),
         ];
         let mut open = OpenConfig::default();
         open.extensions.insert("toml".to_string(), "nvim {FILE}".to_string());

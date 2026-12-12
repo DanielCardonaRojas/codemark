@@ -99,10 +99,8 @@ impl BrowserLayout {
         let registry_path = codemark_core::storage::registry::registry_path().ok();
         let registry_tuple = path_tuple(registry_path);
 
-        let logs_path = std::env::temp_dir().join(format!(
-            "codemark-tui.log.{}",
-            chrono::Utc::now().format("%Y-%m-%d")
-        ));
+        let logs_path = std::env::temp_dir()
+            .join(format!("codemark-tui.log.{}", chrono::Utc::now().format("%Y-%m-%d")));
         let logs = abbreviate(&logs_path);
 
         let theme = config.tui.theme.clone().unwrap_or_else(|| "default".to_string());
@@ -117,7 +115,11 @@ impl BrowserLayout {
         let mut rows = vec![
             ("Version", crate::VERSION.to_string(), None),
             ("Executable", executable, executable_dir.map(ConfigTarget::Directory)),
-            ("Database", abbreviate(db_path), Some(ConfigTarget::File(db_path.to_string_lossy().to_string()))),
+            (
+                "Database",
+                abbreviate(db_path),
+                Some(ConfigTarget::File(db_path.to_string_lossy().to_string())),
+            ),
             ("Registry", registry_tuple.0, registry_tuple.1.map(ConfigTarget::File)),
             ("Global config", global_config.0, global_config.1.map(ConfigTarget::File)),
             ("Data dir", data_dir.0, data_dir.1.map(ConfigTarget::Directory)),
