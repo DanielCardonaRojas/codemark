@@ -130,7 +130,6 @@ fn merge_globals(cli: &mut Cli) {
             crate::cli::AgentCommand::Send(a) => g_dbformat(&a.db),
             crate::cli::AgentCommand::Dispatch(a) => g_dbformat(&a.db),
             crate::cli::AgentCommand::Register(a) => g_dbformat(&a.db),
-            crate::cli::AgentCommand::Watch(a) => g_dbformat(&a.db),
             crate::cli::AgentCommand::Inbox(a) => g_dbformat(&a.db),
             crate::cli::AgentCommand::Mcp(a) => g_dbformat(&a.db),
             crate::cli::AgentCommand::Setup(_) => g_none(),

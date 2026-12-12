@@ -188,8 +188,21 @@ pub fn mentions(body: &str) -> Vec<String> {
 
 /// Whether `session` answers to `@name`: its label or its kind, ignoring case.
 pub fn answers_to(session: &AgentSession, name: &str) -> bool {
-    session.label.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(name))
-        || session.kind.eq_ignore_ascii_case(name)
+    session.label.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(name)) || is_kind(session, name)
+}
+
+/// Whether `@name` names the session's kind: the kind itself, or its first
+/// word (`@claude` for `claude-code`).
+pub fn is_kind(session: &AgentSession, name: &str) -> bool {
+    session.kind.eq_ignore_ascii_case(name)
+        || session.kind.split('-').next().is_some_and(|k| k.eq_ignore_ascii_case(name))
+}
+
+/// Whether anything can reach the session: it has an address to push to,
+/// or it pulls its replies. A pushed session without an address is a
+/// leftover of an adapter codemark no longer ships.
+pub fn is_reachable(session: &AgentSession) -> bool {
+    session.address.is_some() || !session.push
 }
 
 /// Where a delivery is in its life.
@@ -313,6 +326,12 @@ mod tests {
         assert!(answers_to(&s, "claude") && answers_to(&s, "Claude-Code"));
         assert!(!answers_to(&s, "codex"));
         assert!(answers_to(&AgentSession::new("codex", None), "codex"));
+        // A kind answers to its first word.
+        assert!(answers_to(
+            &AgentSession::new("claude-code", Some("agent-messaging".into())),
+            "claude"
+        ));
+        assert!(!answers_to(&AgentSession::new("claude-code", None), "code"));
     }
 
     #[test]

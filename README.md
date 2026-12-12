@@ -98,6 +98,29 @@ next agent session:
 
 📘 Walkthrough: [**Agent Workflow Guide**](./dev-docs/guides/agent-workflow-walkthrough.md) · [**Agent Skill source**](./extras/skills/codemark/SKILL.md)
 
+### Ask your running agents about the code (experimental)
+
+Comment threads double as a conversation with the agents working in your repo.
+Mention one in a comment (`@claude is this safe?`) or press `a` on a thread in
+the dashboard to pick a running session, and the comment is sent straight into
+that agent's session. The agent reads the code and answers in the thread, and
+the dashboard shows the answer as it lands. Several agents can join the same
+thread: a mention goes to the agents it names, and a plain reply goes to the
+agent that owns the thread. Typing `@` lists the agents a mention can reach.
+
+| Agent | Setup | How comments reach it |
+|---|---|---|
+| Claude Code (v2.1.224+) | none: running sessions in the repo are found automatically | pushed into the session's cross-session inbox |
+| pi | `codemark agent setup pi` | pushed through codemark's pi extension |
+| opencode | `codemark agent setup opencode` | pushed through codemark's opencode plugin |
+| Codex | `codemark agent setup codex` | the agent fetches them on its next turn (MCP) |
+| Gemini CLI | `codemark agent setup gemini` | the agent fetches them on its next turn (MCP) |
+
+`codemark agent sessions` lists the sessions a comment can go to, and
+`codemark agent send <comment> --to <name>` sends one from the CLI.
+
+📘 Guide: [**Live Agent Threads**](./docs/guide/live-agent-threads.md)
+
 ---
 
 ## 🖥️ Native Dashboard (TUI)
@@ -200,6 +223,11 @@ variable; run `codemark-tui --list-schemes` to see what's available.
   and their comments land in the same threads. Each comment is anchored with its
   own structural query, so it follows its code as the file changes. Comment
   bodies render as markdown.
+- **🤖 Comments to running agents** `a` on a thread sends it to a running
+  agent session (Claude Code, pi, opencode, ...), picked from a list, and the
+  agent's answer appears in the thread. Typing `@` in a comment completes the
+  names of the agents a mention can reach. See
+  [Ask your running agents](#ask-your-running-agents-about-the-code-experimental).
 - **🗂️ Comments beside the code** The side-by-side layout puts threads in a
   rail to the right of the code, each lined up with the lines it points at. The
   code stays in one piece, and code and rail scroll together. Press `+` on the
@@ -255,6 +283,7 @@ variable; run `codemark-tui --list-schemes` to see what's available.
 - 📑 **Rich Metadata**: Captures AST structure, git context, content hashes, and append-only notes/tags.
 - 🔍 **Semantic Search**: Find code by intent (e.g., *"where is authentication handled?"*) with local embeddings, no API key.
 - 💬 **Anchored Comments**: Comment threads pinned to lines inside a bookmark, from you or your agent, that follow the code as it moves.
+- 🤖 **Live Agent Threads**: Send a comment to a running Claude Code, pi or opencode session (or let Codex and Gemini fetch it) and get the answer back in the thread.
 - 🗃️ **Collections**: Group bookmarks into logical sets for specific tasks.
 - 📦 **Git Integrated**: Track bookmarks across commits and branches.
 - 🧩 **Agent Skills**: An installable skill that teaches AI coding agents to bookmark for you. Works with Claude Code, GitHub Copilot, Gemini CLI, and any agent that loads `.agents/skills`.
