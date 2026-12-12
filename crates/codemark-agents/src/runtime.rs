@@ -126,12 +126,7 @@ pub fn claim_pending(db: &Database, session_id: &str) -> Result<Vec<DeliveryEven
     for d in db.deliveries_for_session(session_id, DeliveryStatus::Queued)? {
         match build_event(db, &d) {
             Ok(event) => {
-                if db.transition_delivery(
-                    &d.id,
-                    DeliveryStatus::Queued,
-                    DeliveryStatus::Delivered,
-                    None,
-                )? {
+                if db.claim_delivery(&d.id, session_id)? {
                     events.push(event);
                 }
             }

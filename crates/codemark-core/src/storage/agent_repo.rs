@@ -445,9 +445,12 @@ impl Database {
         if let Some(o) = &owner
             && o.ended_at.is_some()
             && o.external_ref.is_none()
-            && let Some(heir) = self
-                .mentioned_session(o.display_name())?
-                .filter(|s| s.id != o.id && s.kind == o.kind && s.is_live())
+            && let Some(heir) = self.mentioned_session(o.display_name())?.filter(|s| {
+                s.id != o.id
+                    && s.kind == o.kind
+                    && s.display_name().eq_ignore_ascii_case(o.display_name())
+                    && s.is_live()
+            })
         {
             tracing::debug!(target: "codemark::agent", thread = root_id, from = %o.id, to = %heir.id, "thread handed to the agent's new session");
             self.bind_agent_thread(root_id, &heir.id)?;
@@ -555,6 +558,20 @@ impl Database {
         ))?;
         let rows = stmt.query_map(params![session_id, status.as_str()], delivery_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Claim a queued delivery for `session_id` (queued → delivered). Returns
+    /// `false` when it is no longer queued for that session: another process
+    /// claimed it, or a restarted agent's new session took it over after the
+    /// caller read it (an envelope naming the old session couldn't close it).
+    pub fn claim_delivery(&self, id: &str, session_id: &str) -> Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE agent_deliveries SET status = 'delivered', delivered_at = ?3
+              WHERE id = ?1 AND session_id = ?2 AND status = 'queued'",
+            params![id, session_id, now_rfc3339()],
+        )?;
+        tracing::debug!(target: "codemark::agent", delivery = id, session = session_id, claimed = n > 0, "delivery claim");
+        Ok(n > 0)
     }
 
     /// Move a delivery from `from` to `to`, stamping the matching time.
@@ -881,6 +898,37 @@ mod tests {
         // The status row names the agent the newest delivery waits on.
         let state = &db.agent_thread_states(&[root.id.as_str()]).unwrap()[&root.id];
         assert_eq!(state.session.id, codex.id);
+    }
+
+    #[test]
+    fn an_ended_agent_hands_its_thread_only_to_a_session_of_its_name() {
+        let db = Database::open_in_memory().unwrap();
+        let bm = bookmark(&db);
+        let old = session(&db, "pi", "pi");
+        let root = BookmarkComment::new(&bm.id, "daniel", "@pi is this safe?");
+        db.insert_comment_routed(&root, &root.id).unwrap();
+        db.end_agent_session(&old.id).unwrap();
+        session(&db, "pi", "reviewer");
+
+        let routed = db.insert_comment_routed(&reply_to(&root, "and now?"), &root.id).unwrap();
+        assert_eq!(routed.deliveries[0].session_id, old.id, "waits for pi, not reviewer");
+        assert_eq!(db.agent_session_for_thread(&root.id).unwrap().unwrap().id, old.id);
+    }
+
+    #[test]
+    fn a_claim_read_before_a_takeover_fails() {
+        let db = Database::open_in_memory().unwrap();
+        let bm = bookmark(&db);
+        let old = session(&db, "pi", "pi");
+        let root = BookmarkComment::new(&bm.id, "daniel", "@pi is this safe?");
+        let d = db.insert_comment_routed(&root, &root.id).unwrap().deliveries.remove(0);
+        db.end_agent_session(&old.id).unwrap();
+        let new = session(&db, "pi", "pi");
+        db.take_over_ended_sessions(&new).unwrap();
+
+        assert!(!db.claim_delivery(&d.id, &old.id).unwrap(), "stale claim");
+        assert!(db.claim_delivery(&d.id, &new.id).unwrap());
+        assert!(!db.claim_delivery(&d.id, &new.id).unwrap(), "claimed once");
     }
 
     #[test]

@@ -353,9 +353,14 @@ impl BrowserLayout {
                 // completing `@open|code` gives `@opencode`, not
                 // `@opencode code`.
                 let (text, cursor) = (draft.body.text(), draft.body.cursor());
+                // The cursor ends after the separator, so the finished word
+                // no longer counts as being typed: an existing one is kept
+                // (and stepped over), else a space is added.
                 let end = mention_complete::word_end(text, cursor);
-                let space = if text[end..].starts_with(char::is_whitespace) { "" } else { " " };
-                draft.body.replace_around_cursor(at, end, &format!("@{name}{space}"));
+                let sep = text[end..].chars().next().filter(|c| c.is_whitespace());
+                let end = end + sep.map_or(0, char::len_utf8);
+                let sep = sep.map_or_else(|| " ".to_string(), String::from);
+                draft.body.replace_around_cursor(at, end, &format!("@{name}{sep}"));
                 draft.mention_sel = 0;
             }
             KeyCode::Esc => draft.mention_dismissed = Some(at),
@@ -625,7 +630,10 @@ impl BrowserLayout {
         let scroll = (cursor_row + 1).saturating_sub(body_area.height as usize);
         Paragraph::new(rows).scroll((scroll as u16, 0)).render(body_area, buf);
 
-        if let Some((_, shown, sel)) = draft.mention_list() {
+        // No body rows (a tiny terminal): no caret to put the list by.
+        if body_area.height > 0
+            && let Some((_, shown, sel)) = draft.mention_list()
+        {
             let caret =
                 Position { x: (cursor_col % width.max(1)) as u16, y: (cursor_row - scroll) as u16 };
             render_mention_list(body_area, caret, &shown, sel, buf);

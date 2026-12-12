@@ -182,7 +182,7 @@ fn register(cli: &Cli, args: &AgentRegisterArgs) -> Result<()> {
     let session = runtime::register_session(&db, &args.kind, args.label.clone(), None, push)?;
     if let Some(address) = &args.address {
         let address = claude_inbox::absolute(address);
-        if !address.exists() {
+        if !is_socket(&address) {
             let _ = db.end_agent_session(&session.id);
             return Err(Error::Input(format!("no socket at {}", address.display())));
         }
@@ -207,6 +207,19 @@ fn register(cli: &Cli, args: &AgentRegisterArgs) -> Result<()> {
     }
     println!("{}", session.id);
     Ok(())
+}
+
+/// Whether `path` is a Unix socket (a regular file there would keep the
+/// session looking live while every send to it fails).
+#[cfg(unix)]
+fn is_socket(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(path).is_ok_and(|m| m.file_type().is_socket())
+}
+
+#[cfg(not(unix))]
+fn is_socket(_path: &std::path::Path) -> bool {
+    false
 }
 
 fn inbox(cli: &Cli, args: &AgentInboxArgs) -> Result<()> {

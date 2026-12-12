@@ -48,9 +48,14 @@ pub(super) fn active_query(text: &str, cursor: usize) -> Option<(usize, &str)> {
     // Ask the parser itself: put a known name at this `@`, in the whole
     // text (a closing backtick after the cursor matters), and see whether
     // it comes back as a mention.
-    const PROBE: &str = "codemark-completion-probe";
-    let probe = format!("{}@{PROBE} {}", &text[..at], &text[word_end(text, cursor)..]);
-    mentions(&probe).iter().any(|m| m == PROBE).then_some((at, query))
+    // The probe must occur nowhere else in the text, or a mention of it
+    // elsewhere would answer for this `@`.
+    let mut probe_name = String::from("codemark-completion-probe");
+    while text.to_lowercase().contains(&probe_name) {
+        probe_name.push('x');
+    }
+    let probe = format!("{}@{probe_name} {}", &text[..at], &text[word_end(text, cursor)..]);
+    mentions(&probe).contains(&probe_name).then_some((at, query))
 }
 
 /// The end of the name word the cursor is in: the byte after its last
@@ -133,6 +138,8 @@ mod tests {
         assert_eq!(active_query("a.@op", 5), None, "after a dot");
         assert_eq!(active_query("a-@op", 5), None, "after a dash");
         assert_eq!(active_query("see `@ty", 8), Some((5, "ty")), "a lone backtick is text");
+        let t = "@codemark-completion-probe `@pi`";
+        assert_eq!(active_query(t, t.len() - 1), None, "the probe's own name elsewhere");
         assert_eq!(active_query("no at sign", 10), None);
         // The cursor before the word's end still completes what's before it.
         assert_eq!(active_query("@claude", 4), Some((0, "cla")));

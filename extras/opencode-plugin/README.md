@@ -10,7 +10,7 @@ codemark agent setup opencode --global   # every repo: ~/.config/opencode/plugin
 ```
 
 The plugin listens on a Unix socket under `/tmp/codemark-<uid>/` and
-registers it with `codemark agent register --kind opencode --address <socket>`.
+registers it with `codemark agent register --kind opencode --address <socket> --pid <pid>`.
 Codemark writes each comment to it as one JSON line (the frame a Claude Code
 session's inbox takes), and the plugin prompts it into the session in use:
 the last one you sent a message in, else the most recently updated one.

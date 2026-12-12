@@ -103,7 +103,8 @@ thread shows *waiting for codex's next turn*.
 
 The pi extension and the opencode plugin are embedded in the codemark binary.
 Run `codemark agent setup pi` / `opencode` again after an upgrade so the
-installed copy matches. If the agent's `codemark` on `PATH` is a different
+installed copy matches, with the same scope: `codemark agent setup opencode
+--global` if you installed it for every repo. If the agent's `codemark` on `PATH` is a different
 build from the one you set it up with, set `CODEMARK_BIN` for the agent.
 
 ## Send a comment to an agent

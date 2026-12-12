@@ -88,7 +88,16 @@ export default function (pi: ExtensionAPI) {
     cwd = ctx.cwd;
     stop();
     const path = socketPath("pi");
-    const s = serveInbox(path, (text) => pi.sendUserMessage(text, { deliverAs: "followUp" }));
+    // Registering sends what was queued for pi before it prints the session
+    // id the codemark tools sign with: hold those comments until it has.
+    let registering = true;
+    const held: string[] = [];
+    const forward = (text: string) => pi.sendUserMessage(text, { deliverAs: "followUp" });
+    const release = () => {
+      registering = false;
+      for (const text of held.splice(0)) forward(text);
+    };
+    const s = serveInbox(path, (text) => (registering ? held.push(text) : forward(text)));
     try {
       await listen(s, path);
     } catch (err: any) {
@@ -109,6 +118,9 @@ export default function (pi: ExtensionAPI) {
       // A missing binary or a repo without codemark: no bridge, pi runs on.
       console.error(`[codemark] bridge could not register (${CODEMARK}): ${err?.message ?? err}`);
       stop();
+    } finally {
+      // Anything already sent still reaches pi; its text says how to answer.
+      release();
     }
   });
 

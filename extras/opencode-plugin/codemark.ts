@@ -16,17 +16,20 @@ import type { Plugin } from "@opencode-ai/plugin";
 import { execFile } from "node:child_process";
 import { chmodSync, mkdirSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:net";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
 const CODEMARK = process.env.CODEMARK_BIN ?? "codemark";
 
 /// A private directory for this user's agent sockets: the socket carries no
 /// token, so its directory's permissions are what keep other users out.
+/// One per plugin instance: opencode loads the plugin once per directory,
+/// possibly several in one process.
 function socketPath(kind: string): string {
   const dir = `/tmp/codemark-${process.getuid?.() ?? "user"}`;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
-  return join(dir, `${kind}-${process.pid}.sock`);
+  return join(dir, `${kind}-${process.pid}-${randomUUID().slice(0, 8)}.sock`);
 }
 
 /// Listen on `path`; rejects if the socket can't be bound, so a failed
@@ -71,7 +74,9 @@ export const CodemarkPlugin: Plugin = async ({ client, directory }) => {
     flushing = true;
     try {
       // No session yet: the first message the user sends picks one.
-      const id = current ?? (await latestSession().catch(() => undefined));
+      // `chat.message` may set `current` while the lookup runs; it wins.
+      const latest = current ? undefined : await latestSession().catch(() => undefined);
+      const id = current ?? latest;
       if (!id) return;
       while (waiting.length > 0) {
         await prompt(id, waiting[0]);
@@ -87,6 +92,8 @@ export const CodemarkPlugin: Plugin = async ({ client, directory }) => {
     } finally {
       flushing = false;
     }
+    // A `chat.message` that came while this ran found it busy: catch up.
+    if (current && waiting.length > 0 && !retry) void flush();
   };
 
   const deliver = (text: string) => {
