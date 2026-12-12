@@ -15,7 +15,7 @@
 import type { Plugin } from "@opencode-ai/plugin";
 import { execFile } from "node:child_process";
 import { chmodSync, mkdirSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
+import { createServer, type Server } from "node:net";
 import { join } from "node:path";
 
 const CODEMARK = process.env.CODEMARK_BIN ?? "codemark";
@@ -27,6 +27,19 @@ function socketPath(kind: string): string {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
   return join(dir, `${kind}-${process.pid}.sock`);
+}
+
+/// Listen on `path`; rejects if the socket can't be bound, so a failed
+/// bridge doesn't hold up opencode's startup.
+function listen(server: Server, path: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, () => {
+      server.off("error", reject);
+      server.on("error", (err) => console.error(`[codemark] inbox socket failed: ${err.message}`));
+      resolve();
+    });
+  });
 }
 
 export const CodemarkPlugin: Plugin = async ({ client, directory }) => {
@@ -42,17 +55,43 @@ export const CodemarkPlugin: Plugin = async ({ client, directory }) => {
     return top?.id;
   };
 
-  const prompt = (id: string, text: string) =>
-    client.session.promptAsync({ path: { id }, body: { parts: [{ type: "text", text }] } });
+  // The SDK reports a failed request in `error` rather than throwing.
+  const prompt = async (id: string, text: string) => {
+    const r = await client.session.promptAsync({ path: { id }, body: { parts: [{ type: "text", text }] } });
+    if (r.error) throw new Error(JSON.stringify(r.error));
+  };
 
-  const deliver = async (text: string) => {
-    const id = current ?? (await latestSession().catch(() => undefined));
-    if (!id) {
+  // codemark marks a comment delivered once it is written to the socket, and
+  // never sends it again: until opencode takes it, it stays queued here. A
+  // failed prompt is retried shortly, and on the next message the user sends.
+  let flushing = false;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  const flush = async () => {
+    if (flushing || waiting.length === 0) return;
+    flushing = true;
+    try {
       // No session yet: the first message the user sends picks one.
-      waiting.push(text);
-      return;
+      const id = current ?? (await latestSession().catch(() => undefined));
+      if (!id) return;
+      while (waiting.length > 0) {
+        await prompt(id, waiting[0]);
+        waiting.shift();
+      }
+    } catch (err) {
+      console.error(`[codemark] prompt failed, retrying: ${err}`);
+      retry ??= setTimeout(() => {
+        retry = undefined;
+        void flush();
+      }, 5000);
+      retry.unref?.();
+    } finally {
+      flushing = false;
     }
-    await prompt(id, text).catch((err) => console.error(`[codemark] prompt failed: ${err}`));
+  };
+
+  const deliver = (text: string) => {
+    waiting.push(text);
+    void flush();
   };
 
   const path = socketPath("opencode");
@@ -66,7 +105,7 @@ export const CodemarkPlugin: Plugin = async ({ client, directory }) => {
       try {
         const frame = JSON.parse(line);
         const content = frame?.message?.content;
-        if (frame?.type === "user" && typeof content === "string") void deliver(content);
+        if (frame?.type === "user" && typeof content === "string") deliver(content);
       } catch {}
     };
     conn.on("data", (chunk: string) => {
@@ -79,8 +118,14 @@ export const CodemarkPlugin: Plugin = async ({ client, directory }) => {
     });
     conn.on("end", () => take(buffer));
   });
-  server.on("error", (err) => console.error(`[codemark] inbox socket failed: ${err.message}`));
-  await new Promise<void>((resolve) => server.listen(path, () => resolve()));
+  try {
+    await listen(server, path);
+  } catch (err: any) {
+    // No socket, no bridge: opencode starts without it.
+    console.error(`[codemark] inbox socket failed: ${err?.message ?? err}`);
+    server.close();
+    return {};
+  }
   process.on("exit", () => rmSync(path, { force: true }));
 
   // Registering also sends whatever was already queued for opencode.
@@ -97,7 +142,7 @@ export const CodemarkPlugin: Plugin = async ({ client, directory }) => {
   return {
     "chat.message": async (input) => {
       current = input.sessionID;
-      for (const text of waiting.splice(0)) await prompt(current, text).catch(() => {});
+      await flush();
     },
   };
 };

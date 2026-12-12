@@ -54,8 +54,20 @@ function serveInbox(path: string, deliver: (text: string) => void): Server {
     });
     conn.on("end", () => take(buffer));
   });
-  server.on("error", (err) => console.error(`[codemark] inbox socket failed: ${err.message}`));
   return server;
+}
+
+/// Listen on `path`; rejects if the socket can't be bound, so a failed
+/// bridge doesn't hold up the session's start.
+function listen(server: Server, path: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, () => {
+      server.off("error", reject);
+      server.on("error", (err) => console.error(`[codemark] inbox socket failed: ${err.message}`));
+      resolve();
+    });
+  });
 }
 
 export default function (pi: ExtensionAPI) {
@@ -77,7 +89,14 @@ export default function (pi: ExtensionAPI) {
     stop();
     const path = socketPath("pi");
     const s = serveInbox(path, (text) => pi.sendUserMessage(text, { deliverAs: "followUp" }));
-    await new Promise<void>((resolve) => s.listen(path, () => resolve()));
+    try {
+      await listen(s, path);
+    } catch (err: any) {
+      // No socket, no bridge: pi runs on without it.
+      console.error(`[codemark] inbox socket failed: ${err?.message ?? err}`);
+      s.close();
+      return;
+    }
     server = s;
     socket = path;
     // Registering also sends whatever was already queued for pi.
