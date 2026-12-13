@@ -119,6 +119,22 @@ impl Search {
         self.current = Some(index);
         Some(self.matches[index])
     }
+
+    /// The search count, neovim-style: `[3/17]` on the 3rd of 17 matches,
+    /// `[0/17]` before landing on one, `[0/0]` when nothing matches. `None`
+    /// without a search.
+    pub fn counter(&self) -> Option<String> {
+        if !self.is_active() {
+            return None;
+        }
+        let at = self.current.map_or(0, |i| i + 1);
+        Some(format!("[{}/{}]", at, self.matches.len()))
+    }
+
+    /// The current match, if `n` / `N` (or typing) landed on one.
+    pub fn current_match(&self) -> Option<SearchMatch> {
+        self.current.and_then(|i| self.matches.get(i).copied())
+    }
 }
 
 /// Whether `query` matches case-insensitively: it has no uppercase letter.
@@ -198,6 +214,14 @@ pub fn highlight_line(line: &Line<'static>, ranges: &[(usize, usize, Color)]) ->
     Line { spans, style: line.style, alignment: line.alignment }
 }
 
+/// Style of the search count drawn as virtual text after the current
+/// match's line: the current match's amber, so it reads as part of it.
+pub fn counter_style() -> ratatui::style::Style {
+    ratatui::style::Style::default()
+        .fg(crate::theme::SEARCH_CURRENT_BG)
+        .add_modifier(ratatui::style::Modifier::BOLD)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,7 +254,7 @@ mod tests {
         assert_eq!(search.jump((2, 2), Jump::Next).map(|m| (m.line, m.start)), Some((0, 0)));
         assert_eq!(search.jump((0, 0), Jump::Prev).map(|m| (m.line, m.start)), Some((2, 2)));
         assert_eq!(search.jump((0, 0), Jump::AtOrAfter).map(|m| (m.line, m.start)), Some((0, 0)));
-        assert_eq!(search.current(), Some(0));
+        assert_eq!(search.counter().as_deref(), Some("[1/3]"));
     }
 
     #[test]
@@ -247,7 +271,7 @@ mod tests {
         search.refresh(2, || ["a a"]);
         assert!(search.matches().is_empty());
         assert!(!search.is_active());
-        assert_eq!(search.current(), None);
+        assert_eq!(search.counter(), None);
     }
 
     #[test]

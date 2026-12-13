@@ -281,15 +281,23 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
                 layout.render(chunks[0], f.buffer_mut())
             });
 
-            // `/` on the right pane searches its preview, vim-style.
+            // `/` on the right pane searches its preview, vim-style: the
+            // prompt is `/` and the typed query is followed by its count, the
+            // one place a `[0/0]` shows (no match, no line to sit on).
             let searching_preview = state.get_string("filter_target") == Some("main");
+            let query = state.get_string("filter_buffer").map(|query| {
+                match layout.preview_search_counter().filter(|_| searching_preview) {
+                    Some(counter) => format!("{query}  {counter}"),
+                    None => query.to_string(),
+                }
+            });
             ui::render_status_bar(
                 chunks[1],
                 f.buffer_mut(),
                 state.mode(),
                 &layout.get_status_bindings(),
                 Some(layout.get_status_metadata()),
-                state.get_string("filter_buffer"),
+                query.as_deref(),
                 if searching_preview { "/" } else { "Filter: " },
             );
 

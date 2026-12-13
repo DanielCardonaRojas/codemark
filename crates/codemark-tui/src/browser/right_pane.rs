@@ -1996,8 +1996,13 @@ impl RightPane {
     /// Whether the preview with focus has an active `/` search, so `n` / `N`
     /// cycle its matches (see [`Self::apply_search`]).
     pub fn search_active(&self) -> bool {
+        self.search_counter().is_some()
+    }
+
+    /// The focused preview's search count (`[3/17]`), while it searches.
+    pub fn search_counter(&self) -> Option<String> {
         if self.overview_active {
-            return self.overview.search_active();
+            return self.overview.search_counter();
         }
         let panel = if self.focused == RightPaneFocus::Details {
             self.details.panels.get(self.details.tabs.selected_index())
@@ -2005,9 +2010,9 @@ impl RightPane {
             self.steps.panels.get(self.steps.tabs.selected_index())
         };
         match panel {
-            Some(crate::browser::TabContent::Preview(p)) => p.search_active(),
-            Some(crate::browser::TabContent::Markdown(p)) => p.search_active(),
-            _ => false,
+            Some(crate::browser::TabContent::Preview(p)) => p.search_counter(),
+            Some(crate::browser::TabContent::Markdown(p)) => p.search_counter(),
+            _ => None,
         }
     }
 

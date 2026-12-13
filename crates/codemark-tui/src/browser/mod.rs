@@ -3243,6 +3243,11 @@ impl BrowserLayout {
             && !self.right_pane.overview_active
     }
 
+    /// The right pane's search count (`[3/17]`), for the `/` prompt.
+    pub fn preview_search_counter(&self) -> Option<String> {
+        self.right_pane.search_counter()
+    }
+
     /// Whether the focused code preview is in a mode Esc leaves first
     /// (visual selection, column cursor), ahead of clearing its search.
     pub fn preview_wants_esc(&self) -> bool {
@@ -5366,7 +5371,7 @@ mod tests {
         layout.exit_filter_mode();
         layout.apply_filter("startuptour");
         assert!(layout.right_pane.search_active());
-        assert!(layout.right_pane.overview.search_current().is_some());
+        assert!(layout.right_pane.overview.search_counter().is_some_and(|c| !c.ends_with("/0]")));
         assert!(
             layout.right_pane.steps.get_step_preview().is_some_and(|p| !p.search_active()),
             "only the focused preview searches"

@@ -158,7 +158,9 @@ bookmark's enclosing function, method or class.
 
 With the right pane focused, `/` searches the preview (code, Info, overview or
 details) the way vim does: matches are highlighted as you type, `Enter` keeps
-the search. Each `/` starts a fresh query. Matching ignores case unless the query has a capital
+the search. As in neovim, the count (`[3/17]`) follows the current match's
+line, and the `/` prompt shows it while you type (`[0/0]`: no match). Each `/`
+starts a fresh query. Matching ignores case unless the query has a capital
 letter.
 
 | Key | Action |

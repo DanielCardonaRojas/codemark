@@ -262,11 +262,10 @@ impl MarkdownPanel {
         self.search.borrow().is_active()
     }
 
-    /// Index of the match the search last landed on.
-    #[cfg(test)]
-    pub(crate) fn search_current(&self) -> Option<usize> {
+    /// The search count (`[3/17]`), while a search is active.
+    pub fn search_counter(&self) -> Option<String> {
         self.refresh_search();
-        self.search.borrow().current()
+        self.search.borrow().counter()
     }
 
     /// Scroll to the search match `jump` picks. Handled (returns true) even
@@ -359,6 +358,37 @@ fn match_row_within(line: &Line<'static>, found: search::SearchMatch, width: u16
     let mut buf = Buffer::empty(area);
     Paragraph::new(marked).wrap(Wrap { trim: false }).render(area, &mut buf);
     (0..area.height).find(|&y| (0..width).any(|x| buf[(x, y)].bg == MARK)).map_or(0, usize::from)
+}
+
+/// Draw the search count as virtual text after the current match, on the
+/// screen row it was drawn on. Located in the drawn buffer (by its
+/// background) rather than computed, since the paragraph wraps at word
+/// boundaries: appending the count to the line could wrap it onto a row of
+/// its own. Goes one cell past the row's text, or at the right edge (over
+/// the text, left of the scrollbar column) when the row is full — never over
+/// the match itself, so it is left out when that is the only place.
+fn render_counter_after_current_match(area: Rect, buf: &mut Buffer, counter: &str) {
+    let is_current =
+        |x: u16, y: u16| buf.cell((x, y)).is_some_and(|c| c.bg == crate::theme::SEARCH_CURRENT_BG);
+    // The match's last row: the counter follows where it ends.
+    let Some(y) = (area.top()..area.bottom())
+        .rev()
+        .find(|&y| (area.left()..area.right()).any(|x| is_current(x, y)))
+    else {
+        return;
+    };
+    let width = counter.width() as u16;
+    // Keep clear of the scrollbar column.
+    let right = area.right().saturating_sub(1);
+    let text_end = (area.left()..right)
+        .rev()
+        .find(|&x| buf.cell((x, y)).is_some_and(|c| c.symbol() != " "))
+        .map_or(area.left(), |x| x + 1);
+    let x = (text_end + 1).min(right.saturating_sub(width)).max(area.left());
+    let covers_match = (x..x + width).any(|cx| is_current(cx, y));
+    if x + width <= right && !covers_match {
+        buf.set_string(x, y, counter, search::counter_style());
+    }
 }
 
 /// The text of `line`, as the search sees it.
@@ -851,6 +881,9 @@ impl Component for MarkdownPanel {
             };
 
             scrollbar.render(scrollbar_area, buf, &mut scrollbar_state);
+        }
+        if let Some(counter) = self.search.borrow().counter() {
+            render_counter_after_current_match(area, buf, &counter);
         }
     }
 
@@ -1425,12 +1458,12 @@ mod tests {
         let mut panel =
             link_panel("alpha [beta](https://b.example) alpha [gamma](https://g.example)\n\nalpha");
         assert!(panel.set_search("alpha"));
-        assert_eq!(panel.search_current(), Some(0));
+        assert_eq!(panel.search_counter().as_deref(), Some("[1/3]"));
         assert!(press(&mut panel, KeyCode::Char('n')));
-        assert_eq!(panel.search_current(), Some(1));
+        assert_eq!(panel.search_counter().as_deref(), Some("[2/3]"));
         assert!(press(&mut panel, KeyCode::Char('N')));
         assert!(press(&mut panel, KeyCode::Char('N')));
-        assert_eq!(panel.search_current(), Some(2));
+        assert_eq!(panel.search_counter().as_deref(), Some("[3/3]"));
         // `n` doesn't touch links during a search; `}` does.
         assert_eq!(panel.focused_link(), None);
         assert!(press(&mut panel, KeyCode::Char('}')));
@@ -1461,6 +1494,40 @@ mod tests {
         let shown =
             (0..4).any(|y| (0..10).any(|x| buf[(x, y)].bg == crate::theme::SEARCH_CURRENT_BG));
         assert!(shown, "the current match is on screen");
+    }
+
+    #[test]
+    fn the_count_stays_on_the_current_match_row_of_a_full_line() {
+        // 20 columns: the line fills its row exactly, so an appended count
+        // would wrap onto a row of its own.
+        let mut panel = link_panel("needle aaaa bbbb cccc");
+        panel.set_search("needle");
+        let area = Rect::new(0, 0, 21, 4);
+        let mut buf = Buffer::empty(area);
+        panel.render(area, &mut buf);
+        let row = |y: u16| row_of(&buf, y);
+        assert!(row(0).starts_with("needle") && row(0).contains("[1/1]"), "{:?}", row(0));
+        assert!(!row(1).contains('['));
+
+        // The match fills the row's end: the count would cover it, so it
+        // stays out rather than hide what was found.
+        let mut panel = link_panel("aaaa bbbb cccc needle");
+        panel.set_search("needle");
+        let mut buf = Buffer::empty(area);
+        panel.render(area, &mut buf);
+        assert!(row_of(&buf, 0).contains("needle"));
+        assert!((0..4).all(|y| !row_of(&buf, y).contains('[')));
+
+        // Room after the text: one cell past it.
+        let mut panel = link_panel("a needle");
+        panel.set_search("needle");
+        let mut buf = Buffer::empty(area);
+        panel.render(area, &mut buf);
+        assert!(row_of(&buf, 0).starts_with("a needle [1/1]"));
+    }
+
+    fn row_of(buf: &Buffer, y: u16) -> String {
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
     }
 
     #[test]

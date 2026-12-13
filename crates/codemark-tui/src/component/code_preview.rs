@@ -675,11 +675,10 @@ impl CodePreview {
         self.search.borrow().is_active()
     }
 
-    /// Index of the match the search last landed on.
-    #[cfg(test)]
-    fn search_current(&self) -> Option<usize> {
+    /// The search count (`[3/17]`), while a search is active.
+    pub fn search_counter(&self) -> Option<String> {
         self.refresh_search();
-        self.search.borrow().current()
+        self.search.borrow().counter()
     }
 
     /// `n` / `N` from outside the preview (the comment list beside it):
@@ -729,6 +728,34 @@ impl CodePreview {
             self.h_scroll.set(from);
         } else if to > scroll + width {
             self.h_scroll.set(to.saturating_sub(width).min(from));
+        }
+    }
+
+    /// Draw the search count one cell past the end of the line on screen row
+    /// `screen_row` (`eol` cells long). A line running past the right edge
+    /// gets it at the edge, over the code — but never over the match itself
+    /// (`found`, its `[from, to)` cells in the line), so it is left out when
+    /// that is the only place.
+    fn render_search_counter(
+        &self,
+        buf: &mut Buffer,
+        code_area: Rect,
+        screen_row: u16,
+        (eol, found): (usize, (usize, usize)),
+        counter: &str,
+    ) {
+        let width = unicode_width::UnicodeWidthStr::width(counter) as u16;
+        let code_x = code_area.x + self.gutter_width();
+        let right = code_area.right().saturating_sub(u16::from(self.scrollbar_in_pane()));
+        let h_scroll = self.h_scroll.get();
+        let on_screen = |cell: usize| {
+            code_x.saturating_add(u16::try_from(cell.saturating_sub(h_scroll)).unwrap_or(u16::MAX))
+        };
+        let x = on_screen(eol + 1).min(right.saturating_sub(width)).max(code_x);
+        let (from, to) = (on_screen(found.0), on_screen(found.1));
+        let covers_match = x < to && from < x + width;
+        if x + width <= right && !covers_match {
+            buf.set_string(x, code_area.y + screen_row, counter, super::search::counter_style());
         }
     }
 
@@ -1962,6 +1989,16 @@ impl Component for CodePreview {
         let picked_beside = self.inline.beside.get() && cursor_thread.is_some();
         let selected_row = cursor_row.filter(|_| !picked_beside);
         let search_cells = self.visible_search_cells(&layout, offset, height);
+        // Where the search count goes: after the current match's line, as
+        // neovim's virtual text. `(display row, cells in the line)`.
+        let counter_at = self.search.borrow().current_match().and_then(|m| {
+            let row = layout.row_of(m.line);
+            (row >= offset && row < offset + height).then(|| {
+                let text = self.code.lines().nth(m.line).unwrap_or("");
+                let found = (cells_before(text, m.start), cells_before(text, m.end));
+                (row, (unicode_width::UnicodeWidthStr::width(text), found))
+            })
+        });
         drop(layout);
         drop(cached); // Drop cached before rendering
 
@@ -2047,6 +2084,9 @@ impl Component for CodePreview {
         // list, so code and comments read as one viewport.
         if !self.rail_shown() {
             self.render_scrollbar(code_area.right().saturating_sub(1), buf);
+        }
+        if let (Some((row, line)), Some(counter)) = (counter_at, self.search_counter()) {
+            self.render_search_counter(buf, code_area, (row - offset) as u16, line, &counter);
         }
     }
 
@@ -3775,7 +3815,7 @@ mod tests {
         assert!(preview.set_search("foo"));
         // The column cursor lands on the match.
         assert_eq!(preview.cursor_position(), Some((0, Some(0))));
-        assert_eq!(preview.search_current(), Some(0));
+        assert_eq!(preview.search_counter().as_deref(), Some("[1/3]"));
         assert!(press(&mut preview, 'n'));
         assert_eq!((preview.selected_line, preview.cursor_col), (Some(1), 4));
         // Smartcase: a lowercase query matches `FOO` too.
@@ -3785,11 +3825,11 @@ mod tests {
         assert_eq!((preview.selected_line, preview.cursor_col), (Some(0), 0));
         assert!(press(&mut preview, 'N'));
         assert_eq!((preview.selected_line, preview.cursor_col), (Some(3), 0));
-        assert_eq!(preview.search_current(), Some(2));
+        assert_eq!(preview.search_counter().as_deref(), Some("[3/3]"));
         // Clearing the search gives `n` back to comment navigation.
         assert!(preview.set_search(""));
         assert!(!preview.search_active());
-        assert_eq!(preview.search_current(), None);
+        assert_eq!(preview.search_counter(), None);
     }
 
     #[test]
@@ -3866,7 +3906,7 @@ mod tests {
         preview.set_search("nope");
         assert!(press(&mut preview, 'n'));
         assert_eq!(preview.focused_thread_id(), None);
-        assert_eq!(preview.search_current(), None);
+        assert_eq!(preview.search_counter().as_deref(), Some("[0/0]"));
     }
 
     #[test]
@@ -3883,6 +3923,25 @@ mod tests {
         assert_eq!(bg(first + 2, 0), Some(crate::theme::SEARCH_CURRENT_BG));
         assert_eq!(bg(second, 1), Some(crate::theme::SEARCH_MATCH_BG));
         assert_ne!(bg(first - 1, 0), Some(crate::theme::SEARCH_MATCH_BG));
+        // The count follows the current match's line, one cell after it.
+        assert_eq!(col_of(&buf, 0, "[1/2]"), col_of(&buf, 0, "foo") + 4);
+        assert!(!row_text(&buf, 1).contains('['));
+    }
+
+    #[test]
+    fn the_count_never_covers_a_match_at_the_right_edge() {
+        // A line wider than the pane, the match at its end: scrolled into
+        // view it ends at the right edge, where the count would go.
+        let mut preview = CodePreview::new(format!("{}needle\n", "x".repeat(60)), "txt");
+        preview.set_focus(true);
+        render_to_buffer(&preview, 30, 4);
+        preview.set_search("needle");
+        let buf = render_to_buffer(&preview, 30, 4);
+        let row = row_text(&buf, 0);
+        // The cursor scrolls just far enough to show the match's start, at
+        // the pane's right edge; the count stays out rather than cover it.
+        assert!(row.trim_end().ends_with('n'), "{row:?}");
+        assert!(!row.contains('['), "{row:?}");
     }
 
     #[test]
@@ -3890,11 +3949,11 @@ mod tests {
         let mut preview = CodePreview::new("foo\n", "txt");
         preview.set_focus(true);
         preview.set_search("foo");
-        assert_eq!(preview.search_current(), Some(0));
+        assert_eq!(preview.search_counter().as_deref(), Some("[1/1]"));
         preview.set_code("x\nfoo foo\n".into());
-        assert_eq!(preview.search_current(), None);
+        assert_eq!(preview.search_counter().as_deref(), Some("[0/2]"));
         assert!(press(&mut preview, 'n'));
-        assert_eq!(preview.search_current(), Some(0));
+        assert_eq!(preview.search_counter().as_deref(), Some("[1/2]"));
     }
 
     #[test]
