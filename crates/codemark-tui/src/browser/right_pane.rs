@@ -2046,9 +2046,14 @@ impl RightPane {
                         .is_empty() =>
             {
                 preview.set_rail_focused(true);
+                // A `/` search takes `n` / `N` here too; `}` / `{` (and
+                // `j` / `k`) keep picking threads.
+                let searching = preview.search_active();
                 let handled = match key.code {
-                    KeyCode::Down | KeyCode::Char('j' | 'n') => preview.pick_thread(true),
-                    KeyCode::Up | KeyCode::Char('k' | 'N') => preview.pick_thread(false),
+                    KeyCode::Char('n') if searching => preview.search_step(true),
+                    KeyCode::Char('N') if searching => preview.search_step(false),
+                    KeyCode::Down | KeyCode::Char('j' | 'n' | '}') => preview.pick_thread(true),
+                    KeyCode::Up | KeyCode::Char('k' | 'N' | '{') => preview.pick_thread(false),
                     _ => preview.handle_rail_key(key.code),
                 };
                 tracing::debug!(target: "codemark::comments", key = ?key.code, handled, "side panel key");

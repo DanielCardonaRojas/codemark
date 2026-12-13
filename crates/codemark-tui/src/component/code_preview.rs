@@ -671,6 +671,12 @@ impl CodePreview {
         self.search.borrow().current()
     }
 
+    /// `n` / `N` from outside the preview (the comment list beside it):
+    /// the next or previous search match.
+    pub fn search_step(&mut self, forward: bool) -> bool {
+        self.search_jump(if forward { Jump::Next } else { Jump::Prev })
+    }
+
     /// Move the cursor to the search match `jump` picks relative to it.
     /// Handled (returns true) even without matches, so `n` doesn't fall
     /// through to comment navigation while a search is active.
@@ -687,6 +693,8 @@ impl CodePreview {
         };
         self.inline.cursor_on = None;
         self.selected_line = Some(found.line);
+        // The column cursor goes on the match, so `v` / `c` start from it.
+        self.selection_mode = true;
         self.cursor_col = found.start;
         self.clamp_cursor_col();
         self.user_moved = true;
@@ -3703,7 +3711,8 @@ mod tests {
         render_to_buffer(&preview, 40, 8);
         // Typing lands on the first match at or after the cursor.
         assert!(preview.set_search("foo"));
-        assert_eq!(preview.cursor_position(), Some((0, None)));
+        // The column cursor lands on the match.
+        assert_eq!(preview.cursor_position(), Some((0, Some(0))));
         assert_eq!(preview.search_current(), Some(0));
         assert!(press(&mut preview, 'n'));
         assert_eq!((preview.selected_line, preview.cursor_col), (Some(1), 4));
@@ -3739,6 +3748,18 @@ mod tests {
         assert!(press(&mut preview, '{'));
         assert!(press(&mut preview, 'n'));
         assert_eq!(preview.focused_thread_id(), Some("t"));
+    }
+
+    #[test]
+    fn v_after_a_search_starts_at_the_match_column() {
+        let mut preview = CodePreview::new("    let foo = bar;\n", "txt");
+        preview.set_focus(true);
+        render_to_buffer(&preview, 40, 4);
+        preview.set_search("bar");
+        assert_eq!(preview.cursor_position(), Some((0, Some(14))));
+        assert!(press(&mut preview, 'v'));
+        assert!(press(&mut preview, 'e'));
+        assert_eq!(preview.visual_selection(), Some(((0, 14), (0, 16))));
     }
 
     #[test]
@@ -3787,8 +3808,7 @@ mod tests {
         preview.set_focus(true);
         render_to_buffer(&preview, 40, 4);
         preview.set_search("foo");
-        assert!(!preview.has_mode_to_escape());
-        assert!(preview.handle_event(&key(ratatui::crossterm::event::KeyCode::Enter)));
+        // Landing on a match turns the column cursor on.
         assert!(preview.has_mode_to_escape());
         assert!(preview.handle_event(&key(ratatui::crossterm::event::KeyCode::Esc)));
         assert!(!preview.has_mode_to_escape());

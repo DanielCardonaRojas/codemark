@@ -147,7 +147,11 @@ impl BrowserLayout {
                     bindings.push(("Esc", "Clear search"));
                 }
                 if self.right_pane.rail_has_focus() {
-                    bindings.push(("j/k n/N", "Next / previous comment"));
+                    if self.right_pane.search_active() {
+                        bindings.push(("j/k }/{", "Next / previous comment"));
+                    } else {
+                        bindings.push(("j/k n/N }/{", "Next / previous comment"));
+                    }
                     bindings.push(("r", "Reply to comment"));
                     bindings.push(("E", "Edit your comment"));
                     bindings.push(("d", "Delete comment thread"));

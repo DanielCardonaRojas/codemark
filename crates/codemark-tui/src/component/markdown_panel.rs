@@ -284,8 +284,12 @@ impl MarkdownPanel {
             return true;
         };
         self.search_anchor = Some((found.line, found.start));
-        let width = self.last_area.get().width as usize;
-        let row = self.row_of_line(found.line) + found.start.checked_div(width).unwrap_or(0);
+        let width = self.last_area.get().width;
+        let within = match self.cached_text.borrow().lines.get(found.line) {
+            Some(line) if width > 0 => match_row_within(line, found, width),
+            _ => 0,
+        };
+        let row = self.row_of_line(found.line) + within;
         let height = self.last_area.get().height as usize;
         let top = self.scroll_offset as usize;
         if height > 0 && (row < top || row >= top + height) {
@@ -297,17 +301,15 @@ impl MarkdownPanel {
     }
 
     /// Wrapped rows each parsed line takes at the current width (1 before
-    /// the first render). The same measure as [`Self::line_count`].
+    /// the first render), wrapped the way the rendered paragraph wraps it.
     fn wrapped_rows(&self) -> Vec<usize> {
-        let width = self.last_area.get().width as usize;
+        self.refresh_cache();
+        let width = self.last_area.get().width;
         self.cached_text
             .borrow()
             .lines
             .iter()
-            .map(|l| {
-                let chars: usize = l.spans.iter().map(|s| s.content.chars().count()).sum();
-                if width == 0 || chars == 0 { 1 } else { chars.div_ceil(width) }
-            })
+            .map(|l| if width == 0 { 1 } else { wrapped_line_rows(l, width) })
             .collect()
     }
 
@@ -328,24 +330,35 @@ impl MarkdownPanel {
         0
     }
 
-    /// Get the rendered line count, accounting for line wrapping.
-    /// Uses the known viewport width to compute per-line wrap counts.
+    /// Get the rendered line count, accounting for line wrapping the way
+    /// the rendered paragraph wraps (see [`wrapped_line_rows`]).
     fn line_count(&self) -> usize {
-        self.refresh_cache();
-        let width = self.last_area.get().width as usize;
-        if width == 0 {
+        if self.last_area.get().width == 0 {
+            self.refresh_cache();
             return self.cached_text.borrow().lines.len();
         }
-        self.cached_text
-            .borrow()
-            .lines
-            .iter()
-            .map(|l| {
-                let char_count: usize = l.spans.iter().map(|s| s.content.chars().count()).sum();
-                if char_count == 0 { 1 } else { char_count.div_ceil(width) }
-            })
-            .sum()
+        self.wrapped_rows().iter().sum()
     }
+}
+
+/// Rows `line` takes in a paragraph `width` cells wide. Ratatui's own
+/// wrapping (word boundaries, display widths), so search positions agree
+/// with what is drawn. Lines wrap independently, so one line measures alone.
+fn wrapped_line_rows(line: &Line<'static>, width: u16) -> usize {
+    Paragraph::new(line.clone()).wrap(Wrap { trim: false }).line_count(width).max(1)
+}
+
+/// Which of `line`'s wrapped rows `found` starts on. Word wrapping has no
+/// closed form, so the line is drawn alone with the match marked and the
+/// mark looked up.
+fn match_row_within(line: &Line<'static>, found: search::SearchMatch, width: u16) -> usize {
+    const MARK: ratatui::style::Color = crate::theme::SEARCH_CURRENT_BG;
+    let rows = wrapped_line_rows(line, width);
+    let marked = search::highlight_line(line, &[(found.start, found.end, MARK)]);
+    let area = Rect::new(0, 0, width, u16::try_from(rows).unwrap_or(u16::MAX));
+    let mut buf = Buffer::empty(area);
+    Paragraph::new(marked).wrap(Wrap { trim: false }).render(area, &mut buf);
+    (0..area.height).find(|&y| (0..width).any(|x| buf[(x, y)].bg == MARK)).map_or(0, usize::from)
 }
 
 /// The text of `line`, as the search sees it.
@@ -1433,6 +1446,21 @@ mod tests {
         assert!(panel.set_search(""));
         assert!(press(&mut panel, KeyCode::Char('n')));
         assert_eq!(panel.focused_link(), Some(1));
+    }
+
+    #[test]
+    fn search_finds_the_row_word_wrapping_puts_a_match_on() {
+        // 10 columns: by char count `needle` (col 12) would sit on row 1,
+        // but word wrapping puts `bbbbbbb needle` on rows 1 and 2.
+        let mut panel = link_panel(&format!("{}\n\naaa bbbbbbb needle", "x\n\n".repeat(30)));
+        panel.last_area.set(Rect::new(0, 0, 10, 4));
+        panel.set_search("needle");
+        let area = Rect::new(0, 0, 10, 4);
+        let mut buf = Buffer::empty(area);
+        panel.render(area, &mut buf);
+        let shown =
+            (0..4).any(|y| (0..10).any(|x| buf[(x, y)].bg == crate::theme::SEARCH_CURRENT_BG));
+        assert!(shown, "the current match is on screen");
     }
 
     #[test]
