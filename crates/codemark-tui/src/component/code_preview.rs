@@ -755,7 +755,12 @@ impl CodePreview {
         let (from, to) = (on_screen(found.0), on_screen(found.1));
         let covers_match = x < to && from < x + width;
         if x + width <= right && !covers_match {
-            buf.set_string(x, code_area.y + screen_row, counter, super::search::counter_style());
+            crate::selection::draw_virtual_text(
+                buf,
+                (x, code_area.y + screen_row),
+                counter,
+                super::search::counter_style(),
+            );
         }
     }
 

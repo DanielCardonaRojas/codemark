@@ -387,7 +387,7 @@ fn render_counter_after_current_match(area: Rect, buf: &mut Buffer, counter: &st
     let x = (text_end + 1).min(right.saturating_sub(width)).max(area.left());
     let covers_match = (x..x + width).any(|cx| is_current(cx, y));
     if x + width <= right && !covers_match {
-        buf.set_string(x, y, counter, search::counter_style());
+        crate::selection::draw_virtual_text(buf, (x, y), counter, search::counter_style());
     }
 }
 

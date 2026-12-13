@@ -41,9 +41,47 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Forget the previous frame's content regions. Call before drawing a frame.
+thread_local! {
+    /// Cells the frame being drawn covered with virtual text (see
+    /// [`draw_virtual_text`]), with the symbols drawn there before it.
+    static VIRTUAL_TEXT: std::cell::RefCell<std::collections::HashMap<(u16, u16), String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Forget the previous frame's content regions and virtual text. Call
+/// before drawing a frame.
 pub fn begin_frame() {
     CONTENT_REGIONS.with(|r| r.borrow_mut().clear());
+    VIRTUAL_TEXT.with(|v| v.borrow_mut().clear());
+}
+
+/// Draw `text` at `(x, y)` as virtual text: annotation shown over the
+/// content (a search count) that a drag doesn't copy — it copies the
+/// symbols the text covered instead. Call from `render`.
+pub fn draw_virtual_text(
+    buf: &mut Buffer,
+    (x, y): (u16, u16),
+    text: &str,
+    style: ratatui::style::Style,
+) {
+    VIRTUAL_TEXT.with(|v| {
+        let mut covered = v.borrow_mut();
+        for cx in x..x.saturating_add(text.width() as u16) {
+            if let Some(cell) = buf.cell((cx, y)) {
+                // Drawn twice in a frame: keep what was under the first.
+                covered.entry((cx, y)).or_insert_with(|| cell.symbol().to_string());
+            }
+        }
+    });
+    buf.set_string(x, y, text, style);
+}
+
+/// The symbol a drag copies at `(x, y)`: what is drawn there, or what was
+/// before virtual text covered it.
+fn copied_symbol(buf: &Buffer, x: u16, y: u16) -> String {
+    VIRTUAL_TEXT
+        .with(|v| v.borrow().get(&(x, y)).cloned())
+        .unwrap_or_else(|| symbol_at(buf, x, y).to_string())
 }
 
 /// Mark `content` as the selectable part of `pane` (the area inside the
@@ -421,17 +459,17 @@ pub fn extract_text(buf: &Buffer, sel: &Selection) -> String {
         // Starting inside a wide glyph (on a cell it covers): include it.
         let left = (1..=2u16)
             .filter(|&back| left >= sel.bounds.left() + back)
-            .find(|&back| symbol_at(buf, left - back, y).width() > usize::from(back))
+            .find(|&back| copied_symbol(buf, left - back, y).width() > usize::from(back))
             .map_or(left, |back| left - back);
         let scrollbar_column = sel.bounds.right().saturating_sub(1);
         let mut row = String::new();
         let mut x = left;
         while x <= right {
-            let symbol = symbol_at(buf, x, y);
+            let symbol = copied_symbol(buf, x, y);
             // The scrollbar thumb sits in the last column; elsewhere the same
             // glyph is content.
             let is_thumb = x == scrollbar_column && symbol == crate::component::SCROLLBAR_THUMB;
-            row.push_str(if is_thumb { " " } else { symbol });
+            row.push_str(if is_thumb { " " } else { &symbol });
             // A wide glyph covers the cells after it; ratatui leaves them blank.
             x += symbol.width().max(1) as u16;
         }
@@ -793,6 +831,18 @@ mod tests {
         let up = mouse(MouseEventKind::Up(MouseButton::Left), 20, 4);
         assert_eq!(selector.handle(&up, &buf), MouseOutcome::Copy("  x();\n  y();\n}".into()));
         begin_frame();
+    }
+
+    #[test]
+    fn virtual_text_is_not_copied_but_what_it_covers_is() {
+        let mut buf = frame();
+        begin_frame();
+        // Over the end of `alpha` and the blank after it.
+        draw_virtual_text(&mut buf, (4, 1), "[1/2]", ratatui::style::Style::default());
+        assert_eq!(symbol_at(&buf, 4, 1), "[");
+        assert_eq!(extract_text(&buf, &sel((1, 1), (10, 1), &buf)), "alpha");
+        begin_frame();
+        assert_eq!(extract_text(&buf, &sel((1, 1), (10, 1), &buf)), "a[1/2]");
     }
 
     #[test]
