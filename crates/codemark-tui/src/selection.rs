@@ -107,6 +107,11 @@ pub fn register_region(pane: Rect, content: Option<Rect>) {
 pub fn clear_popup(area: Rect, buf: &mut Buffer) {
     ratatui::widgets::Widget::render(ratatui::widgets::Clear, area, buf);
     register_region(area, None);
+    // Virtual text beneath is gone from view: a drag over the popup copies
+    // the popup, not what the virtual text once covered.
+    VIRTUAL_TEXT.with(|v| {
+        v.borrow_mut().retain(|&(x, y), _| !area.contains(Position::new(x, y)));
+    });
 }
 
 fn content_regions() -> Vec<ContentRegion> {
@@ -843,6 +848,18 @@ mod tests {
         assert_eq!(extract_text(&buf, &sel((1, 1), (10, 1), &buf)), "alpha");
         begin_frame();
         assert_eq!(extract_text(&buf, &sel((1, 1), (10, 1), &buf)), "a[1/2]");
+    }
+
+    #[test]
+    fn a_popup_over_virtual_text_copies_the_popup() {
+        let mut buf = frame();
+        begin_frame();
+        draw_virtual_text(&mut buf, (4, 1), "[1/2]", ratatui::style::Style::default());
+        let popup = Rect::new(2, 1, 8, 1);
+        clear_popup(popup, &mut buf);
+        buf.set_string(3, 1, "popup", ratatui::style::Style::default());
+        assert_eq!(extract_text(&buf, &sel((2, 1), (9, 1), &buf)), "popup");
+        begin_frame();
     }
 
     #[test]
