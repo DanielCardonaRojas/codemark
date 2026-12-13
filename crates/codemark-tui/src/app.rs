@@ -218,6 +218,7 @@ impl App {
             &bindings,
             None,
             state.get_string("search_query"),
+            "Filter: ",
         );
     }
 

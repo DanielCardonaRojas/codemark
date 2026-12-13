@@ -1974,6 +1974,43 @@ impl RightPane {
         Some(preview.picked_thread_has_replies())
     }
 
+    /// Route the `/` query to the preview that has focus — the overview, the
+    /// active steps tab (also while the comment list beside the code has
+    /// focus) or the active details tab — and clear every other preview's
+    /// search, so `n` / `N` only change meaning where the query is shown.
+    pub fn apply_search(&mut self, query: &str) {
+        let overview = self.overview_active;
+        let details = !overview && self.focused == RightPaneFocus::Details;
+        let steps = !overview && !details;
+        self.overview.set_search(if overview { query } else { "" });
+        let active = self.steps.tabs.selected_index();
+        for (i, panel) in self.steps.panels.iter_mut().enumerate() {
+            panel.set_search(if steps && i == active { query } else { "" });
+        }
+        let active = self.details.tabs.selected_index();
+        for (i, panel) in self.details.panels.iter_mut().enumerate() {
+            panel.set_search(if details && i == active { query } else { "" });
+        }
+    }
+
+    /// Whether the preview with focus has an active `/` search, so `n` / `N`
+    /// cycle its matches (see [`Self::apply_search`]).
+    pub fn search_active(&self) -> bool {
+        if self.overview_active {
+            return self.overview.search_active();
+        }
+        let panel = if self.focused == RightPaneFocus::Details {
+            self.details.panels.get(self.details.tabs.selected_index())
+        } else {
+            self.steps.panels.get(self.steps.tabs.selected_index())
+        };
+        match panel {
+            Some(crate::browser::TabContent::Preview(p)) => p.search_active(),
+            Some(crate::browser::TabContent::Markdown(p)) => p.search_active(),
+            _ => false,
+        }
+    }
+
     /// Whether the side panel's comment list has focus: keys pick threads
     /// there, and `r` / `d` act on the picked one.
     pub fn rail_has_focus(&self) -> bool {

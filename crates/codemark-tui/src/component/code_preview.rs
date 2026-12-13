@@ -22,6 +22,7 @@ use super::inline_comments::{
     BUBBLE_CHROME, BubbleLine, BubbleStyle, DisplayRow, InlineThread, LooseThread, RowLayout,
     bubble_lines, build_layout, folded_bubble_lines, render_bubble_line, stack_rail,
 };
+use super::search::{Jump, Search, SearchMatch};
 use crate::event::Event;
 
 /// Load the syntax set from embedded syntect-assets data.
@@ -150,6 +151,9 @@ pub struct CodePreview {
     /// Inline comment threads and their display-row layout. Boxed so the
     /// preview (a [`TabContent`](crate::browser) variant) stays small.
     inline: Box<InlineState>,
+    /// The `/` search over the code. A `RefCell` so render can recompute the
+    /// matches lazily after the code changed under an unchanged query.
+    search: RefCell<Search>,
 }
 
 /// Inline comment state for a [`CodePreview`].
@@ -221,6 +225,7 @@ impl CodePreview {
             file_header: None,
             theme: default_theme(),
             inline: Box::default(),
+            search: RefCell::default(),
         };
         preview.refresh_cache();
         preview
@@ -633,6 +638,112 @@ impl CodePreview {
         }
     }
 
+    /// Recompute the search's matches if the code changed since they were
+    /// found. Keyed on the layout generation, which every code change bumps.
+    fn refresh_search(&self) {
+        let key = self.inline.layout_gen.get();
+        self.search.borrow_mut().refresh(key, || self.code.lines());
+    }
+
+    /// Set the `/` search query (empty clears it). A new query moves the
+    /// cursor to its first match at or after the cursor, so the code follows
+    /// along as the query is typed. Returns whether the query changed.
+    pub fn set_search(&mut self, query: &str) -> bool {
+        if !self.search.get_mut().set_query(query) {
+            return false;
+        }
+        tracing::debug!(target: "codemark::ui", query, "code preview search");
+        if !query.is_empty() {
+            self.search_jump(Jump::AtOrAfter);
+        }
+        true
+    }
+
+    /// Whether a `/` search is active, so `n` / `N` cycle its matches.
+    pub fn search_active(&self) -> bool {
+        self.search.borrow().is_active()
+    }
+
+    /// Index of the match the search last landed on.
+    #[cfg(test)]
+    fn search_current(&self) -> Option<usize> {
+        self.refresh_search();
+        self.search.borrow().current()
+    }
+
+    /// Move the cursor to the search match `jump` picks relative to it.
+    /// Handled (returns true) even without matches, so `n` doesn't fall
+    /// through to comment navigation while a search is active.
+    fn search_jump(&mut self, jump: Jump) -> bool {
+        self.refresh_search();
+        let (from, jump) = match self.selected_line {
+            Some(line) => ((line, self.cursor_col), jump),
+            // No cursor yet: search from the top, a match there included.
+            None if jump == Jump::Prev => ((0, 0), jump),
+            None => ((0, 0), Jump::AtOrAfter),
+        };
+        let Some(found) = self.search.get_mut().jump(from, jump) else {
+            return true;
+        };
+        self.inline.cursor_on = None;
+        self.selected_line = Some(found.line);
+        self.cursor_col = found.start;
+        self.clamp_cursor_col();
+        self.user_moved = true;
+        self.scroll_to_cursor();
+        self.reveal_match(found);
+        true
+    }
+
+    /// Scroll sideways just enough to show `found`, when no column cursor
+    /// drives the horizontal scroll (it follows the cursor itself).
+    fn reveal_match(&self, found: SearchMatch) {
+        let width = self.content_width();
+        if width == 0 || self.column_cursor_line().is_some() {
+            return;
+        }
+        let text = self.code.lines().nth(found.line).unwrap_or("");
+        let (from, to) = (cells_before(text, found.start), cells_before(text, found.end));
+        let scroll = self.h_scroll.get();
+        if from < scroll {
+            self.h_scroll.set(from);
+        } else if to > scroll + width {
+            self.h_scroll.set(to.saturating_sub(width).min(from));
+        }
+    }
+
+    /// Visible search matches as `(display row, from cell, to cell, current)`.
+    fn visible_search_cells(
+        &self,
+        layout: &RowLayout,
+        offset: usize,
+        height: usize,
+    ) -> Vec<(usize, usize, usize, bool)> {
+        self.refresh_search();
+        let search = self.search.borrow();
+        let current = search.current();
+        let mut texts: HashMap<usize, &str> = HashMap::new();
+        let mut cells = Vec::new();
+        for (i, m) in search.matches().iter().enumerate() {
+            let row = layout.row_of(m.line);
+            if row < offset {
+                continue;
+            }
+            if row >= offset + height {
+                break;
+            }
+            let text =
+                *texts.entry(m.line).or_insert_with(|| self.code.lines().nth(m.line).unwrap_or(""));
+            cells.push((
+                row,
+                cells_before(text, m.start),
+                cells_before(text, m.end),
+                current == Some(i),
+            ));
+        }
+        cells
+    }
+
     /// The code currently displayed.
     pub fn code(&self) -> &str {
         &self.code
@@ -687,8 +798,21 @@ impl CodePreview {
                     }
                     ratatui::crossterm::event::KeyCode::Char('z') => self.toggle_fold(),
                     ratatui::crossterm::event::KeyCode::Char('Z') => self.toggle_fold_all(),
-                    ratatui::crossterm::event::KeyCode::Char('n') => self.jump_to_thread(true),
-                    ratatui::crossterm::event::KeyCode::Char('N') => self.jump_to_thread(false),
+                    // `n` / `N` cycle search matches while a `/` search is
+                    // active and comment threads otherwise; `}` / `{` always
+                    // reach the threads.
+                    ratatui::crossterm::event::KeyCode::Char('n') if self.search_active() => {
+                        self.search_jump(Jump::Next)
+                    }
+                    ratatui::crossterm::event::KeyCode::Char('N') if self.search_active() => {
+                        self.search_jump(Jump::Prev)
+                    }
+                    ratatui::crossterm::event::KeyCode::Char('n' | '}') => {
+                        self.jump_to_thread(true)
+                    }
+                    ratatui::crossterm::event::KeyCode::Char('N' | '{') => {
+                        self.jump_to_thread(false)
+                    }
                     ratatui::crossterm::event::KeyCode::Enter => {
                         self.selection_mode = !self.selection_mode;
                         if !self.selection_mode {
@@ -768,6 +892,12 @@ impl CodePreview {
     }
 
     /// Leave visual mode, keeping the column cursor where it is.
+    /// Whether Esc has a mode to leave here (visual selection or the column
+    /// cursor), which it does before clearing a `/` search.
+    pub fn has_mode_to_escape(&self) -> bool {
+        self.visual_anchor.is_some() || self.selection_mode
+    }
+
     pub fn exit_visual(&mut self) {
         self.visual_anchor = None;
     }
@@ -1806,6 +1936,7 @@ impl Component for CodePreview {
         // cursor moves off the thread.
         let picked_beside = self.inline.beside.get() && cursor_thread.is_some();
         let selected_row = cursor_row.filter(|_| !picked_beside);
+        let search_cells = self.visible_search_cells(&layout, offset, height);
         drop(layout);
         drop(cached); // Drop cached before rendering
 
@@ -1855,6 +1986,15 @@ impl Component for CodePreview {
             }
         };
         paint_cells(buf, &node_rows, crate::theme::COMMENT_ANCHOR_BG);
+        // Search matches over the node; the current one brighter.
+        for (row, from, to, current) in search_cells {
+            let color = if current {
+                crate::theme::SEARCH_CURRENT_BG
+            } else {
+                crate::theme::SEARCH_MATCH_BG
+            };
+            paint_cells(buf, &[(row, from, to)], color);
+        }
         // The visual selection sits over the node so its extent stays visible.
         paint_cells(buf, &visual_rows, crate::theme::VISUAL_BG);
 
@@ -3547,5 +3687,111 @@ mod tests {
         preview.invalidate_rail();
         let buf = render_to_buffer(&preview, 30, 8);
         assert!((0..8).any(|y| buf[(29, y)].symbol() == super::super::SCROLLBAR_THUMB));
+    }
+
+    /// The display column of `needle` on row `y`, in terminal cells.
+    fn col_of(buf: &Buffer, y: u16, needle: &str) -> u16 {
+        let text = row_text(buf, y);
+        let byte = text.find(needle).expect("needle on the row");
+        text[..byte].chars().count() as u16
+    }
+
+    #[test]
+    fn search_moves_the_cursor_and_n_cycles_matches_with_wraparound() {
+        let mut preview = CodePreview::new("foo\nbar foo\nbaz\nFOO\n", "txt");
+        preview.set_focus(true);
+        render_to_buffer(&preview, 40, 8);
+        // Typing lands on the first match at or after the cursor.
+        assert!(preview.set_search("foo"));
+        assert_eq!(preview.cursor_position(), Some((0, None)));
+        assert_eq!(preview.search_current(), Some(0));
+        assert!(press(&mut preview, 'n'));
+        assert_eq!((preview.selected_line, preview.cursor_col), (Some(1), 4));
+        // Smartcase: a lowercase query matches `FOO` too.
+        assert!(press(&mut preview, 'n'));
+        assert_eq!((preview.selected_line, preview.cursor_col), (Some(3), 0));
+        assert!(press(&mut preview, 'n'));
+        assert_eq!((preview.selected_line, preview.cursor_col), (Some(0), 0));
+        assert!(press(&mut preview, 'N'));
+        assert_eq!((preview.selected_line, preview.cursor_col), (Some(3), 0));
+        assert_eq!(preview.search_current(), Some(2));
+        // Clearing the search gives `n` back to comment navigation.
+        assert!(preview.set_search(""));
+        assert!(!preview.search_active());
+        assert_eq!(preview.search_current(), None);
+    }
+
+    #[test]
+    fn n_cycles_matches_during_a_search_and_braces_always_reach_comments() {
+        let mut preview = CodePreview::new(numbered_code(6), "txt");
+        preview.set_focus(true);
+        preview.set_threads(vec![thread("t", 4, 4, &["hi"])]);
+        render_to_buffer(&preview, 40, 12);
+        preview.set_search("line1");
+        assert!(press(&mut preview, 'n'));
+        // One match: `n` stays on it rather than jumping to the comment.
+        assert_eq!(preview.selected_line, Some(1));
+        assert_eq!(preview.focused_thread_id(), None);
+        assert!(press(&mut preview, '}'));
+        assert_eq!(preview.focused_thread_id(), Some("t"));
+        // Without a search, `n` is comment navigation again.
+        preview.set_search("");
+        assert!(press(&mut preview, '{'));
+        assert!(press(&mut preview, 'n'));
+        assert_eq!(preview.focused_thread_id(), Some("t"));
+    }
+
+    #[test]
+    fn a_search_without_matches_still_owns_n() {
+        let mut preview = CodePreview::new(numbered_code(4), "txt");
+        preview.set_focus(true);
+        preview.set_threads(vec![thread("t", 2, 2, &["hi"])]);
+        render_to_buffer(&preview, 40, 10);
+        preview.set_search("nope");
+        assert!(press(&mut preview, 'n'));
+        assert_eq!(preview.focused_thread_id(), None);
+        assert_eq!(preview.search_current(), None);
+    }
+
+    #[test]
+    fn matches_are_painted_and_the_current_one_brighter() {
+        let mut preview = CodePreview::new("ab foo\nfoo cd\n", "txt");
+        preview.set_focus(true);
+        render_to_buffer(&preview, 40, 6);
+        preview.set_search("foo");
+        let buf = render_to_buffer(&preview, 40, 6);
+        let first = col_of(&buf, 0, "foo");
+        let second = col_of(&buf, 1, "foo");
+        let bg = |x: u16, y: u16| buf[(x, y)].style().bg;
+        assert_eq!(bg(first, 0), Some(crate::theme::SEARCH_CURRENT_BG));
+        assert_eq!(bg(first + 2, 0), Some(crate::theme::SEARCH_CURRENT_BG));
+        assert_eq!(bg(second, 1), Some(crate::theme::SEARCH_MATCH_BG));
+        assert_ne!(bg(first - 1, 0), Some(crate::theme::SEARCH_MATCH_BG));
+    }
+
+    #[test]
+    fn search_follows_new_code_under_the_same_query() {
+        let mut preview = CodePreview::new("foo\n", "txt");
+        preview.set_focus(true);
+        preview.set_search("foo");
+        assert_eq!(preview.search_current(), Some(0));
+        preview.set_code("x\nfoo foo\n".into());
+        assert_eq!(preview.search_current(), None);
+        assert!(press(&mut preview, 'n'));
+        assert_eq!(preview.search_current(), Some(0));
+    }
+
+    #[test]
+    fn esc_leaves_the_column_cursor_before_the_search_is_cleared() {
+        let mut preview = CodePreview::new("foo\n", "txt");
+        preview.set_focus(true);
+        render_to_buffer(&preview, 40, 4);
+        preview.set_search("foo");
+        assert!(!preview.has_mode_to_escape());
+        assert!(preview.handle_event(&key(ratatui::crossterm::event::KeyCode::Enter)));
+        assert!(preview.has_mode_to_escape());
+        assert!(preview.handle_event(&key(ratatui::crossterm::event::KeyCode::Esc)));
+        assert!(!preview.has_mode_to_escape());
+        assert!(preview.search_active(), "Esc in the preview leaves the search to the app");
     }
 }

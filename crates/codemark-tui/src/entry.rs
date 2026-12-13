@@ -281,6 +281,8 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
                 layout.render(chunks[0], f.buffer_mut())
             });
 
+            // `/` on the right pane searches its preview, vim-style.
+            let searching_preview = state.get_string("filter_target") == Some("main");
             ui::render_status_bar(
                 chunks[1],
                 f.buffer_mut(),
@@ -288,6 +290,7 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
                 &layout.get_status_bindings(),
                 Some(layout.get_status_metadata()),
                 state.get_string("filter_buffer"),
+                if searching_preview { "/" } else { "Filter: " },
             );
 
             if show_keys {
@@ -511,7 +514,13 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
                                         };
                                         state.set_string("filter_target", filter_target);
                                     }
-                                    event::KeyCode::Esc if !dialog_active => {
+                                    // A code preview in visual or cursor mode
+                                    // leaves that mode first (the layout
+                                    // handles it); the next Esc clears the
+                                    // search.
+                                    event::KeyCode::Esc
+                                        if !dialog_active && !layout.preview_wants_esc() =>
+                                    {
                                         if notification.is_some() {
                                             notification = None;
                                             handled = true;

@@ -7,6 +7,7 @@ pub mod code_preview;
 pub mod inline_comments;
 pub mod markdown_panel;
 pub mod panel;
+pub mod search;
 
 // Re-export types for convenience
 pub use code_preview::CodePreview;

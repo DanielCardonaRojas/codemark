@@ -568,6 +568,20 @@ impl TabContent {
         }
     }
 
+    /// Set the `/` search query of a preview (empty clears it). Lists are
+    /// narrowed by their filter instead, so this ignores them.
+    pub fn set_search(&mut self, query: &str) {
+        match self {
+            TabContent::List(_) => {}
+            TabContent::Preview(p) => {
+                p.set_search(query);
+            }
+            TabContent::Markdown(p) => {
+                p.set_search(query);
+            }
+        }
+    }
+
     /// Check for selection changes (for live preview).
     pub fn take_selection_change(&mut self) -> Option<String> {
         match self {

@@ -52,6 +52,15 @@ pub const COMMENT_ANCHOR_BG: Color = Color::Rgb(45, 78, 128);
 /// comment will be anchored to.
 pub const VISUAL_BG: Color = Color::Rgb(92, 72, 132);
 
+/// Background of every `/` search match in a preview. A muted amber, so
+/// matches stand out from the blue/purple selection tones without fighting
+/// the syntax colours.
+pub const SEARCH_MATCH_BG: Color = Color::Rgb(94, 80, 40);
+
+/// Background of the current search match (the one `n` / `N` last landed
+/// on): a brighter amber than [`SEARCH_MATCH_BG`].
+pub const SEARCH_CURRENT_BG: Color = Color::Rgb(160, 120, 30);
+
 /// Popular `.tmTheme` files not shipped by `syntect-assets`, embedded at compile
 /// time. Each entry is `(name, bytes)`, where `name` is the key users reference
 /// in config and `bytes` is the raw `.tmTheme` plist.

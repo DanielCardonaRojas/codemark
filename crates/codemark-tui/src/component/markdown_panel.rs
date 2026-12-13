@@ -1,6 +1,7 @@
 //! A component for rendering simple Markdown-like text for bookmark info.
 
 use crate::component::Component;
+use crate::component::search::{self, Jump, Search};
 use crate::event::Event;
 use pulldown_cmark::{Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::{
@@ -60,6 +61,12 @@ pub struct MarkdownPanel {
     /// `Clone`/`Debug`) defaulting to the system browser; tests swap in a probe
     /// to capture the dispatched URL without launching anything.
     open_link: fn(&str),
+    /// The `/` search over the rendered text. A `RefCell` so render can
+    /// recompute the matches lazily after the content changed.
+    search: std::cell::RefCell<Search>,
+    /// Where the last search jump landed, `(line, char column)`: the next
+    /// `n` / `N` (or a longer query) searches from there.
+    search_anchor: Option<(usize, usize)>,
 }
 
 impl Default for MarkdownPanel {
@@ -74,6 +81,8 @@ impl Default for MarkdownPanel {
             links: std::cell::RefCell::default(),
             focused_link_index: None,
             open_link: open_in_browser,
+            search: std::cell::RefCell::default(),
+            search_anchor: None,
         }
     }
 }
@@ -222,6 +231,103 @@ impl MarkdownPanel {
         }
     }
 
+    /// Recompute the search's matches if the content changed since they were
+    /// found. Searches the rendered text (no markup), line by line.
+    fn refresh_search(&self) {
+        self.refresh_cache();
+        let text = self.cached_text.borrow();
+        self.search
+            .borrow_mut()
+            .refresh(self.cached_content_hash.get(), || text.lines.iter().map(line_plain_text));
+    }
+
+    /// Set the `/` search query (empty clears it). A new query scrolls to its
+    /// first match from the last match (or the top of the view). Returns
+    /// whether the query changed.
+    pub fn set_search(&mut self, query: &str) -> bool {
+        if !self.search.get_mut().set_query(query) {
+            return false;
+        }
+        tracing::debug!(target: "codemark::ui", query, "markdown search");
+        if query.is_empty() {
+            self.search_anchor = None;
+        } else {
+            self.search_jump(Jump::AtOrAfter);
+        }
+        true
+    }
+
+    /// Whether a `/` search is active, so `n` / `N` cycle its matches.
+    pub fn search_active(&self) -> bool {
+        self.search.borrow().is_active()
+    }
+
+    /// Index of the match the search last landed on.
+    #[cfg(test)]
+    pub(crate) fn search_current(&self) -> Option<usize> {
+        self.refresh_search();
+        self.search.borrow().current()
+    }
+
+    /// Scroll to the search match `jump` picks. Handled (returns true) even
+    /// without matches, so `n` doesn't fall through to link navigation.
+    fn search_jump(&mut self, jump: Jump) -> bool {
+        self.refresh_search();
+        let from = self
+            .search_anchor
+            .unwrap_or_else(|| (self.line_at_row(self.scroll_offset as usize), 0));
+        // Without an anchor the view's top line is where searching starts,
+        // so a match on it counts.
+        let jump =
+            if self.search_anchor.is_none() && jump == Jump::Next { Jump::AtOrAfter } else { jump };
+        let Some(found) = self.search.get_mut().jump(from, jump) else {
+            return true;
+        };
+        self.search_anchor = Some((found.line, found.start));
+        let width = self.last_area.get().width as usize;
+        let row = self.row_of_line(found.line) + found.start.checked_div(width).unwrap_or(0);
+        let height = self.last_area.get().height as usize;
+        let top = self.scroll_offset as usize;
+        if height > 0 && (row < top || row >= top + height) {
+            // Land the match a third of the way down, keeping context above.
+            let max = self.line_count().saturating_sub(height);
+            self.scroll_offset = row.saturating_sub(height / 3).min(max) as u16;
+        }
+        true
+    }
+
+    /// Wrapped rows each parsed line takes at the current width (1 before
+    /// the first render). The same measure as [`Self::line_count`].
+    fn wrapped_rows(&self) -> Vec<usize> {
+        let width = self.last_area.get().width as usize;
+        self.cached_text
+            .borrow()
+            .lines
+            .iter()
+            .map(|l| {
+                let chars: usize = l.spans.iter().map(|s| s.content.chars().count()).sum();
+                if width == 0 || chars == 0 { 1 } else { chars.div_ceil(width) }
+            })
+            .collect()
+    }
+
+    /// First wrapped row of parsed line `line`.
+    fn row_of_line(&self, line: usize) -> usize {
+        self.wrapped_rows().iter().take(line).sum()
+    }
+
+    /// Parsed line shown on wrapped row `row`.
+    fn line_at_row(&self, row: usize) -> usize {
+        let mut seen = 0;
+        for (line, rows) in self.wrapped_rows().into_iter().enumerate() {
+            seen += rows;
+            if seen > row {
+                return line;
+            }
+        }
+        0
+    }
+
     /// Get the rendered line count, accounting for line wrapping.
     /// Uses the known viewport width to compute per-line wrap counts.
     fn line_count(&self) -> usize {
@@ -240,6 +346,11 @@ impl MarkdownPanel {
             })
             .sum()
     }
+}
+
+/// The text of `line`, as the search sees it.
+fn line_plain_text(line: &Line<'_>) -> String {
+    line.spans.iter().map(|s| s.content.as_ref()).collect()
 }
 
 /// Visual prefix prepended to every line inside a blockquote.
@@ -673,6 +784,26 @@ impl Component for MarkdownPanel {
                 span.style = span.style.add_modifier(Modifier::REVERSED);
             }
         }
+        // Paint search matches over the text, the current one brighter.
+        self.refresh_search();
+        {
+            let search = self.search.borrow();
+            let mut by_line: std::collections::BTreeMap<usize, Vec<(usize, usize, _)>> =
+                std::collections::BTreeMap::new();
+            for (i, m) in search.matches().iter().enumerate() {
+                let color = if search.current() == Some(i) {
+                    crate::theme::SEARCH_CURRENT_BG
+                } else {
+                    crate::theme::SEARCH_MATCH_BG
+                };
+                by_line.entry(m.line).or_default().push((m.start, m.end, color));
+            }
+            for (line, ranges) in by_line {
+                if let Some(l) = text.lines.get_mut(line) {
+                    *l = search::highlight_line(l, &ranges);
+                }
+            }
+        }
         let paragraph =
             Paragraph::new(text).wrap(Wrap { trim: false }).scroll((self.scroll_offset, 0));
 
@@ -726,8 +857,16 @@ impl Component for MarkdownPanel {
                     // pane is focused. `Tab` (focus cycling) and `[`/`]` (tab
                     // switching in `TabbedPanel`) are both claimed upstream, so
                     // neither can drive link navigation here.
-                    ratatui::crossterm::event::KeyCode::Char('n') => self.focus_link(1),
-                    ratatui::crossterm::event::KeyCode::Char('N') => self.focus_link(-1),
+                    // While a `/` search is active `n` / `N` cycle its
+                    // matches; `}` / `{` always move between links.
+                    ratatui::crossterm::event::KeyCode::Char('n') if self.search_active() => {
+                        self.search_jump(Jump::Next)
+                    }
+                    ratatui::crossterm::event::KeyCode::Char('N') if self.search_active() => {
+                        self.search_jump(Jump::Prev)
+                    }
+                    ratatui::crossterm::event::KeyCode::Char('n' | '}') => self.focus_link(1),
+                    ratatui::crossterm::event::KeyCode::Char('N' | '{') => self.focus_link(-1),
                     // Open the focused link in the system browser.
                     ratatui::crossterm::event::KeyCode::Enter => self.open_focused_link(),
                     _ => false,
@@ -1266,5 +1405,44 @@ mod tests {
         assert!(panel.scroll_by(10_000));
         assert_eq!(panel.scroll_offset, max);
         assert!(!panel.scroll_by(1));
+    }
+
+    #[test]
+    fn search_highlights_matches_and_n_cycles_them_while_braces_cycle_links() {
+        let mut panel =
+            link_panel("alpha [beta](https://b.example) alpha [gamma](https://g.example)\n\nalpha");
+        assert!(panel.set_search("alpha"));
+        assert_eq!(panel.search_current(), Some(0));
+        assert!(press(&mut panel, KeyCode::Char('n')));
+        assert_eq!(panel.search_current(), Some(1));
+        assert!(press(&mut panel, KeyCode::Char('N')));
+        assert!(press(&mut panel, KeyCode::Char('N')));
+        assert_eq!(panel.search_current(), Some(2));
+        // `n` doesn't touch links during a search; `}` does.
+        assert_eq!(panel.focused_link(), None);
+        assert!(press(&mut panel, KeyCode::Char('}')));
+        assert_eq!(panel.focused_link(), Some(0));
+
+        let area = Rect::new(0, 0, 40, 6);
+        let mut buf = Buffer::empty(area);
+        panel.render(area, &mut buf);
+        let bgs: Vec<_> = (0..5).map(|x| buf[(x, 0)].style().bg).collect();
+        assert_eq!(bgs, vec![Some(crate::theme::SEARCH_MATCH_BG); 5]);
+
+        // Cleared: `n` cycles links again.
+        assert!(panel.set_search(""));
+        assert!(press(&mut panel, KeyCode::Char('n')));
+        assert_eq!(panel.focused_link(), Some(1));
+    }
+
+    #[test]
+    fn search_scrolls_a_match_below_the_view_into_it() {
+        let body: String = (0..40).map(|i| format!("line {i}\n\n")).collect();
+        let mut panel = link_panel(&body);
+        panel.last_area.set(Rect::new(0, 0, 40, 10));
+        panel.set_search("line 30");
+        let row = panel.row_of_line(panel.search.borrow().matches()[0].line);
+        let top = panel.scroll_offset as usize;
+        assert!(row >= top && row < top + 10, "match row {row} visible from {top}");
     }
 }

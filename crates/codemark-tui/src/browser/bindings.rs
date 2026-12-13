@@ -31,7 +31,7 @@ impl BrowserLayout {
             ("Tab", "Cycle focus"),
             ("Esc", "Back/Cancel"),
             ("s", "Focus search"),
-            ("/", "Filter"),
+            ("/", "Filter list / search preview"),
             ("[", "Previous tab"),
             ("]", "Next tab"),
         ];
@@ -136,7 +136,15 @@ impl BrowserLayout {
                         bindings.push(("z", "Fold comment / line"));
                         bindings.push(("Z", "Fold all comments"));
                     }
-                    bindings.push(("n/N", "Next / previous comment"));
+                    if self.right_pane.search_active() {
+                        bindings.push(("}/{", "Next / previous comment"));
+                    } else {
+                        bindings.push(("n/N }/{", "Next / previous comment"));
+                    }
+                }
+                if self.right_pane.search_active() {
+                    bindings.push(("n/N", "Next / previous search match"));
+                    bindings.push(("Esc", "Clear search"));
                 }
                 if self.right_pane.rail_has_focus() {
                     bindings.push(("j/k n/N", "Next / previous comment"));
@@ -148,7 +156,11 @@ impl BrowserLayout {
                 }
                 // Links only exist in markdown panels, not the code preview.
                 if self.right_pane.link_navigation_available() {
-                    bindings.push(("n/N", "Cycle links"));
+                    if self.right_pane.search_active() {
+                        bindings.push(("}/{", "Cycle links"));
+                    } else {
+                        bindings.push(("n/N }/{", "Cycle links"));
+                    }
                 }
                 if self.arrows_page_steps() {
                     bindings.push(("←/h", "Previous step"));
@@ -333,14 +345,19 @@ impl BrowserLayout {
                 // the side panel's border, not on the bubble.
                 if let Some(has_replies) = self.right_pane.side_thread_picked() {
                     bindings.push(KeyBinding::new("r", "Reply").with_priority(61));
-                    bindings.push(KeyBinding::new("n/N", "Next comment").with_priority(59));
+                    let keys = if self.right_pane.search_active() { "}/{" } else { "n/N" };
+                    bindings.push(KeyBinding::new(keys, "Next comment").with_priority(59));
                     if has_replies {
                         bindings.push(KeyBinding::new("z", "Fold replies").with_priority(58));
                     }
                 }
                 // Links only exist in markdown panels, not the code preview.
                 if self.right_pane.link_navigation_available() {
-                    bindings.push(KeyBinding::new("n/N", "Links").with_priority(40));
+                    let keys = if self.right_pane.search_active() { "}/{" } else { "n/N" };
+                    bindings.push(KeyBinding::new(keys, "Links").with_priority(40));
+                }
+                if self.right_pane.search_active() {
+                    bindings.push(KeyBinding::new("n/N", "Next match").with_priority(64));
                 }
                 bindings.push(KeyBinding::new("H", "Heal").with_priority(HIDDEN_BINDING_PRIORITY));
                 bindings.push(KeyBinding::new("Esc", "Back to Tours").with_priority(72));
@@ -365,7 +382,8 @@ impl BrowserLayout {
         if self.focus != FocusArea::Search {
             bindings.push(KeyBinding::new("s", "Search").with_priority(58));
         }
-        bindings.push(KeyBinding::new("/", "Filter").with_priority(60));
+        let slash = if self.focus == FocusArea::Main { "Find" } else { "Filter" };
+        bindings.push(KeyBinding::new("/", slash).with_priority(60));
         bindings.push(KeyBinding::new("q", "Quit").with_priority(55));
         bindings.push(KeyBinding::new("?", "Help").pinned());
         bindings.push(KeyBinding::new(",", "Settings").pinned());
