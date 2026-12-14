@@ -165,11 +165,12 @@ pub fn render_status_bar(
     bindings: &[KeyBinding],
     right_text: Option<Line>,
     search_query: Option<&str>,
+    prompt: &str,
 ) {
     if mode == AppMode::Search {
         let query = search_query.unwrap_or("");
         let text = Line::from(vec![
-            Span::styled("Filter: ", Style::default().fg(crate::theme::palette().accent).bold()),
+            Span::styled(prompt, Style::default().fg(crate::theme::palette().accent).bold()),
             Span::styled(query, Style::default().fg(crate::theme::palette().emphasis)),
         ]);
         let para = Paragraph::new(text);

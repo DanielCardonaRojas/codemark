@@ -1974,6 +1974,57 @@ impl RightPane {
         Some(preview.picked_thread_has_replies())
     }
 
+    /// Route the `/` query to the preview that has focus — the overview, the
+    /// active steps tab (also while the comment list beside the code has
+    /// focus) or the active details tab — and clear every other preview's
+    /// search, so `n` / `N` only change meaning where the query is shown.
+    pub fn apply_search(&mut self, query: &str) {
+        let overview = self.overview_active;
+        let details = !overview && self.focused == RightPaneFocus::Details;
+        let steps = !overview && !details;
+        self.overview.set_search(if overview { query } else { "" });
+        let active = self.steps.tabs.selected_index();
+        for (i, panel) in self.steps.panels.iter_mut().enumerate() {
+            panel.set_search(if steps && i == active { query } else { "" });
+        }
+        let active = self.details.tabs.selected_index();
+        for (i, panel) in self.details.panels.iter_mut().enumerate() {
+            panel.set_search(if details && i == active { query } else { "" });
+        }
+    }
+
+    /// Whether the preview with focus has an active `/` search, so `n` / `N`
+    /// cycle its matches (see [`Self::apply_search`]).
+    pub fn search_active(&self) -> bool {
+        if self.overview_active {
+            return self.overview.search_active();
+        }
+        let panel = if self.focused == RightPaneFocus::Details {
+            self.details.panels.get(self.details.tabs.selected_index())
+        } else {
+            self.steps.panels.get(self.steps.tabs.selected_index())
+        };
+        match panel {
+            Some(crate::browser::TabContent::Preview(p)) => p.search_active(),
+            Some(crate::browser::TabContent::Markdown(p)) => p.search_active(),
+            _ => false,
+        }
+    }
+
+    /// Whether the code preview with focus (any tab showing one, in the
+    /// steps or details section) is in a mode Esc leaves first: visual
+    /// selection or the column cursor, ahead of clearing its search.
+    pub fn preview_wants_esc(&self) -> bool {
+        let panel = match self.focused {
+            _ if self.overview_active => return false,
+            RightPaneFocus::Steps => self.steps.panels.get(self.steps.tabs.selected_index()),
+            RightPaneFocus::Details => self.details.panels.get(self.details.tabs.selected_index()),
+            // Keys go to the comment list, not the preview.
+            RightPaneFocus::Comments => return false,
+        };
+        matches!(panel, Some(crate::browser::TabContent::Preview(p)) if p.has_mode_to_escape())
+    }
+
     /// Whether the side panel's comment list has focus: keys pick threads
     /// there, and `r` / `d` act on the picked one.
     pub fn rail_has_focus(&self) -> bool {
@@ -2009,9 +2060,14 @@ impl RightPane {
                         .is_empty() =>
             {
                 preview.set_rail_focused(true);
+                // A `/` search takes `n` / `N` here too; `}` / `{` (and
+                // `j` / `k`) keep picking threads.
+                let searching = preview.search_active();
                 let handled = match key.code {
-                    KeyCode::Down | KeyCode::Char('j' | 'n') => preview.pick_thread(true),
-                    KeyCode::Up | KeyCode::Char('k' | 'N') => preview.pick_thread(false),
+                    KeyCode::Char('n') if searching => preview.search_step(true),
+                    KeyCode::Char('N') if searching => preview.search_step(false),
+                    KeyCode::Down | KeyCode::Char('j' | 'n' | '}') => preview.pick_thread(true),
+                    KeyCode::Up | KeyCode::Char('k' | 'N' | '{') => preview.pick_thread(false),
                     _ => preview.handle_rail_key(key.code),
                 };
                 tracing::debug!(target: "codemark::comments", key = ?key.code, handled, "side panel key");

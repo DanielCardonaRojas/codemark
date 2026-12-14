@@ -2885,11 +2885,9 @@ impl BrowserLayout {
                     panel.set_filter(query);
                 }
             }
-            FocusArea::Main => {
-                if let Some(panel) = self.right_pane.steps.active_panel_mut() {
-                    panel.set_filter(query);
-                }
-            }
+            // The right pane holds previews, not lists: `/` searches them
+            // vim-style (highlight, `n` / `N`) instead of narrowing.
+            FocusArea::Main => self.right_pane.apply_search(query),
             _ => {}
         }
     }
@@ -3188,6 +3186,13 @@ impl BrowserLayout {
         self.update_focus_state();
     }
 
+    /// Clear the previews' `/` search. Esc in the `/` bar cancels it, but
+    /// a click while typing can move the focus the bar returns to, and the
+    /// per-frame filter then goes to that panel, not to the preview.
+    pub fn clear_preview_search(&mut self) {
+        self.right_pane.apply_search("");
+    }
+
     /// Enter filter mode, saving the current focus and clearing it.
     ///
     /// This should be called when the user presses `/` to enter filtering mode.
@@ -3236,6 +3241,12 @@ impl BrowserLayout {
             && self.right_pane.focused == right_pane::RightPaneFocus::Steps
             && self.right_pane.steps.tabs.selected_index() == 0
             && !self.right_pane.overview_active
+    }
+
+    /// Whether the focused code preview is in a mode Esc leaves first
+    /// (visual selection, column cursor), ahead of clearing its search.
+    pub fn preview_wants_esc(&self) -> bool {
+        self.focus == FocusArea::Main && self.right_pane.preview_wants_esc()
     }
 
     /// Whether keys that act on a comment thread (`r` reply, `E` edit, `d` delete)
@@ -5308,6 +5319,98 @@ mod tests {
         render(&layout);
         assert!(layout.right_pane.overview_active, "a refocus keeps the overview");
         assert_eq!(layout.right_pane.overview.focused_link(), Some(0));
+    }
+
+    /// `/` on the right pane searches the focused preview: while the search
+    /// is active `n` cycles matches, `}` still cycles links, and clearing the
+    /// query gives `n` back to the links.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slash_searches_the_focused_preview_and_takes_over_n() {
+        use codemark_core::engine::bookmark::{CollectionLink, CollectionLinkKind};
+        use ratatui::crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        let mut layout = startup_layout();
+        layout
+            .db()
+            .insert_collection_link(&CollectionLink {
+                id: "link-1".into(),
+                collection_id: "col-start".into(),
+                kind: CollectionLinkKind::Issue,
+                label: "#1".into(),
+                url: "https://example.com/issues/1".into(),
+                sort_order: 0,
+                added_at: "2026-01-01T00:00:00Z".into(),
+                added_by: None,
+            })
+            .expect("seed link");
+        layout.set_focus(FocusArea::ContentPanel);
+        let area = Rect::new(0, 0, 160, 40);
+        let render = |layout: &BrowserLayout| layout.render(area, &mut Buffer::empty(area));
+        render(&layout);
+        let right = layout.right_pane.last_area();
+        layout.handle_event(&Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: right.x + right.width / 2,
+            row: right.y + right.height / 2,
+            modifiers: KeyModifiers::NONE,
+        }));
+        render(&layout);
+        assert_eq!(layout.focus(), FocusArea::Main);
+        assert!(layout.right_pane.overview_active);
+
+        // What the event loop does around `/`: the query reaches the preview
+        // while typing, and stays once Enter leaves the filter bar.
+        layout.enter_filter_mode();
+        layout.apply_filter("startuptour");
+        layout.exit_filter_mode();
+        layout.apply_filter("startuptour");
+        assert!(layout.right_pane.search_active());
+        assert!(layout.right_pane.overview.search_current().is_some());
+        assert!(
+            layout.right_pane.steps.get_step_preview().is_some_and(|p| !p.search_active()),
+            "only the focused preview searches"
+        );
+
+        let press = |layout: &mut BrowserLayout, c: char| {
+            layout.handle_event(&Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)))
+        };
+        press(&mut layout, 'n');
+        assert_eq!(layout.right_pane.overview.focused_link(), None, "n cycles matches");
+        press(&mut layout, '}');
+        assert_eq!(layout.right_pane.overview.focused_link(), Some(0), "}} cycles links");
+
+        // Esc clears the stored query; the loop then applies the empty one.
+        layout.apply_filter("");
+        assert!(!layout.right_pane.search_active());
+
+        // A click while typing moves the focus the bar returns to, so the
+        // per-frame filter no longer reaches the preview: cancelling clears
+        // it explicitly.
+        layout.enter_filter_mode();
+        layout.apply_filter("startuptour");
+        assert!(layout.right_pane.search_active());
+        layout.set_focus(FocusArea::ContentPanel);
+        layout.clear_preview_search();
+        layout.exit_filter_mode();
+        assert!(!layout.right_pane.overview.search_active());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn esc_leaves_the_query_tab_column_cursor_before_the_search() {
+        let mut layout = startup_layout();
+        layout.set_focus(FocusArea::Main);
+        layout.right_pane.overview_active = false;
+        layout.right_pane.focus_steps();
+        layout.right_pane.steps.tabs.set_selected(2);
+        let query = layout.right_pane.steps.get_query_preview_mut().expect("query tab");
+        query.set_code("(function_item name: (identifier))".into());
+        let area = Rect::new(0, 0, 160, 40);
+        layout.render(area, &mut Buffer::empty(area));
+        layout.apply_filter("identifier");
+        // The jump put the Query tab's column cursor on the match: the
+        // global Esc must leave it to the preview, not clear the search.
+        assert!(layout.preview_wants_esc());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

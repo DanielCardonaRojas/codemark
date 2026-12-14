@@ -285,8 +285,14 @@ impl AppState {
                                     .unwrap_or("panel3")
                                     .to_string();
                                 let active_filter_key = format!("active_filter_{}", target);
-                                let existing_filter =
-                                    self.get_string(&active_filter_key).unwrap_or("").to_string();
+                                // A list filter is edited where it was left;
+                                // `/` on the right pane starts a fresh search,
+                                // as in vim (the old one stays until typing).
+                                let existing_filter = if target == "main" {
+                                    String::new()
+                                } else {
+                                    self.get_string(&active_filter_key).unwrap_or("").to_string()
+                                };
                                 self.set_string(
                                     format!("filter_buffer_{}", target),
                                     existing_filter.clone(),

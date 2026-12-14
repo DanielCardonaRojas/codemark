@@ -75,7 +75,7 @@ These work from anywhere (except while typing in the search bar, unless noted):
 | `?` | Toggle the context-aware keybindings help overlay |
 | `,` | Toggle the settings overlay |
 | `s` | Focus the search bar |
-| `/` | Enter filter mode |
+| `/` | Filter the focused list; on the right pane, find in the preview (see [Find in the preview](#find-in-the-preview)) |
 
 ### Live updates
 
@@ -115,7 +115,8 @@ picked up when the terminal regains focus.
 | `J` / `K` | global | Scroll the visible preview by 5 lines |
 | `h` / `←` | right pane | Previous step in a collection (`←` only while the step pager shows: more than one step, details not expanded) |
 | `l` / `→` | right pane | Next step in a collection (`→` likewise) |
-| `n` / `N` | markdown | Focus next / previous link |
+| `n` / `N` | markdown | Focus next / previous link (next / previous match while a `/` search is active) |
+| `}` / `{` | markdown | Focus next / previous link, always |
 | `Enter` | markdown | Open the focused link |
 
 ::: tip No `gg` / `G` / `Ctrl-d` / `Ctrl-u`
@@ -142,7 +143,8 @@ that code.
 | `d` | Delete the thread under the cursor, with its replies (asks first) |
 | `a` | Send the thread under the cursor to a running agent session, picked from a list |
 | `z` / `Z` | Fold the comment under the cursor / fold all comments |
-| `n` / `N` | Next / previous comment |
+| `n` / `N` | Next / previous comment (next / previous match while a `/` search is active) |
+| `}` / `{` | Next / previous comment, always |
 
 In the comment draft, `Ctrl+S` saves and `Esc` cancels. Typing `@` lists the
 agents a mention can reach: `↑`/`↓` choose, `Tab` or `Enter` insert the name,
@@ -151,6 +153,22 @@ agents a mention can reach: `↑`/`↓` choose, `Tab` or `Enter` insert the name
 Selecting with `v` gives the most precise anchor: the comment points at the
 smallest node covering the selection. The selection must stay inside the
 bookmark's enclosing function, method or class.
+
+## Find in the preview
+
+With the right pane focused, `/` searches the preview (code, Info, overview or
+details) the way vim does: matches are highlighted as you type, `Enter` keeps
+the search. Each `/` starts a fresh query. Matching ignores case unless the query has a capital
+letter.
+
+| Key | Action |
+|-----|--------|
+| `/` | Start typing a search; `Enter` keeps it, `Esc` drops it |
+| `n` / `N` | Next / previous match, wrapping (moves the code cursor onto it) |
+| `}` / `{` | Next / previous comment or link, still reachable mid-search |
+| `Esc` | Leave visual / cursor mode first, then clear the search |
+
+Without an active search, `n` / `N` go back to comments and links.
 
 ## Search
 
