@@ -2094,10 +2094,10 @@ fn char_class(c: char) -> CharClass {
 /// cells, a combining mark none, a joined emoji sequence two. The one width
 /// measure for drawing the cursor, bounding it, and painting spans.
 /// [`cells_before`] for increasing columns of one line, walking it once.
-/// Widths don't add up across a split joined emoji (`👩` + `‍💻` measure
-/// wider than `👩‍💻`), so whole graphemes are summed up to the one holding
-/// the column, and only that grapheme's head is measured on its own: the
-/// same as measuring the whole prefix.
+/// Cells are summed grapheme by grapheme, as ratatui lays text out:
+/// measuring a whole prefix in one go disagrees with what is drawn (`لا`
+/// measures one cell but draws as two). Only the grapheme holding the
+/// column, when a column splits one (`/👩` in `👩‍💻`), is measured up to it.
 struct CellCursor<'a> {
     text: &'a str,
     /// Byte offset of char column `col`.
@@ -2133,8 +2133,7 @@ impl<'a> CellCursor<'a> {
 }
 
 fn cells_before(text: &str, col: usize) -> usize {
-    let end = text.char_indices().nth(col).map_or(text.len(), |(i, _)| i);
-    unicode_width::UnicodeWidthStr::width(&text[..end])
+    CellCursor::new(text).cells_before(col)
 }
 
 /// `spans` with their first `cells` terminal cells dropped, for drawing a
@@ -3808,11 +3807,25 @@ mod tests {
     }
 
     #[test]
+    fn cells_before_matches_where_ratatui_draws() {
+        // `لا` is two graphemes ratatui draws in two cells, though
+        // unicode-width measures the pair as one.
+        for text in ["لا x", "界a x", "👩\u{200d}💻 x", "e\u{301} x"] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 20, 1));
+            buf.set_string(0, 0, text, Style::default());
+            let drawn = (0..20).find(|&x| buf[(x, 0)].symbol() == "x").expect("x drawn");
+            let col = text.chars().position(|c| c == 'x').expect("x");
+            assert_eq!(cells_before(text, col), drawn as usize, "{text:?}");
+        }
+    }
+
+    #[test]
     fn cell_cursor_agrees_with_cells_before() {
-        let cases: [(&str, &[usize]); 2] = [
+        let cases: [(&str, &[usize]); 3] = [
             ("界x a界 xx 🎉x", &[0, 1, 1, 2, 4, 5, 8, 10, 11, 40]),
             // `/👩` splits the joined emoji: the second match stays put.
             ("👩\u{200d}💻 👩", &[0, 1, 4, 5]),
+            ("لا x", &[0, 1, 2, 3, 4]),
         ];
         for (text, cols) in cases {
             let mut cursor = CellCursor::new(text);
