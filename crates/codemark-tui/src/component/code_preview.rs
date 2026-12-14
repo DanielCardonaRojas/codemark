@@ -2094,32 +2094,41 @@ fn char_class(c: char) -> CharClass {
 /// cells, a combining mark none, a joined emoji sequence two. The one width
 /// measure for drawing the cursor, bounding it, and painting spans.
 /// [`cells_before`] for increasing columns of one line, walking it once.
-/// Widths are measured between consecutive columns and summed, which only
-/// differs from measuring the whole prefix when a column splits a grapheme
-/// (a match inside a joined emoji).
+/// Widths don't add up across a split joined emoji (`👩` + `‍💻` measure
+/// wider than `👩‍💻`), so whole graphemes are summed up to the one holding
+/// the column, and only that grapheme's head is measured on its own: the
+/// same as measuring the whole prefix.
 struct CellCursor<'a> {
     text: &'a str,
     /// Byte offset of char column `col`.
     byte: usize,
     col: usize,
-    /// Cells before `col`.
+    /// Byte offset where the grapheme holding `byte` starts.
+    grapheme: usize,
+    /// Cells before `grapheme`.
     cells: usize,
 }
 
 impl<'a> CellCursor<'a> {
     fn new(text: &'a str) -> Self {
-        Self { text, byte: 0, col: 0, cells: 0 }
+        Self { text, byte: 0, col: 0, grapheme: 0, cells: 0 }
     }
 
     /// Cells before char column `col`; `col` must not decrease between calls.
     fn cells_before(&mut self, col: usize) -> usize {
+        use unicode_segmentation::UnicodeSegmentation;
         let rest = &self.text[self.byte..];
-        let len =
+        self.byte +=
             rest.char_indices().nth(col.saturating_sub(self.col)).map_or(rest.len(), |(i, _)| i);
-        self.cells += unicode_width::UnicodeWidthStr::width(&rest[..len]);
-        self.byte += len;
         self.col = self.col.max(col);
-        self.cells
+        for g in self.text[self.grapheme..].graphemes(true) {
+            if self.grapheme + g.len() > self.byte {
+                break;
+            }
+            self.cells += unicode_width::UnicodeWidthStr::width(g);
+            self.grapheme += g.len();
+        }
+        self.cells + unicode_width::UnicodeWidthStr::width(&self.text[self.grapheme..self.byte])
     }
 }
 
@@ -3800,10 +3809,16 @@ mod tests {
 
     #[test]
     fn cell_cursor_agrees_with_cells_before() {
-        let text = "界x a界 xx 🎉x";
-        let mut cursor = CellCursor::new(text);
-        for col in [0, 1, 1, 2, 4, 5, 8, 10, 11, 40] {
-            assert_eq!(cursor.cells_before(col), cells_before(text, col), "column {col}");
+        let cases: [(&str, &[usize]); 2] = [
+            ("界x a界 xx 🎉x", &[0, 1, 1, 2, 4, 5, 8, 10, 11, 40]),
+            // `/👩` splits the joined emoji: the second match stays put.
+            ("👩\u{200d}💻 👩", &[0, 1, 4, 5]),
+        ];
+        for (text, cols) in cases {
+            let mut cursor = CellCursor::new(text);
+            for &col in cols {
+                assert_eq!(cursor.cells_before(col), cells_before(text, col), "{text:?} at {col}");
+            }
         }
     }
 
