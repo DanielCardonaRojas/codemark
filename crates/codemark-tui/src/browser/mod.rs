@@ -5745,4 +5745,119 @@ mod tests {
             "and still narrows the list"
         );
     }
+
+    // ---------------------------------------------------------------------
+    // Agent bridge: the per-tick poll that keeps the open step's comments and
+    // agent status live. Agents (and the TUI's own inbox worker) commit
+    // heartbeats every few seconds, so the poll must tell those apart from
+    // writes that change what the step shows.
+    // ---------------------------------------------------------------------
+
+    use crate::component::{AgentPending, ThreadAgent};
+    use codemark_core::engine::agent::{AgentSession, Delivery};
+    use codemark_core::engine::bookmark::BookmarkComment;
+
+    /// `StartupTour` opened on its only step, with the step's preview
+    /// settled and the agent-bridge poll baselined. The tick counter is
+    /// reset so the test's ticks stay clear of the every-20-ticks inbox run
+    /// (a background thread that would write to the database on its own).
+    fn bridge_layout() -> (BrowserLayout, std::path::PathBuf) {
+        let mut layout = startup_layout();
+        let root = layout.db().path().parent().unwrap().parent().unwrap().to_path_buf();
+        layout.open_collection("StartupTour").expect("collection opens");
+        layout.tick_count = 0;
+        for _ in 0..4 {
+            tick(&mut layout);
+        }
+        assert_eq!(layout.right_pane.current_step_bookmark_id(), Some("bm-start"));
+        (layout, root)
+    }
+
+    fn other_connection(root: &std::path::Path) -> Database {
+        Database::open(&root.join(".codemark").join("codemark.db")).expect("open")
+    }
+
+    /// The agent shown on the open step's thread `root_id`, if any.
+    fn shown_agent(layout: &BrowserLayout, root_id: &str) -> Option<ThreadAgent> {
+        let preview = layout.right_pane.steps.get_step_preview().expect("step preview");
+        let anchored = preview.threads().iter().find(|t| t.root_id == root_id).map(|t| &t.agent);
+        let loose = preview.loose_threads().iter().find(|t| t.root_id == root_id).map(|t| &t.agent);
+        anchored.or(loose).cloned().flatten()
+    }
+
+    /// Regression: every heartbeat another process committed (each running
+    /// agent's, every 5 s) made the poll re-read the step's comments and
+    /// re-render its three markdown templates on the UI thread, superseding
+    /// any background render in flight — periodic stalls, and a collection
+    /// opened during one waited behind it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_heartbeats_do_not_rerender_the_open_step() {
+        let (mut layout, root) = bridge_layout();
+        let other = other_connection(&root);
+        let session = AgentSession::new("claude-code", Some("claude".into()));
+        other.insert_agent_session(&session).expect("session");
+        tick(&mut layout);
+
+        let request = layout.right_pane.step_preview_request();
+        for _ in 0..3 {
+            other.heartbeat_agent_session(&session.id).expect("heartbeat");
+            tick(&mut layout);
+            assert_eq!(
+                layout.right_pane.step_preview_request(),
+                request,
+                "a heartbeat re-rendered the open step"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_comment_written_elsewhere_shows_on_the_open_step() {
+        let (mut layout, root) = bridge_layout();
+        let other = other_connection(&root);
+        let comment = BookmarkComment {
+            id: "from-agent".into(),
+            ..BookmarkComment::new("bm-start", "claude", "looks fine")
+        };
+        other.insert_comment(&comment).expect("comment");
+        tick(&mut layout);
+
+        let step = layout.right_pane.current_step().expect("step");
+        assert!(step.bookmark.comments.iter().any(|c| c.id == "from-agent"));
+        let preview = layout.right_pane.steps.get_step_preview().expect("step preview");
+        let drawn = preview.threads().iter().any(|t| t.root_id == "from-agent")
+            || preview.loose_threads().iter().any(|t| t.root_id == "from-agent");
+        assert!(drawn, "the new thread is drawn in the preview");
+    }
+
+    /// Heartbeats must not re-render the step, but they still keep an
+    /// agent-owned thread's status current: a session that went quiet reads
+    /// "offline" and its next heartbeat brings it back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_heartbeat_brings_a_quiet_agent_back_online() {
+        let (mut layout, root) = bridge_layout();
+        let other = other_connection(&root);
+        let mut session = AgentSession::new("claude-code", Some("claude".into()));
+        session.heartbeat_at = "2020-01-01T00:00:00.000Z".into();
+        other.insert_agent_session(&session).expect("session");
+        let question = BookmarkComment {
+            id: "question".into(),
+            ..BookmarkComment::new("bm-start", "me", "why?")
+        };
+        other.insert_comment(&question).expect("comment");
+        other.bind_agent_thread("question", &session.id).expect("bind");
+        other.insert_delivery(&Delivery::new("question", "question", &session.id)).expect("queue");
+        tick(&mut layout);
+        let pending = |layout: &BrowserLayout| {
+            shown_agent(layout, "question").expect("agent-owned thread").pending
+        };
+        assert_eq!(pending(&layout), Some(AgentPending::Offline));
+
+        other.heartbeat_agent_session(&session.id).expect("heartbeat");
+        tick(&mut layout);
+        assert!(
+            matches!(pending(&layout), Some(AgentPending::Sending { .. })),
+            "still offline after a heartbeat: {:?}",
+            pending(&layout)
+        );
+    }
 }

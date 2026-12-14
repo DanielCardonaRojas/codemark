@@ -82,6 +82,15 @@ const DETAILS_SQUASH_BELOW_ROWS: u16 = 30;
 /// expanded below it: its frame plus one line of code.
 const STACKED_MIN_PREVIEW_ROWS: u16 = 3;
 
+/// What [`RightPane::reload_step_comments_if_changed`] found.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReloadOutcome {
+    /// The step's comments changed: its markdown needs a re-render.
+    pub comments_changed: bool,
+    /// Anything on screen changed (comments or an agent's status).
+    pub redraw: bool,
+}
+
 pub struct RightPane {
     /// Steps tabbed panel (Steps/Info)
     pub steps: TabbedPanel,
@@ -678,6 +687,55 @@ impl RightPane {
         // save, or its stale Comments tab would replace the fresh one.
         self.next_step_preview_request();
         self.update_step_markdown(db);
+    }
+
+    /// The agent-bridge poll's reload, for when another process committed:
+    /// re-read the step's comments and agent state, and rebuild the inline
+    /// threads only if what they show changed. Returns whether the comments
+    /// changed, so the caller re-renders the step's markdown — in the
+    /// background — only then.
+    ///
+    /// Cheap by design: agents commit a heartbeat every few seconds, and a
+    /// heartbeat must not cost a template render on the UI thread.
+    pub fn reload_step_comments_if_changed(&mut self, db: &Database) -> ReloadOutcome {
+        let Some(step) = self.steps_data.get_mut(self.pager_current) else {
+            return ReloadOutcome::default();
+        };
+        let comments = match db.list_comments_for_bookmark(&step.bookmark.id) {
+            Ok(comments) => comments,
+            Err(e) => {
+                tracing::warn!(target: "codemark::comments", error = %e, "failed to reload comments");
+                return ReloadOutcome::default();
+            }
+        };
+        let comments_changed = comments != step.bookmark.comments;
+        if comments_changed {
+            step.bookmark.comments = comments;
+        }
+        let shown_before = self.shown_agents();
+        self.reload_agent_states(db);
+        let agents_changed = self.shown_agents() != shown_before;
+        if comments_changed || agents_changed {
+            self.refresh_inline_comments();
+        }
+        tracing::debug!(target: "codemark::agent", comments_changed, agents_changed, "agent bridge reload");
+        ReloadOutcome { comments_changed, redraw: comments_changed || agents_changed }
+    }
+
+    /// What the current step's agent-owned threads show, by root id. Agent
+    /// state carries bookkeeping (heartbeat times) that changes on every
+    /// heartbeat; this is the part that reaches the screen.
+    fn shown_agents(&self) -> Vec<(String, crate::component::ThreadAgent)> {
+        if !self.agent_states_current() {
+            return Vec::new();
+        }
+        let mut shown: Vec<_> = self
+            .agent_states
+            .iter()
+            .map(|(root, state)| (root.clone(), super::inline_threads::thread_agent(state)))
+            .collect();
+        shown.sort_by(|a, b| a.0.cmp(&b.0));
+        shown
     }
 
     /// Whether any thread on the current step is owned by an agent.
