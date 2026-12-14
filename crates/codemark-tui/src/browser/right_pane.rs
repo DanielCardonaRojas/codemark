@@ -712,9 +712,11 @@ impl RightPane {
         if comments_changed {
             step.bookmark.comments = comments;
         }
-        let shown_before = self.shown_agents();
         self.reload_agent_states(db);
-        let agents_changed = self.shown_agents() != shown_before;
+        // Against what the threads show, not the states loaded before: a
+        // status that expired since (offline, overdue) reads the same from
+        // both at the current time, and the screen would keep the old one.
+        let agents_changed = self.shown_agents() != self.displayed_agents();
         if comments_changed || agents_changed {
             self.refresh_inline_comments();
         }
@@ -733,6 +735,20 @@ impl RightPane {
             .agent_states
             .iter()
             .map(|(root, state)| (root.clone(), super::inline_threads::thread_agent(state)))
+            .collect();
+        shown.sort_by(|a, b| a.0.cmp(&b.0));
+        shown
+    }
+
+    /// What the step preview's threads show for their agents now, by root
+    /// id, in the order of [`Self::shown_agents`].
+    fn displayed_agents(&self) -> Vec<(String, crate::component::ThreadAgent)> {
+        let Some(preview) = self.steps.get_step_preview() else { return Vec::new() };
+        let anchored = preview.threads().iter().map(|t| (&t.root_id, &t.agent));
+        let loose = preview.loose_threads().iter().map(|t| (&t.root_id, &t.agent));
+        let mut shown: Vec<_> = anchored
+            .chain(loose)
+            .filter_map(|(root, agent)| agent.clone().map(|a| (root.clone(), a)))
             .collect();
         shown.sort_by(|a, b| a.0.cmp(&b.0));
         shown

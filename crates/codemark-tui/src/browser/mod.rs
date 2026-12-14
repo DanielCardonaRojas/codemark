@@ -5827,6 +5827,70 @@ mod tests {
         let drawn = preview.threads().iter().any(|t| t.root_id == "from-agent")
             || preview.loose_threads().iter().any(|t| t.root_id == "from-agent");
         assert!(drawn, "the new thread is drawn in the preview");
+
+        // The Comments tab is re-rendered in the background: apply the result.
+        let comments_tab = |layout: &BrowserLayout| match layout.right_pane.details.panels.get(1) {
+            Some(TabContent::Markdown(md)) => md.markdown().to_string(),
+            _ => panic!("comments tab"),
+        };
+        assert!(!comments_tab(&layout).contains("looks fine"), "rendered off the UI thread");
+        let ready = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let event = layout.event_handler.next().await.expect("event");
+                if matches!(event, crate::event::Event::StepPreviewReady { .. }) {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("background step render");
+        layout.handle_event(&ready);
+        assert!(comments_tab(&layout).contains("looks fine"), "{}", comments_tab(&layout));
+    }
+
+    /// An agent status that expired on screen is corrected by the next
+    /// unrelated write, even though the status loaded before the write and
+    /// the one loaded after it read the same at the current time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unrelated_write_corrects_a_stale_agent_status() {
+        let (mut layout, root) = bridge_layout();
+        let other = other_connection(&root);
+        let session = AgentSession::new("claude-code", Some("claude".into()));
+        other.insert_agent_session(&session).expect("session");
+        let question = BookmarkComment {
+            id: "question".into(),
+            ..BookmarkComment::new("bm-start", "me", "why?")
+        };
+        other.insert_comment(&question).expect("comment");
+        other.bind_agent_thread("question", &session.id).expect("bind");
+        other.insert_delivery(&Delivery::new("question", "question", &session.id)).expect("queue");
+        tick(&mut layout);
+        assert!(matches!(
+            shown_agent(&layout, "question").expect("agent").pending,
+            Some(AgentPending::Sending { .. })
+        ));
+
+        // What the screen held from an earlier rebuild, since gone stale.
+        let preview = layout.right_pane.steps.get_step_preview_mut().expect("preview");
+        let mut loose = preview.loose_threads().to_vec();
+        for t in &mut loose {
+            if let Some(agent) = t.agent.as_mut() {
+                agent.pending = Some(AgentPending::Overdue);
+            }
+        }
+        preview.set_loose_threads(loose);
+
+        let bystander = AgentSession::new("pi", None);
+        other.insert_agent_session(&bystander).expect("unrelated write");
+        tick(&mut layout);
+        assert!(
+            matches!(
+                shown_agent(&layout, "question").expect("agent").pending,
+                Some(AgentPending::Sending { .. })
+            ),
+            "stale status kept: {:?}",
+            shown_agent(&layout, "question")
+        );
     }
 
     /// Heartbeats must not re-render the step, but they still keep an
