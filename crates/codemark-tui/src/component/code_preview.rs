@@ -741,7 +741,10 @@ impl CodePreview {
         self.refresh_search();
         let search = self.search.borrow();
         let current = search.current();
-        let mut texts: HashMap<usize, &str> = HashMap::new();
+        // Matches come in document order, so one cursor per line walks it
+        // once: measuring each match from the line's start is quadratic on a
+        // long line with many matches.
+        let mut walk: Option<(usize, CellCursor)> = None;
         let mut cells = Vec::new();
         for (i, m) in search.matches().iter().enumerate() {
             let row = layout.row_of(m.line);
@@ -751,14 +754,14 @@ impl CodePreview {
             if row >= offset + height {
                 break;
             }
-            let text =
-                *texts.entry(m.line).or_insert_with(|| self.code.lines().nth(m.line).unwrap_or(""));
-            cells.push((
-                row,
-                cells_before(text, m.start),
-                cells_before(text, m.end),
-                current == Some(i),
-            ));
+            if walk.as_ref().is_none_or(|(line, _)| *line != m.line) {
+                let text = self.code.lines().nth(m.line).unwrap_or("");
+                walk = Some((m.line, CellCursor::new(text)));
+            }
+            let Some((_, cursor)) = walk.as_mut() else { continue };
+            let start = cursor.cells_before(m.start);
+            let end = cursor.cells_before(m.end);
+            cells.push((row, start, end, current == Some(i)));
         }
         cells
     }
@@ -2090,6 +2093,36 @@ fn char_class(c: char) -> CharClass {
 /// Terminal cells taken by the first `col` chars of `text`: `界` takes two
 /// cells, a combining mark none, a joined emoji sequence two. The one width
 /// measure for drawing the cursor, bounding it, and painting spans.
+/// [`cells_before`] for increasing columns of one line, walking it once.
+/// Widths are measured between consecutive columns and summed, which only
+/// differs from measuring the whole prefix when a column splits a grapheme
+/// (a match inside a joined emoji).
+struct CellCursor<'a> {
+    text: &'a str,
+    /// Byte offset of char column `col`.
+    byte: usize,
+    col: usize,
+    /// Cells before `col`.
+    cells: usize,
+}
+
+impl<'a> CellCursor<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { text, byte: 0, col: 0, cells: 0 }
+    }
+
+    /// Cells before char column `col`; `col` must not decrease between calls.
+    fn cells_before(&mut self, col: usize) -> usize {
+        let rest = &self.text[self.byte..];
+        let len =
+            rest.char_indices().nth(col.saturating_sub(self.col)).map_or(rest.len(), |(i, _)| i);
+        self.cells += unicode_width::UnicodeWidthStr::width(&rest[..len]);
+        self.byte += len;
+        self.col = self.col.max(col);
+        self.cells
+    }
+}
+
 fn cells_before(text: &str, col: usize) -> usize {
     let end = text.char_indices().nth(col).map_or(text.len(), |(i, _)| i);
     unicode_width::UnicodeWidthStr::width(&text[..end])
@@ -3763,6 +3796,15 @@ mod tests {
         assert!(press(&mut preview, '{'));
         assert!(press(&mut preview, 'n'));
         assert_eq!(preview.focused_thread_id(), Some("t"));
+    }
+
+    #[test]
+    fn cell_cursor_agrees_with_cells_before() {
+        let text = "界x a界 xx 🎉x";
+        let mut cursor = CellCursor::new(text);
+        for col in [0, 1, 1, 2, 4, 5, 8, 10, 11, 40] {
+            assert_eq!(cursor.cells_before(col), cells_before(text, col), "column {col}");
+        }
     }
 
     #[test]
