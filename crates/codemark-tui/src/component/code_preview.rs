@@ -559,7 +559,8 @@ impl CodePreview {
         {
             return cells;
         }
-        let cells = self.code.lines().map(unicode_width::UnicodeWidthStr::width).max().unwrap_or(0);
+        // Measured as drawn, like the cursor (see `cells_before`).
+        let cells = self.code.lines().map(line_cells).max().unwrap_or(0);
         self.widest_line.set(Some((generation, cells)));
         cells
     }
@@ -2134,6 +2135,11 @@ impl<'a> CellCursor<'a> {
 
 fn cells_before(text: &str, col: usize) -> usize {
     CellCursor::new(text).cells_before(col)
+}
+
+/// Cells `text` takes when drawn: [`cells_before`] its end.
+fn line_cells(text: &str) -> usize {
+    cells_before(text, usize::MAX)
 }
 
 /// `spans` with their first `cells` terminal cells dropped, for drawing a
