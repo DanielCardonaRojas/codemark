@@ -2001,7 +2001,7 @@ impl Component for CodePreview {
             (row >= offset && row < offset + height).then(|| {
                 let text = self.code.lines().nth(m.line).unwrap_or("");
                 let found = (cells_before(text, m.start), cells_before(text, m.end));
-                (row, (unicode_width::UnicodeWidthStr::width(text), found))
+                (row, (line_cells(text), found))
             })
         });
         drop(layout);
@@ -3947,6 +3947,19 @@ mod tests {
         // the pane's right edge; the count stays out rather than cover it.
         assert!(row.trim_end().ends_with('n'), "{row:?}");
         assert!(!row.contains('['), "{row:?}");
+    }
+
+    #[test]
+    fn the_count_goes_after_the_line_as_drawn() {
+        // `لا` draws in two cells though unicode-width measures one: the
+        // count must start past the drawn text, not over it.
+        let mut preview = CodePreview::new("x لالالالا\n", "txt");
+        preview.set_focus(true);
+        render_to_buffer(&preview, 40, 4);
+        preview.set_search("x");
+        let buf = render_to_buffer(&preview, 40, 4);
+        let row = row_text(&buf, 0);
+        assert!(row.contains("x لالالالا [1/1]"), "{row:?}");
     }
 
     #[test]
