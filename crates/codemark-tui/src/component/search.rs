@@ -165,9 +165,15 @@ pub fn highlight_line(line: &Line<'static>, ranges: &[(usize, usize, Color)]) ->
     if ranges.is_empty() {
         return line.clone();
     }
-    let bg_at = |col: usize| -> Option<Color> {
-        ranges.iter().rev().find(|(s, e, _)| col >= *s && col < *e).map(|(_, _, c)| *c)
-    };
+    // Each column's color, painted once: later ranges overwrite earlier
+    // ones. A per-char scan of every range is quadratic on a line with many
+    // matches.
+    let width = ranges.iter().map(|&(_, e, _)| e).max().unwrap_or(0);
+    let mut colors: Vec<Option<Color>> = vec![None; width];
+    for &(s, e, c) in ranges {
+        colors[s.min(e)..e].fill(Some(c));
+    }
+    let bg_at = |col: usize| -> Option<Color> { colors.get(col).copied().flatten() };
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut col = 0;
     for span in &line.spans {

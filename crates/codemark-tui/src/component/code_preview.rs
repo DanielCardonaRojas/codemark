@@ -129,6 +129,11 @@ pub struct CodePreview {
     /// runs from here to the cursor, both ends included. Only set in
     /// selection mode.
     visual_anchor: Option<(usize, usize)>,
+    /// Whether a search jump put the column cursor on its match and the user
+    /// hasn't left column mode since. Focus loss turns column mode off (typing
+    /// in the `/` bar takes focus), so regaining focus turns it back on: `v`
+    /// and `c` then start from the match.
+    search_column: bool,
     /// Whether the user has moved the cursor or scrolled since the code or
     /// its range was last set from outside (see [`Self::user_moved`]).
     user_moved: bool,
@@ -218,6 +223,7 @@ impl CodePreview {
             focused: false,
             selection_mode: false,
             visual_anchor: None,
+            search_column: false,
             user_moved: false,
             last_area: std::cell::Cell::new(Rect::default()),
             cached_lines: RefCell::new(Rc::new(Vec::new())),
@@ -290,6 +296,7 @@ impl CodePreview {
         self.selected_line = None;
         self.cursor_col = 0;
         self.selection_mode = false;
+        self.search_column = false;
         self.visual_anchor = None;
         self.selected_range = None;
         self.user_moved = false;
@@ -452,6 +459,7 @@ impl CodePreview {
         self.inline.cursor_on = None;
         self.selected_range = None;
         self.selection_mode = false;
+        self.search_column = false;
         self.visual_anchor = None;
         self.cursor_col = 0;
         self.user_moved = false;
@@ -653,7 +661,9 @@ impl CodePreview {
             return false;
         }
         tracing::debug!(target: "codemark::ui", query, "code preview search");
-        if !query.is_empty() {
+        if query.is_empty() {
+            self.search_column = false;
+        } else {
             self.search_jump(Jump::AtOrAfter);
         }
         true
@@ -695,6 +705,7 @@ impl CodePreview {
         self.selected_line = Some(found.line);
         // The column cursor goes on the match, so `v` / `c` start from it.
         self.selection_mode = true;
+        self.search_column = true;
         self.cursor_col = found.start;
         self.clamp_cursor_col();
         self.user_moved = true;
@@ -824,6 +835,7 @@ impl CodePreview {
                     ratatui::crossterm::event::KeyCode::Enter => {
                         self.selection_mode = !self.selection_mode;
                         if !self.selection_mode {
+                            self.search_column = false;
                             self.visual_anchor = None;
                         }
                         true
@@ -837,6 +849,7 @@ impl CodePreview {
                             true
                         } else if self.selection_mode {
                             self.selection_mode = false;
+                            self.search_column = false;
                             // Back to the start of the lines, where the
                             // column cursor's scrolling began.
                             self.h_scroll.set(0);
@@ -2047,7 +2060,9 @@ impl Component for CodePreview {
 
     fn set_focus(&mut self, focused: bool) {
         self.focused = focused;
-        if !focused {
+        if focused {
+            self.selection_mode |= self.search_column;
+        } else {
             self.selection_mode = false;
             self.visual_anchor = None;
         }
@@ -3755,7 +3770,11 @@ mod tests {
         let mut preview = CodePreview::new("    let foo = bar;\n", "txt");
         preview.set_focus(true);
         render_to_buffer(&preview, 40, 4);
+        // As in the app: the `/` bar takes focus while the query is typed,
+        // and Enter gives it back.
+        preview.set_focus(false);
         preview.set_search("bar");
+        preview.set_focus(true);
         assert_eq!(preview.cursor_position(), Some((0, Some(14))));
         assert!(press(&mut preview, 'v'));
         assert!(press(&mut preview, 'e'));
@@ -3813,5 +3832,9 @@ mod tests {
         assert!(preview.handle_event(&key(ratatui::crossterm::event::KeyCode::Esc)));
         assert!(!preview.has_mode_to_escape());
         assert!(preview.search_active(), "Esc in the preview leaves the search to the app");
+        // Left column mode stays left across a focus change.
+        preview.set_focus(false);
+        preview.set_focus(true);
+        assert!(!preview.has_mode_to_escape());
     }
 }

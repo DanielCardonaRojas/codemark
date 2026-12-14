@@ -3186,6 +3186,13 @@ impl BrowserLayout {
         self.update_focus_state();
     }
 
+    /// Clear the previews' `/` search. Esc in the `/` bar cancels it, but
+    /// a click while typing can move the focus the bar returns to, and the
+    /// per-frame filter then goes to that panel, not to the preview.
+    pub fn clear_preview_search(&mut self) {
+        self.right_pane.apply_search("");
+    }
+
     /// Enter filter mode, saving the current focus and clearing it.
     ///
     /// This should be called when the user presses `/` to enter filtering mode.
@@ -3239,8 +3246,7 @@ impl BrowserLayout {
     /// Whether the focused code preview is in a mode Esc leaves first
     /// (visual selection, column cursor), ahead of clearing its search.
     pub fn preview_wants_esc(&self) -> bool {
-        self.code_preview_focused()
-            && self.right_pane.steps.get_step_preview().is_some_and(|p| p.has_mode_to_escape())
+        self.focus == FocusArea::Main && self.right_pane.preview_wants_esc()
     }
 
     /// Whether keys that act on a comment thread (`r` reply, `E` edit, `d` delete)
@@ -5377,6 +5383,34 @@ mod tests {
         // Esc clears the stored query; the loop then applies the empty one.
         layout.apply_filter("");
         assert!(!layout.right_pane.search_active());
+
+        // A click while typing moves the focus the bar returns to, so the
+        // per-frame filter no longer reaches the preview: cancelling clears
+        // it explicitly.
+        layout.enter_filter_mode();
+        layout.apply_filter("startuptour");
+        assert!(layout.right_pane.search_active());
+        layout.set_focus(FocusArea::ContentPanel);
+        layout.clear_preview_search();
+        layout.exit_filter_mode();
+        assert!(!layout.right_pane.overview.search_active());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn esc_leaves_the_query_tab_column_cursor_before_the_search() {
+        let mut layout = startup_layout();
+        layout.set_focus(FocusArea::Main);
+        layout.right_pane.overview_active = false;
+        layout.right_pane.focus_steps();
+        layout.right_pane.steps.tabs.set_selected(2);
+        let query = layout.right_pane.steps.get_query_preview_mut().expect("query tab");
+        query.set_code("(function_item name: (identifier))".into());
+        let area = Rect::new(0, 0, 160, 40);
+        layout.render(area, &mut Buffer::empty(area));
+        layout.apply_filter("identifier");
+        // The jump put the Query tab's column cursor on the match: the
+        // global Esc must leave it to the preview, not clear the search.
+        assert!(layout.preview_wants_esc());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

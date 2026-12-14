@@ -667,6 +667,11 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
                             layout.enter_filter_mode();
                         }
                         (AppMode::Search, AppMode::Normal) | (AppMode::Insert, AppMode::Normal) => {
+                            // A cancelled (or emptied) `/` search must leave the
+                            // previews, wherever focus returns.
+                            if state.get_string("active_filter_main").unwrap_or("").is_empty() {
+                                layout.clear_preview_search();
+                            }
                             // Exiting filter/input mode
                             layout.exit_filter_mode();
                         }

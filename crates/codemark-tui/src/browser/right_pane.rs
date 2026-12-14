@@ -2011,6 +2011,20 @@ impl RightPane {
         }
     }
 
+    /// Whether the code preview with focus (any tab showing one, in the
+    /// steps or details section) is in a mode Esc leaves first: visual
+    /// selection or the column cursor, ahead of clearing its search.
+    pub fn preview_wants_esc(&self) -> bool {
+        let panel = match self.focused {
+            _ if self.overview_active => return false,
+            RightPaneFocus::Steps => self.steps.panels.get(self.steps.tabs.selected_index()),
+            RightPaneFocus::Details => self.details.panels.get(self.details.tabs.selected_index()),
+            // Keys go to the comment list, not the preview.
+            RightPaneFocus::Comments => return false,
+        };
+        matches!(panel, Some(crate::browser::TabContent::Preview(p)) if p.has_mode_to_escape())
+    }
+
     /// Whether the side panel's comment list has focus: keys pick threads
     /// there, and `r` / `d` act on the picked one.
     pub fn rail_has_focus(&self) -> bool {
