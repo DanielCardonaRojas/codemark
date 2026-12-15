@@ -64,6 +64,9 @@ pub(crate) struct CommentDraft {
     /// The anchor query, syntax-highlighted with the theme it was built for,
     /// so rendering doesn't re-parse it every frame. Rebuilt on theme change.
     query_highlight: std::cell::RefCell<Option<(Arc<Theme>, Vec<Line<'static>>)>>,
+    /// Where the Body and Query tab labels were last drawn, so a click on
+    /// one switches to it (empty for drafts without a Query tab).
+    tab_areas: std::cell::Cell<[(DraftTab, ratatui::layout::Rect); 2]>,
     /// Agents an `@` can complete to, read when the first `@` is typed.
     mentions: Option<Vec<MentionCandidate>>,
     /// The highlighted row of the `@` list.
@@ -89,6 +92,7 @@ impl CommentDraft {
             query_scroll_max: Default::default(),
             query_area: Default::default(),
             query_highlight: Default::default(),
+            tab_areas: Default::default(),
             mentions: None,
             mention_sel: 0,
             mention_dismissed: None,
@@ -445,19 +449,27 @@ impl BrowserLayout {
         }
     }
 
-    /// The mouse wheel over the draft's Query tab scrolls it (the body
-    /// follows its caret instead; the wheel elsewhere does nothing). The modal swallows mouse input, so
+    /// A left click on a tab label switches to it; the mouse wheel over the
+    /// draft's Query tab scrolls it (the body follows its caret instead; the
+    /// wheel elsewhere does nothing). The modal swallows mouse input, so
     /// this is always handled.
     pub(super) fn handle_comment_draft_mouse(
         &mut self,
         mouse: &ratatui::crossterm::event::MouseEvent,
     ) {
-        use ratatui::crossterm::event::MouseEventKind;
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
         let Some(draft) = self.comment_draft.as_mut() else { return };
-        let over_query = draft
-            .query_area
-            .get()
-            .contains(ratatui::layout::Position::new(mouse.column, mouse.row));
+        let pos = ratatui::layout::Position::new(mouse.column, mouse.row);
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) && draft.anchor().is_some() {
+            if let Some((tab, _)) =
+                draft.tab_areas.get().into_iter().find(|(_, rect)| rect.contains(pos))
+            {
+                tracing::debug!(target: "codemark::comments", ?tab, "draft tab clicked");
+                draft.tab = tab;
+            }
+            return;
+        }
+        let over_query = draft.query_area.get().contains(pos);
         if draft.tab != DraftTab::Query || !over_query {
             return;
         }
@@ -622,6 +634,14 @@ impl BrowserLayout {
         let header = Paragraph::new(header_lines).wrap(Wrap { trim: false });
         let header_rows = header.line_count(inner.width).min(inner.height as usize);
         header.render(Rect { height: header_rows as u16, ..inner }, buf);
+        // The tab bar is the header's last row ("Body  Query").
+        if draft.anchor().is_some() && header_rows > 0 {
+            let row = inner.y + header_rows as u16 - 1;
+            let label = |x: u16, w: u16| {
+                Rect { x: inner.x + x, y: row, width: w, height: 1 }.intersection(inner)
+            };
+            draft.tab_areas.set([(DraftTab::Body, label(0, 4)), (DraftTab::Query, label(6, 5))]);
+        }
         let body_area = Rect {
             y: inner.y + header_rows as u16,
             height: inner.height - header_rows as u16,
@@ -1172,6 +1192,33 @@ mod tests {
         layout.handle_event(&key(KeyCode::Up));
         let max = layout.comment_draft.as_ref().unwrap().query_scroll_max.get();
         assert_eq!(layout.comment_draft.as_ref().unwrap().query_scroll, max - 1);
+    }
+
+    #[test]
+    fn clicking_a_tab_label_switches_tabs() {
+        use crate::event::Event;
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let (mut layout, _dir) = layout_with_draft();
+        layout.comment_draft.as_mut().unwrap().kind = DraftKind::Anchored(CommentAnchor {
+            query: "(call) @target".into(),
+            content_hash: "abc123".into(),
+            anchor_hint: "L3: ping();".into(),
+        });
+        rendered_text(&layout);
+        let click = |rect: Rect| {
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + 1,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let [(_, body), (_, query)] = layout.comment_draft.as_ref().unwrap().tab_areas.get();
+        layout.handle_event(&click(query));
+        assert_eq!(layout.comment_draft.as_ref().unwrap().tab, DraftTab::Query);
+        assert!(rendered_text(&layout).contains("content hash abc123"));
+        layout.handle_event(&click(body));
+        assert_eq!(layout.comment_draft.as_ref().unwrap().tab, DraftTab::Body);
     }
 
     #[test]
