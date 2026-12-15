@@ -67,6 +67,9 @@ impl ClaudeEnv {
 }
 /// The registry protocol this module speaks (`peerProtocol` in the registry).
 const PEER_PROTOCOL: u64 = 1;
+/// How many leading characters of a session id a derived label carries:
+/// the id's first group, as `/status` shows it.
+const SESSION_ID_PREFIX: usize = 8;
 /// The name a delivered message shows as its sender (`Message from @codemark`).
 const SENDER_NAME: &str = "codemark";
 const WRAPPER_TAG: &str = "cross-session-message";
@@ -78,15 +81,31 @@ pub struct ClaudeSession {
     pub session_id: String,
     pub cwd: PathBuf,
     pub name: Option<String>,
+    /// Whether Claude Code made `name` up (`true`, its `nameSource` is
+    /// `derived`) rather than the user choosing it with `/rename`.
+    pub name_derived: bool,
     /// `idle` or `busy`, as Claude Code last wrote it.
     pub status: Option<String>,
     pub socket: PathBuf,
 }
 
 impl ClaudeSession {
-    /// The name to show and to @mention: the session's name, else its pid.
+    /// The name to show and to @mention. A name the user chose (`/rename`)
+    /// is kept. A name Claude Code made up (`<dir>-<random byte>`) keeps its
+    /// directory part but ends in the session id's first characters instead,
+    /// so `@codemark-c3566618` can be matched against `/status`. With no
+    /// name at all, the pid.
     pub fn label(&self) -> String {
-        self.name.clone().unwrap_or_else(|| format!("claude-{}", self.pid))
+        let id = self.session_id.get(..SESSION_ID_PREFIX).unwrap_or(&self.session_id);
+        match &self.name {
+            Some(name) if self.name_derived && !id.is_empty() => {
+                let base = name.rsplit_once('-').map_or(name.as_str(), |(base, _)| base);
+                let base = if base.is_empty() { "claude" } else { base };
+                format!("{base}-{id}")
+            }
+            Some(name) => name.clone(),
+            None => format!("claude-{}", self.pid),
+        }
     }
 }
 
@@ -97,6 +116,7 @@ struct RegistryEntry {
     session_id: String,
     cwd: Option<PathBuf>,
     name: Option<String>,
+    name_source: Option<String>,
     status: Option<String>,
     kind: Option<String>,
     peer_protocol: Option<u64>,
@@ -149,6 +169,7 @@ pub fn list_sessions_in(dir: &Path) -> Vec<ClaudeSession> {
             session_id: e.session_id,
             cwd,
             name: e.name,
+            name_derived: e.name_source.as_deref() == Some("derived"),
             status: e.status,
             socket,
         });
@@ -503,6 +524,7 @@ pub fn dispatch(db: &Database, via: &ReplyVia) -> Result<Vec<Dispatched>> {
                 session_id: String::new(),
                 cwd: PathBuf::new(),
                 name: None,
+                name_derived: false,
                 status: None,
                 socket: socket.clone(),
             };
@@ -562,6 +584,7 @@ pub fn find_session<'a>(
         .iter()
         .filter(|(c, a)| {
             c.name.as_deref() == Some(t)
+                || c.label() == t
                 || c.pid.to_string() == t
                 || (t.len() >= 4 && (c.session_id.starts_with(t) || a.id.starts_with(t)))
         })
@@ -653,6 +676,7 @@ mod tests {
             session_id: "s".into(),
             cwd: cwd.to_path_buf(),
             name: None,
+            name_derived: false,
             status: None,
             socket: "/tmp/x.sock".into(),
         };
@@ -723,6 +747,45 @@ mod tests {
     }
 
     #[test]
+    fn a_derived_name_ends_in_the_session_id_prefix_a_chosen_one_is_kept() {
+        let mk = |name: Option<&str>, derived: bool| ClaudeSession {
+            pid: 490,
+            session_id: "c3566618-95bf-4d11-83a0-834e6331ad55".into(),
+            cwd: "/r".into(),
+            name: name.map(Into::into),
+            name_derived: derived,
+            status: None,
+            socket: "/tmp/x.sock".into(),
+        };
+        assert_eq!(mk(Some("codemark-f0"), true).label(), "codemark-c3566618");
+        assert_eq!(mk(Some("my-repo-f0"), true).label(), "my-repo-c3566618");
+        assert_eq!(mk(Some("f0"), true).label(), "f0-c3566618");
+        assert_eq!(mk(Some("agent-messaging"), false).label(), "agent-messaging");
+        assert_eq!(mk(None, false).label(), "claude-490");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_registry_says_whether_claude_derived_the_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("1.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let me = std::process::id();
+        let entry = serde_json::json!({
+            "pid": me, "sessionId": "c3566618-95bf", "cwd": tmp.path(),
+            "kind": "interactive", "peerProtocol": 1, "name": "codemark-f0",
+            "nameSource": "derived", "messagingSocketPath": sock,
+        });
+        std::fs::write(tmp.path().join(format!("{me}.json")), entry.to_string()).unwrap();
+        let found = list_sessions_in(tmp.path());
+        assert_eq!(found[0].label(), "codemark-c3566618");
+        // `@codemark-c3566618` finds it, as `@codemark-f0` still does.
+        let pair = [(found[0].clone(), AgentSession::new(KIND, Some(found[0].label())))];
+        assert!(find_session(&pair, "@codemark-c3566618").is_ok());
+        assert!(find_session(&pair, "codemark-f0").is_ok());
+    }
+
+    #[test]
     fn sync_reuses_rows_by_session_id_and_ends_vanished_ones() {
         let (db, _, _) = seeded();
         let s = ClaudeSession {
@@ -730,6 +793,7 @@ mod tests {
             session_id: "1d5e7baf".into(),
             cwd: "/r".into(),
             name: Some("codemark-47".into()),
+            name_derived: false,
             status: Some("idle".into()),
             socket: "/tmp/cc-socks/42.sock".into(),
         };
