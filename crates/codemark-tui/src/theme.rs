@@ -387,6 +387,22 @@ impl Palette {
         }
     }
 
+    /// Background for a secondary surface such as the comment list beside the
+    /// code: the theme's background nudged toward its foreground, so it reads
+    /// as a slightly raised panel on dark themes and a slightly sunken one on
+    /// light themes. ANSI palettes, which have no RGB to blend, keep the
+    /// terminal's own background (`Color::Reset`).
+    pub fn surface(&self) -> Color {
+        const LIFT: f32 = 0.06;
+        match (self.inverse, self.emphasis) {
+            (Color::Rgb(br, bg, bb), Color::Rgb(fr, fg, fb)) => {
+                let lerp = |x: u8, y: u8| (x as f32 * (1.0 - LIFT) + y as f32 * LIFT).round() as u8;
+                Color::Rgb(lerp(br, fr), lerp(bg, fg), lerp(bb, fb))
+            }
+            _ => Color::Reset,
+        }
+    }
+
     /// Derive the full chrome palette from a syntect theme.
     ///
     /// Structural roles come from the global settings (`emphasis` from the
@@ -794,6 +810,21 @@ mod tests {
         assert_ne!(palette.linked(), palette.accent);
         // ANSI palettes can't blend and fall back to gray.
         assert_eq!(Palette::default().linked(), Color::Gray);
+    }
+
+    #[test]
+    fn surface_nudges_the_background_toward_the_foreground() {
+        let registry = registry_with_no_user_dir();
+        let (_, palette) = registry.resolve_full("Everforest Dark");
+        let (Color::Rgb(sr, sg, sb), Color::Rgb(br, bg, bb)) = (palette.surface(), palette.inverse)
+        else {
+            panic!("RGB theme should give an RGB surface");
+        };
+        // Dark theme: slightly lighter than the background, but still close.
+        assert!(sr > br && sg > bg && sb > bb);
+        assert!(sr - br < 20 && sg - bg < 20 && sb - bb < 20);
+        // ANSI palettes keep the terminal's background.
+        assert_eq!(Palette::default().surface(), Color::Reset);
     }
 
     #[test]

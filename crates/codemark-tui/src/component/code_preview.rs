@@ -1284,6 +1284,9 @@ impl CodePreview {
             return;
         }
         let palette = crate::theme::palette();
+        // A tinted surface sets the list apart from the code beside it. Bubble
+        // and hint spans set no background of their own, so it shows through.
+        buf.set_style(area, Style::default().bg(palette.surface()));
         if self.inline.threads.is_empty() && self.inline.loose.is_empty() {
             let hint = Line::from(Span::styled(
                 " No comments · c on a line adds one",
