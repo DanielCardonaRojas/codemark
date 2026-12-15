@@ -12,6 +12,8 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Widget, Wrap};
+use std::sync::Arc;
+use syntect::highlighting::Theme;
 
 use codemark_core::engine::bookmark::BookmarkComment;
 use codemark_core::engine::comment_anchor::{self, CommentAnchor};
@@ -20,6 +22,7 @@ use super::BrowserLayout;
 use super::inline_threads::{bookmark_span, trimmed_line_span};
 use super::mention_complete::{self, MentionCandidate};
 use super::text_area::TextArea;
+use crate::component::highlight;
 
 /// What saving the draft will create.
 #[derive(Debug, Clone)]
@@ -58,6 +61,9 @@ pub(crate) struct CommentDraft {
     query_scroll_max: std::cell::Cell<usize>,
     /// Where the Query tab was last drawn, so only the wheel over it scrolls.
     query_area: std::cell::Cell<ratatui::layout::Rect>,
+    /// The anchor query, syntax-highlighted with the theme it was built for,
+    /// so rendering doesn't re-parse it every frame. Rebuilt on theme change.
+    query_highlight: std::cell::RefCell<Option<(Arc<Theme>, Vec<Line<'static>>)>>,
     /// Agents an `@` can complete to, read when the first `@` is typed.
     mentions: Option<Vec<MentionCandidate>>,
     /// The highlighted row of the `@` list.
@@ -82,6 +88,7 @@ impl CommentDraft {
             query_scroll: 0,
             query_scroll_max: Default::default(),
             query_area: Default::default(),
+            query_highlight: Default::default(),
             mentions: None,
             mention_sel: 0,
             mention_dismissed: None,
@@ -119,6 +126,32 @@ impl CommentDraft {
             DraftKind::Reply { .. } => " Reply ",
             DraftKind::Edit { .. } => " Edit comment ",
         }
+    }
+
+    /// The anchor `query`, syntax-highlighted with the current preview theme
+    /// (cached per theme).
+    fn highlighted_query(&self, query: &str) -> Vec<Line<'static>> {
+        let theme = crate::component::code_preview::current_default_theme();
+        let mut cache = self.query_highlight.borrow_mut();
+        if let Some((cached, lines)) = cache.as_ref()
+            && Arc::ptr_eq(cached, &theme)
+        {
+            return lines.clone();
+        }
+        let lines: Vec<Line<'static>> =
+            highlight::highlight_lines(query, highlight::QUERY_EXTENSION, &theme)
+                .into_iter()
+                .map(|spans| {
+                    Line::from(
+                        spans
+                            .into_iter()
+                            .map(|(fg, text)| Span::styled(text, Style::default().fg(fg)))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+        *cache = Some((theme, lines.clone()));
+        lines
     }
 
     fn anchor(&self) -> Option<&CommentAnchor> {
@@ -596,12 +629,7 @@ impl BrowserLayout {
         };
 
         if let (DraftTab::Query, Some(anchor)) = (draft.tab, draft.anchor()) {
-            let query_style = Style::default().fg(palette.emphasis);
-            let mut lines: Vec<Line> = anchor
-                .query
-                .lines()
-                .map(|l| Line::from(Span::styled(l.to_string(), query_style)))
-                .collect();
+            let mut lines = draft.highlighted_query(&anchor.query);
             lines.push(Line::default());
             lines.push(Line::from(Span::styled(
                 format!("content hash {}", anchor.content_hash),
@@ -1085,6 +1113,38 @@ mod tests {
         layout.handle_event(&key(KeyCode::Tab));
         layout.handle_event(&key(KeyCode::Char('x')));
         assert_eq!(layout.comment_draft.as_ref().unwrap().body.text(), "typed x");
+    }
+
+    #[test]
+    fn query_tab_is_syntax_highlighted() {
+        let (mut layout, _dir) = layout_with_draft();
+        let draft = layout.comment_draft.as_mut().unwrap();
+        draft.kind = DraftKind::Anchored(CommentAnchor {
+            query: "(call_expression\n  function: (identifier) @target)".into(),
+            content_hash: "abc123".into(),
+            anchor_hint: "L3: ping();".into(),
+        });
+        draft.tab = DraftTab::Query;
+        let area = Rect::new(0, 0, 70, 14);
+        let mut buf = Buffer::empty(area);
+        layout.render_comment_draft(area, &mut buf);
+        // The foreground of the first cell of `text` on screen.
+        let fg_of = |text: &str| {
+            (0..area.height)
+                .find_map(|y| {
+                    let row: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
+                    let col = row.find(text)?;
+                    // Byte offset to column: the modal border is multi-byte.
+                    let x = row[..col].chars().count() as u16;
+                    Some(buf[(x, y)].fg)
+                })
+                .unwrap_or_else(|| panic!("{text:?} not rendered"))
+        };
+        let (node, field, capture) =
+            (fg_of("call_expression"), fg_of("function"), fg_of("@target"));
+        assert_ne!(node, capture);
+        assert_ne!(field, capture);
+        assert_ne!(node, field);
     }
 
     #[test]

@@ -550,7 +550,7 @@ impl RightPane {
         // The Query tab is just the raw query text (no rendering), so set it here.
         if let Some(query_preview) = self.steps.get_query_preview_mut() {
             query_preview.set_code(query);
-            query_preview.set_extension("scm".to_string());
+            query_preview.set_extension(crate::component::highlight::QUERY_EXTENSION.to_string());
         }
         self.refresh_inline_comments();
     }
@@ -1145,7 +1145,7 @@ impl RightPane {
         }
         if let Some(query_preview) = self.steps.get_query_preview_mut() {
             query_preview.set_code(query);
-            query_preview.set_extension("scm".to_string());
+            query_preview.set_extension(crate::component::highlight::QUERY_EXTENSION.to_string());
         }
         self.set_details_and_comments(details_markdown, comments_markdown);
 

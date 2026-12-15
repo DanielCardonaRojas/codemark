@@ -11,11 +11,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock, RwLock};
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{Style as SyntectStyle, Theme};
-use syntect::parsing::SyntaxSet;
-use syntect::util::LinesWithEndings;
+use std::sync::{Arc, RwLock};
+use syntect::highlighting::Theme;
 
 use super::Component;
 use super::inline_comments::{
@@ -24,20 +21,6 @@ use super::inline_comments::{
 };
 use super::search::{Jump, Search, SearchMatch};
 use crate::event::Event;
-
-/// Load the syntax set from embedded syntect-assets data.
-///
-/// This is called once at startup via `LazyLock`. The data is bundled
-/// at compile time from the syntect-assets package (which sources from
-/// the bat project's syntax definitions).
-fn load_syntax_set() -> SyntaxSet {
-    syntect_assets::assets::HighlightingAssets::from_binary()
-        .get_syntax_set()
-        .expect("syntect-assets binary data should always contain a valid syntax set")
-        .clone()
-}
-
-static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(load_syntax_set);
 
 /// Process-wide default theme applied to previews created after startup. Set
 /// once from config via [`set_default_theme`]; otherwise resolves the registry
@@ -144,7 +127,7 @@ pub struct CodePreview {
     /// is O(1) rather than a deep clone.
     cached_lines: RefCell<Rc<Vec<Line<'static>>>>,
     /// Highlighted output keyed by a hash of (extension + code), so revisiting a
-    /// step reuses its highlight instead of re-running syntect over the whole
+    /// step reuses its highlight instead of re-highlighting the whole
     /// file. Keyed by content (not path) so an on-disk edit naturally misses.
     /// Cleared on theme change; capped to bound memory.
     highlight_cache: RefCell<HashMap<u64, Rc<Vec<Line<'static>>>>>,
@@ -247,8 +230,8 @@ impl CodePreview {
     /// Set the code and extension together, reusing a cached highlight when the
     /// same content was rendered before.
     ///
-    /// This is the hot path for stepping through a collection: re-tokenizing a
-    /// whole file with syntect is the dominant per-step cost, so a repeat visit
+    /// This is the hot path for stepping through a collection: re-highlighting a
+    /// whole file is the dominant per-step cost, so a repeat visit
     /// swaps in the cached result in O(1). Setting both fields up front also
     /// avoids the double highlight that `set_code` + `set_extension` would incur
     /// when the language changes between steps.
@@ -337,53 +320,40 @@ impl CodePreview {
 
     /// Syntax-highlight the current code into gutter-prefixed lines.
     fn build_highlighted_lines(&self) -> Vec<Line<'static>> {
-        let syntax_set = &*SYNTAX_SET;
-        let theme = &*self.theme;
-        let syntax = syntax_set
-            .find_syntax_by_extension(&self.extension)
-            .unwrap_or_else(|| syntax_set.find_syntax_plain_text());
-
-        let mut h = HighlightLines::new(syntax, theme);
-        let mut highlighted = Vec::new();
+        let highlighted =
+            super::highlight::highlight_lines(&self.code, &self.extension, &self.theme);
 
         // Pad every line number to the same width (the file's widest number, min
         // 3 digits) so the gutter is uniform across all lines. `{:>3}` alone
         // leaves lines 1-999 narrower than lines 1000+ in the same file, which
         // would desync the rendered gutter from `gutter_width()` and misplace
         // the cursor on the narrower lines.
-        let total_lines = LinesWithEndings::from(&self.code).count();
-        let num_width = line_number_width(total_lines);
+        let num_width = line_number_width(highlighted.len());
+        let dim = Style::default().fg(crate::theme::palette().dim);
 
-        for (i, line) in LinesWithEndings::from(&self.code).enumerate() {
-            let ranges: Vec<(SyntectStyle, &str)> =
-                h.highlight_line(line, syntax_set).unwrap_or_default();
-            let mut spans = Vec::new();
-
-            // Gutter = 1-char sign column + line number padded to `num_width` + a
-            // trailing space. Sign column shows '┃' for lines in the bookmark range.
-            let sign = " "; // Default: no mark
-            spans.push(Span::styled(sign, Style::default().fg(crate::theme::palette().dim)));
-
-            // Add line number (gutter)
-            let line_num = format!("{:>num_width$} ", i + 1);
-            spans.push(Span::styled(line_num, Style::default().fg(crate::theme::palette().dim)));
-
-            // Comment sign column (`▾` / `▸` where a comment thread sits under
-            // the line), filled in at render time, then a separator space.
-            spans.push(Span::raw(" "));
-            spans.push(Span::raw(" "));
-
-            // Convert syntect style to ratatui style
-            for (style, text) in ranges {
-                let fg = Color::Rgb(style.foreground.r, style.foreground.g, style.foreground.b);
-                spans.push(Span::styled(
-                    text.trim_end_matches(['\n', '\r']).to_string(),
-                    Style::default().fg(fg),
-                ));
-            }
-            highlighted.push(Line::from(spans));
-        }
         highlighted
+            .into_iter()
+            .enumerate()
+            .map(|(i, ranges)| {
+                // Gutter = 1-char sign column (filled with '┃' at render time for
+                // lines in the bookmark range) + line number padded to
+                // `num_width` + a trailing space.
+                let mut spans = vec![
+                    Span::styled(" ", dim),
+                    Span::styled(format!("{:>num_width$} ", i + 1), dim),
+                    // Comment sign column (`▾` / `▸` where a comment thread sits
+                    // under the line), filled in at render time, then a separator.
+                    Span::raw(" "),
+                    Span::raw(" "),
+                ];
+                spans.extend(
+                    ranges
+                        .into_iter()
+                        .map(|(fg, text)| Span::styled(text, Style::default().fg(fg))),
+                );
+                Line::from(spans)
+            })
+            .collect()
     }
 
     // @lat: [[tui-line-range-selection#CodePreview Component#Jump to Range]]

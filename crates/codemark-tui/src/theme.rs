@@ -144,7 +144,7 @@ impl ThemeRegistry {
 
     /// Build a registry, loading user themes from `dir` (if it exists). Exposed
     /// for testing with a controlled directory.
-    fn with_user_dir(dir: Option<PathBuf>) -> Self {
+    pub(crate) fn with_user_dir(dir: Option<PathBuf>) -> Self {
         let user = dir
             .as_ref()
             .filter(|d| d.is_dir())
