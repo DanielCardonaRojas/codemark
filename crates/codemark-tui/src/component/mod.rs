@@ -4,6 +4,7 @@
 //! for rendering itself to a specific area of the terminal and handling events.
 
 pub mod code_preview;
+pub mod highlight;
 pub mod inline_comments;
 pub mod markdown_panel;
 pub mod panel;

@@ -746,7 +746,7 @@ impl TabbedPanel {
 
         let info = MarkdownPanel::new();
 
-        let query_preview = CodePreview::new("", "scm");
+        let query_preview = CodePreview::new("", crate::component::highlight::QUERY_EXTENSION);
 
         let tabs = TabSelection::new(vec![Tab::new("Steps"), Tab::new("Info"), Tab::new("Query")]);
 
