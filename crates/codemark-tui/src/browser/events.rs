@@ -437,7 +437,13 @@ impl BrowserLayout {
     /// comments and agent state; when the step changed, load its agent
     /// state. Every 20 ticks (5 s) threads waiting on an agent are rebuilt so
     /// "offline" and "no answer yet" appear without a write. Returns whether
-    /// anything was reloaded.
+    /// anything on screen changed.
+    ///
+    /// Most commits another process makes are agent heartbeats (each running
+    /// agent's, and the inbox worker's every 5 s), so a moved `data_version`
+    /// only re-reads the step's comments and agent state — cheap queries —
+    /// and re-renders the step's markdown, off the UI thread, only when its
+    /// comments actually changed.
     fn poll_agent_bridge(&mut self) -> bool {
         // Every 5 s: mirror the repo's Claude Code sessions (so they read as
         // live and @mentions reach them) and write any reply still queued for
@@ -455,9 +461,12 @@ impl BrowserLayout {
         let previous = self.bridge_seen.replace((path.clone(), version));
         match previous {
             Some((p, v)) if p == path && v != version => {
-                tracing::debug!(target: "codemark::agent", version, "database changed; reloading step comments");
-                self.right_pane.reload_step_comments(db);
-                true
+                tracing::debug!(target: "codemark::agent", version, "database changed; checking step comments");
+                let outcome = self.right_pane.reload_step_comments_if_changed(db);
+                if outcome.comments_changed {
+                    self.spawn_step_markdown_task();
+                }
+                outcome.redraw
             }
             _ if !self.right_pane.agent_states_current() => {
                 if self.right_pane.reload_agent_states(db) {
