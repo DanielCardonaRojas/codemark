@@ -3,8 +3,10 @@
 ;
 ; Adapted from that grammar's `queries/query/highlights.scm`, which targets
 ; Neovim. Differences:
-; - tree-sitter-highlight gives a node the capture of the FIRST pattern that
-;   matches it (Neovim: the last), so specific patterns come before general ones.
+; - When several patterns capture the same node, tree-sitter-highlight keeps
+;   the LAST one and drops the earlier pattern's whole match. So general rules
+;   come first, specific ones after, and no private `@_name` captures (see the
+;   predicate arguments below).
 ; - `#lua-match?` (Neovim-only; plain tree-sitter never evaluates it, so such a
 ;   pattern matches unconditionally) is rewritten as `#match?`.
 ; - `@spell` / `@nospell` are dropped.
@@ -13,7 +15,9 @@
 ;   combination that keeps those four apart under the most bundled TextMate
 ;   themes (upstream's `@variable` / `@type` are uncolored in many of them).
 
-; Comment directives, before the general comment rule.
+(comment) @comment
+
+; Comment directives, after the general comment rule so they win.
 ((program
   .
   (comment)*
@@ -31,51 +35,9 @@
 ((comment) @keyword.directive
   (#match? @keyword.directive "^;+\\s*format-ignore\\s*$"))
 
-(comment) @comment
-
-; Predicates. The name pattern comes first so the private `@_name` captures
-; below never shadow it.
-(predicate
-  name: (identifier) @function.call)
-
-(predicate
-  "#" @function.call)
-
-(predicate_type) @function.call
-
-(predicate
-  "." @punctuation.special)
-
-((parameters
-  (identifier) @number)
-  (#match? @number "^[-+]?[0-9]+(.[0-9]+)?$"))
-
-((predicate
-  name: (identifier) @_name
-  parameters: (parameters
-    .
-    (capture)?
-    .
-    (identifier) @property))
-  (#eq? @_name "set"))
-
-((predicate
-  name: (identifier) @_name
-  parameters: (parameters
-    (string) @string.regexp))
-  (#any-of? @_name "match" "not-match" "vim-match" "not-vim-match" "lua-match" "not-lua-match"))
-
-((predicate
-  name: (identifier) @_name
-  parameters: (parameters
-    (string) @string.regexp
-    .
-    (string) .))
-  (#any-of? @_name "gsub" "not-gsub"))
+(string) @string
 
 (escape_sequence) @string.escape
-
-(string) @string
 
 (capture) @variable.parameter
 
@@ -111,3 +73,46 @@
   ":"
   "/"
 ] @punctuation.delimiter
+
+(predicate
+  name: (identifier) @function.call)
+
+(predicate
+  "#" @function.call)
+
+(predicate_type) @function.call
+
+(predicate
+  "." @punctuation.special)
+
+; Predicate arguments, after the predicate-name rule so they win. Upstream
+; captures the name as the private `@_name`; here it is `@function.call`,
+; because when a later pattern takes over a node tree-sitter-highlight drops
+; the earlier pattern's whole match: a `@_name` would either blank the name or,
+; overridden, take the argument captures down with it.
+((parameters
+  (identifier) @number)
+  (#match? @number "^[-+]?[0-9]+(\\.[0-9]+)?$"))
+
+((predicate
+  name: (identifier) @function.call
+  parameters: (parameters
+    .
+    (capture)?
+    .
+    (identifier) @property))
+  (#eq? @function.call "set"))
+
+((predicate
+  name: (identifier) @function.call
+  parameters: (parameters
+    (string) @string.regexp))
+  (#any-of? @function.call "match" "not-match" "vim-match" "not-vim-match" "lua-match" "not-lua-match"))
+
+((predicate
+  name: (identifier) @function.call
+  parameters: (parameters
+    (string) @string.regexp
+    .
+    (string) .))
+  (#any-of? @function.call "gsub" "not-gsub"))

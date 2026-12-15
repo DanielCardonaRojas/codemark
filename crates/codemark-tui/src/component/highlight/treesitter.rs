@@ -176,6 +176,55 @@ mod tests {
         assert!(config_for("scm").is_none());
     }
 
+    /// The capture tree-sitter-highlight assigns to the first occurrence of
+    /// `text` in `code`; `None` when uncolored. Panics if a run boundary
+    /// splits it.
+    fn capture_of(code: &str, text: &str) -> Option<&'static str> {
+        let config = config_for(QUERY_EXTENSION).unwrap();
+        let runs = HIGHLIGHTER.with_borrow_mut(|h| highlight_runs(h, config, code)).unwrap();
+        let start = code.find(text).unwrap_or_else(|| panic!("{text:?} not in {code:?}"));
+        let end = start + text.len();
+        let (_, _, highlight) = runs
+            .iter()
+            .find(|(s, e, _)| *s <= start && end <= *e)
+            .unwrap_or_else(|| panic!("{text:?} split across runs in {code:?}"));
+        highlight.map(|h| CAPTURE_SCOPES[h].0)
+    }
+
+    #[test]
+    fn specific_patterns_override_general_ones() {
+        // tree-sitter-highlight keeps the last pattern matching a node.
+        assert_eq!(
+            capture_of("; inherits: rust\n(a)\n", "; inherits: rust"),
+            Some("keyword.import")
+        );
+        assert_eq!(capture_of("; plain\n(a)\n", "; plain"), Some("comment"));
+        let code = "((a) @x (#match? @x \"^b\"))\n";
+        assert_eq!(capture_of(code, "\"^b\""), Some("string.regexp"));
+        let code = "((a) @x (#eq? @x \"b\"))\n";
+        assert_eq!(capture_of(code, "\"b\""), Some("string"));
+    }
+
+    #[test]
+    fn predicate_names_survive_private_name_captures() {
+        for code in [
+            "((a) @x (#match? @x \"b\"))\n",
+            "((a) @x (#set! priority 105))\n",
+            "((a) @x (#gsub! @x \"b\" \"c\"))\n",
+            "((a) @x (#eq? @x \"b\"))\n",
+        ] {
+            let name = code.split('#').nth(1).unwrap().split(['?', '!']).next().unwrap();
+            assert_eq!(capture_of(code, name), Some("function.call"), "{code}");
+        }
+        assert_eq!(capture_of("((a) @x (#set! priority 105))\n", "priority"), Some("property"));
+    }
+
+    #[test]
+    fn numeric_parameters_need_a_literal_decimal_point() {
+        assert_eq!(capture_of("((a) @x (#set! k 1.5))\n", "1.5"), Some("number"));
+        assert_ne!(capture_of("((a) @x (#set! k 1a5))\n", "1a5"), Some("number"));
+    }
+
     #[test]
     fn capture_sigil_shares_the_capture_color() {
         let theme = crate::theme::default_theme();
@@ -188,7 +237,8 @@ mod tests {
     /// encode palette indices, not colors, so they are skipped.)
     #[test]
     fn query_parts_are_colored_under_every_theme() {
-        let registry = crate::theme::ThemeRegistry::new();
+        // Bundled themes only: a user's theme directory must not decide the outcome.
+        let registry = crate::theme::ThemeRegistry::with_user_dir(None);
         for name in registry.available() {
             if name.starts_with("ansi") || name.starts_with("base16") {
                 continue;
