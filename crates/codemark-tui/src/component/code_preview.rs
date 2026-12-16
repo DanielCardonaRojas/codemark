@@ -21,6 +21,7 @@ use super::inline_comments::{
 };
 use super::search::{Jump, Search, SearchMatch};
 use crate::event::Event;
+use codemark_core::engine::breadcrumbs::ContainerScope;
 
 /// Process-wide default theme applied to previews created after startup. Set
 /// once from config via [`set_default_theme`]; otherwise resolves the registry
@@ -68,6 +69,27 @@ fn line_number_width(total_lines: usize) -> usize {
     total_lines.max(1).to_string().len().max(3)
 }
 
+/// The multi-line containers of `code`, parsed with the grammar its
+/// `extension` resolves to. Empty when no grammar claims the extension or the
+/// grammar fails to load: the preview then pins nothing.
+fn container_scopes(code: &str, extension: &str) -> Vec<ContainerScope> {
+    use codemark_core::parser::languages::{Language, Parser};
+    if code.is_empty() {
+        return Vec::new();
+    }
+    let Some(language) = Language::from_extension(extension) else { return Vec::new() };
+    let tree = match Parser::new(language.clone()).and_then(|mut p| p.parse(code.as_bytes())) {
+        Ok(tree) => tree,
+        Err(e) => {
+            tracing::debug!(target: "codemark::ui", extension, error = %e, "sticky headers: parse failed");
+            return Vec::new();
+        }
+    };
+    let scopes = codemark_core::engine::breadcrumbs::container_scopes(&tree, &language);
+    tracing::trace!(target: "codemark::ui", extension, scopes = scopes.len(), "sticky header scopes");
+    scopes
+}
+
 /// Upper bound on distinct highlighted files retained by a single preview's
 /// [`highlight_cache`](CodePreview::highlight_cache). Comfortably exceeds a
 /// typical collection's step count; on overflow the cache is cleared wholesale.
@@ -76,6 +98,11 @@ const HIGHLIGHT_CACHE_CAP: usize = 64;
 /// Cells one horizontal wheel notch moves the code, like neovim's default
 /// `mousescroll=hor:6`.
 const H_SCROLL_STEP: i32 = 6;
+
+/// Most container headers pinned at the top at once (see
+/// [`CodePreview::sticky_lines`]). The pane's height caps it further, so code
+/// always keeps at least two thirds of it.
+const MAX_STICKY_HEADERS: usize = 5;
 
 // @lat: [[tui-line-range-selection#CodePreview component]]
 /// A component for displaying syntax-highlighted code with line numbers.
@@ -131,6 +158,14 @@ pub struct CodePreview {
     /// file. Keyed by content (not path) so an on-disk edit naturally misses.
     /// Cleared on theme change; capped to bound memory.
     highlight_cache: RefCell<HashMap<u64, Rc<Vec<Line<'static>>>>>,
+    /// Multi-line containers (classes, functions, ...) of the code currently
+    /// displayed, in document order: their first lines are the sticky headers
+    /// pinned at the top while scrolling through their bodies.
+    scopes: RefCell<Rc<Vec<ContainerScope>>>,
+    /// Container scopes keyed like [`highlight_cache`](Self::highlight_cache),
+    /// so revisiting a step doesn't re-parse its file. Kept across theme
+    /// changes: scopes don't depend on colors.
+    scope_cache: RefCell<HashMap<u64, Rc<Vec<ContainerScope>>>>,
     /// Optional file name header displayed above the code
     file_header: Option<String>,
     /// Theme used for syntax highlighting. Shared via `Arc` so cloning a
@@ -211,6 +246,8 @@ impl CodePreview {
             last_area: std::cell::Cell::new(Rect::default()),
             cached_lines: RefCell::new(Rc::new(Vec::new())),
             highlight_cache: RefCell::new(HashMap::new()),
+            scopes: RefCell::new(Rc::new(Vec::new())),
+            scope_cache: RefCell::new(HashMap::new()),
             file_header: None,
             theme: default_theme(),
             inline: Box::default(),
@@ -241,6 +278,7 @@ impl CodePreview {
         self.reset_view();
 
         let key = self.highlight_key();
+        self.refresh_scopes(key);
         if let Some(lines) = self.highlight_cache.borrow().get(&key) {
             *self.cached_lines.borrow_mut() = Rc::clone(lines);
             self.invalidate_layout();
@@ -315,7 +353,26 @@ impl CodePreview {
     /// — that is populated only via [`set_code_keyed`](Self::set_code_keyed).
     fn refresh_cache(&self) {
         *self.cached_lines.borrow_mut() = Rc::new(self.build_highlighted_lines());
+        self.refresh_scopes(self.highlight_key());
         self.invalidate_layout();
+    }
+
+    /// Point [`scopes`](Self::scopes) at the current code's containers,
+    /// parsing it only when `key` (see [`Self::highlight_key`]) was not seen
+    /// before.
+    fn refresh_scopes(&self, key: u64) {
+        if let Some(scopes) = self.scope_cache.borrow().get(&key) {
+            *self.scopes.borrow_mut() = Rc::clone(scopes);
+            return;
+        }
+        let scopes = Rc::new(container_scopes(&self.code, &self.extension));
+        let mut cache = self.scope_cache.borrow_mut();
+        // Same crude cap as the highlight cache.
+        if cache.len() >= HIGHLIGHT_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, Rc::clone(&scopes));
+        *self.scopes.borrow_mut() = scopes;
     }
 
     /// Syntax-highlight the current code into gutter-prefixed lines.
@@ -406,11 +463,10 @@ impl CodePreview {
 
             let (start_row, end_row) = (self.row_of(start), self.row_of(end_value));
             if area_height > 0 {
-                self.scroll_offset.set(self.calculate_scroll_offset(
-                    start_row,
-                    end_row,
-                    area_height,
-                ));
+                let offset = self.calculate_scroll_offset(start_row, end_row, area_height);
+                // The range's first line must not land under a sticky header.
+                let offset = self.clear_of_sticky(start_row, offset as usize, area_height);
+                self.scroll_offset.set(offset as u16);
             } else {
                 // No area info yet - set a reasonable default
                 self.scroll_offset.set(start_row.saturating_sub(2) as u16);
@@ -1528,6 +1584,7 @@ impl CodePreview {
     }
 
     /// Scroll just enough to show the cursor; a whole bubble when it fits.
+    /// Scrolling up keeps it clear of the sticky headers.
     fn scroll_to_cursor(&mut self) {
         let Some((first, last)) = self.cursor_rows() else { return };
         let height = self.last_area.get().height as usize;
@@ -1537,9 +1594,83 @@ impl CodePreview {
         let offset = self.scroll_offset.get() as usize;
         if last >= offset + height {
             self.scroll_offset.set((last + 1).saturating_sub(height).min(first) as u16);
-        } else if first < offset {
-            self.scroll_offset.set(first as u16);
+        } else {
+            let clear = self.clear_of_sticky(first, offset, height);
+            if clear != offset {
+                self.scroll_offset.set(clear as u16);
+            }
         }
+    }
+
+    /// Source line drawn at display row `row`: a code line, or the line a
+    /// bubble sits under.
+    fn line_at_row(&self, layout: &RowLayout, row: usize) -> Option<usize> {
+        match *layout.rows.get(row)? {
+            DisplayRow::Code(line) => Some(line),
+            DisplayRow::Bubble { thread, .. } => {
+                self.inline.threads.get(thread).map(|t| self.thread_line(t))
+            }
+        }
+    }
+
+    /// Source lines pinned at the top of a `height`-row view scrolled to
+    /// display row `offset`, outermost first: the first line of each
+    /// container whose header has scrolled off while its body is on screen.
+    ///
+    /// Each pinned header covers one more row, so the line it has to enclose
+    /// is the one drawn just below it. A container is pinned only while some
+    /// of its body is still visible under its header; as its last line
+    /// scrolls up, its header is let go.
+    fn sticky_lines(&self, layout: &RowLayout, offset: usize, height: usize) -> Vec<usize> {
+        let max = MAX_STICKY_HEADERS.min(height / 3);
+        let scopes = self.scopes.borrow();
+        let mut pinned = Vec::new();
+        for scope in scopes.iter() {
+            if pinned.len() >= max {
+                break;
+            }
+            let top = offset + pinned.len();
+            let Some(top_line) = self.line_at_row(layout, top) else { break };
+            // Scopes are in document order: none further down starts above.
+            if scope.start_line > top_line {
+                break;
+            }
+            let below = self.line_at_row(layout, top + 1).unwrap_or(top_line);
+            if layout.row_of(scope.start_line) < top && scope.end_line >= below {
+                pinned.push(scope.start_line);
+            }
+        }
+        pinned
+    }
+
+    /// Draw the sticky headers over the top rows of `code_area`, on the
+    /// theme's raised surface so they read as pinned rather than as code.
+    /// ANSI themes have no surface color; the last header is underlined
+    /// instead to mark where the pinned band ends.
+    fn render_sticky(&self, headers: Vec<Line<'static>>, code_area: Rect, buf: &mut Buffer) {
+        let Some(last) = headers.len().checked_sub(1) else { return };
+        let surface = crate::theme::palette().surface();
+        let width = code_area.width.saturating_sub(u16::from(self.scrollbar_in_pane()));
+        for (k, line) in headers.into_iter().enumerate() {
+            let row = Rect { y: code_area.y + k as u16, height: 1, width, ..code_area };
+            let mut style = Style::default().bg(surface);
+            if surface == Color::Reset && k == last {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            ratatui::widgets::Clear.render(row, buf);
+            ratatui::widgets::Paragraph::new(line).style(style).render(row, buf);
+        }
+    }
+
+    /// The largest scroll offset, no further down than `offset`, that shows
+    /// display row `row` below the sticky headers.
+    fn clear_of_sticky(&self, row: usize, offset: usize, height: usize) -> usize {
+        let layout = self.layout();
+        let mut offset = offset.min(row);
+        while offset > 0 && row < offset + self.sticky_lines(&layout, offset, height).len() {
+            offset -= 1;
+        }
+        offset
     }
 
     /// `n` / `N`: jump to the next (or previous) comment thread in display
@@ -1630,10 +1761,21 @@ impl CodePreview {
         let offset =
             (self.scroll_offset.get() as usize).min(self.scroll_rows().saturating_sub(height));
         self.scroll_offset.set(offset as u16);
-        let row = offset + y.saturating_sub(area.y) as usize;
-        let Some(&display_row) = self.layout().rows.get(row) else { return false };
+        let screen_row = y.saturating_sub(area.y) as usize;
         // A click places the cursor, as in vim: it ends a `v` selection
         // rather than stretching it to wherever the click landed.
+        let pinned = self.sticky_lines(&self.layout(), offset, height);
+        if let Some(&line) = pinned.get(screen_row) {
+            // A sticky header stands for its container's first line: go there.
+            self.visual_anchor = None;
+            self.selected_line = Some(line);
+            self.inline.cursor_on = None;
+            self.clamp_cursor_col();
+            self.scroll_to_cursor();
+            return true;
+        }
+        let row = offset + screen_row;
+        let Some(&display_row) = self.layout().rows.get(row) else { return false };
         self.visual_anchor = None;
         match display_row {
             DisplayRow::Code(line) => {
@@ -1935,6 +2077,22 @@ impl Component for CodePreview {
         let picked_beside = self.inline.beside.get() && cursor_thread.is_some();
         let selected_row = cursor_row.filter(|_| !picked_beside);
         let search_cells = self.visible_search_cells(&layout, offset, height);
+        // Sticky headers, drawn over the top rows last. The cursor never
+        // sits under them (see `scroll_to_cursor`), so nothing is lost.
+        let sticky: Vec<Line<'static>> = self
+            .sticky_lines(&layout, offset, height)
+            .into_iter()
+            .filter_map(|i| {
+                let line = cached.get(i)?;
+                // No range or comment sign: the header only names its scope.
+                let mut spans = vec![Span::raw(" ")];
+                spans.extend(line.spans.get(1).cloned());
+                spans.push(Span::raw(" "));
+                spans.extend(line.spans.get(3).cloned());
+                spans.extend(skip_cells(line.spans.iter().skip(4), h_scroll));
+                Some(Line::from(spans))
+            })
+            .collect();
         drop(layout);
         drop(cached); // Drop cached before rendering
 
@@ -2015,6 +2173,8 @@ impl Component for CodePreview {
                 }
             }
         }
+
+        self.render_sticky(sticky, code_area, buf);
 
         // Beside the code the scrollbar sits at the far right of the side
         // list, so code and comments read as one viewport.
@@ -3885,5 +4045,118 @@ mod tests {
         preview.set_focus(false);
         preview.set_focus(true);
         assert!(!preview.has_mode_to_escape());
+    }
+
+    /// A Rust file nesting `fn run` in `impl Thing` in `mod outer`, with
+    /// `body` statements in the function (lines 3 to `2 + body`).
+    fn nested_rust(body: usize) -> String {
+        let mut code = String::from("mod outer {\n    impl Thing {\n        fn run() {\n");
+        for i in 0..body {
+            code.push_str(&format!("            let a{i} = {i};\n"));
+        }
+        code.push_str("        }\n    }\n}\n");
+        code
+    }
+
+    /// The cursor's display row is below the pinned headers.
+    fn cursor_clear_of_sticky(preview: &CodePreview) -> bool {
+        let height = preview.last_area().height as usize;
+        let offset = preview.visible_offset();
+        let pinned = preview.sticky_lines(&preview.layout(), offset, height).len();
+        let row = preview.row_of(preview.cursor_position().unwrap().0);
+        row >= offset + pinned
+    }
+
+    #[test]
+    fn scrolled_off_containers_are_pinned_at_the_top() {
+        let preview = CodePreview::new(nested_rust(30), "rs");
+        render_to_buffer(&preview, 60, 12);
+        let mut preview = preview;
+        assert!(preview.scroll_by(6));
+        let buf = render_to_buffer(&preview, 60, 12);
+
+        assert!(row_text(&buf, 0).contains("mod outer {"), "{:?}", row_text(&buf, 0));
+        assert!(row_text(&buf, 1).contains("impl Thing {"), "{:?}", row_text(&buf, 1));
+        assert!(row_text(&buf, 2).contains("fn run() {"), "{:?}", row_text(&buf, 2));
+        // The headers cover lines 6-8; code resumes with the line below them.
+        assert!(row_text(&buf, 3).contains("let a6 = 6;"), "{:?}", row_text(&buf, 3));
+        // Pinned headers keep their own line numbers.
+        assert!(row_text(&buf, 0).contains("1 "), "{:?}", row_text(&buf, 0));
+    }
+
+    #[test]
+    fn nothing_is_pinned_at_the_top_of_the_file_or_without_a_grammar() {
+        let preview = CodePreview::new(nested_rust(30), "rs");
+        let buf = render_to_buffer(&preview, 60, 12);
+        assert!(row_text(&buf, 1).contains("impl Thing {"), "{:?}", row_text(&buf, 1));
+        assert!(row_text(&buf, 3).contains("let a0 = 0;"), "{:?}", row_text(&buf, 3));
+
+        let mut plain = CodePreview::new(nested_rust(30), "txt");
+        render_to_buffer(&plain, 60, 12);
+        assert!(plain.scroll_by(6));
+        let buf = render_to_buffer(&plain, 60, 12);
+        assert!(row_text(&buf, 0).contains("let a3 = 3;"), "{:?}", row_text(&buf, 0));
+    }
+
+    #[test]
+    fn a_header_is_released_once_its_body_scrolls_away() {
+        // `fn run` ends on line 5; with its closing brace at the top there
+        // is no body left to name, so only the outer two stay pinned.
+        let mut preview = CodePreview::new(nested_rust(2) + &"// pad\n".repeat(20), "rs");
+        render_to_buffer(&preview, 60, 12);
+        assert!(preview.scroll_by(4));
+        let buf = render_to_buffer(&preview, 60, 12);
+        assert!(row_text(&buf, 0).contains("mod outer {"), "{:?}", row_text(&buf, 0));
+        assert!(row_text(&buf, 1).contains("impl Thing {"), "{:?}", row_text(&buf, 1));
+        assert!(!row_text(&buf, 2).contains("fn run"), "{:?}", row_text(&buf, 2));
+    }
+
+    #[test]
+    fn moving_up_keeps_the_cursor_clear_of_the_sticky_headers() {
+        let mut preview = CodePreview::new(nested_rust(30), "rs");
+        preview.set_focus(true);
+        render_to_buffer(&preview, 60, 12);
+        preview.jump_to_range(20, None);
+        render_to_buffer(&preview, 60, 12);
+        while preview.cursor_position().unwrap().0 > 0 {
+            assert!(press(&mut preview, 'k'));
+            render_to_buffer(&preview, 60, 12);
+            assert!(
+                cursor_clear_of_sticky(&preview),
+                "cursor on line {} hidden under a header",
+                preview.cursor_position().unwrap().0
+            );
+        }
+    }
+
+    #[test]
+    fn jumping_to_a_nested_range_keeps_its_first_line_clear() {
+        let mut preview = CodePreview::new(nested_rust(30), "rs");
+        render_to_buffer(&preview, 60, 12);
+        // Taller than the pane, so the view starts just above the range.
+        preview.jump_to_range(2, Some(33));
+        render_to_buffer(&preview, 60, 12);
+        assert!(cursor_clear_of_sticky(&preview));
+    }
+
+    #[test]
+    fn clicking_a_sticky_header_moves_the_cursor_to_it() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut preview = CodePreview::new(nested_rust(30), "rs");
+        preview.set_focus(true);
+        render_to_buffer(&preview, 60, 12);
+        assert!(preview.scroll_by(10));
+        render_to_buffer(&preview, 60, 12);
+
+        let click = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 20,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(preview.handle_event(&click));
+        assert_eq!(preview.cursor_position(), Some((1, None)), "the `impl Thing` header");
+        render_to_buffer(&preview, 60, 12);
+        assert!(cursor_clear_of_sticky(&preview));
     }
 }
