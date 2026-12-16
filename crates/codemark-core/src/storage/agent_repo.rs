@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::engine::agent::{
-    AgentSession, Delivery, DeliveryStatus, ThreadAgentState, answers_to, is_reachable, mentions,
-    now_rfc3339,
+    AgentSession, Delivery, DeliveryStatus, ThreadAgentState, answers_to, is_labelled,
+    is_reachable, mentions, now_rfc3339,
 };
 use crate::engine::bookmark::BookmarkComment;
 use crate::error::{Error, Result};
@@ -401,8 +401,7 @@ impl Database {
             .into_iter()
             .filter(|s| answers_to(s, name) && is_reachable(s))
             .collect();
-        let labelled =
-            |s: &AgentSession| s.label.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(name));
+        let labelled = |s: &AgentSession| is_labelled(s, name);
         let pool: Vec<AgentSession> = if candidates.iter().any(labelled) {
             candidates.into_iter().filter(labelled).collect()
         } else {
@@ -878,6 +877,20 @@ mod tests {
         // Later replies need no mention: the thread is claude's now.
         let d = db.insert_reply_with_delivery(&reply_to(&root, "and why?"), &root.id).unwrap();
         assert_eq!(d.unwrap().session_id, claude.id);
+    }
+
+    #[test]
+    fn a_label_with_spaces_is_reached_by_its_kebab_case_mention() {
+        let db = Database::open_in_memory().unwrap();
+        let bm = bookmark(&db);
+        let review = session(&db, "claude-code", "Review Agent");
+        session(&db, "claude-code", "review");
+
+        let root = BookmarkComment::new(&bm.id, "daniel", "@review-agent is this safe?");
+        let routed = db.insert_comment_routed(&root, &root.id).unwrap();
+        assert!(routed.unmatched.is_empty());
+        assert_eq!(routed.deliveries.len(), 1);
+        assert_eq!(routed.deliveries[0].session_id, review.id);
     }
 
     #[test]
