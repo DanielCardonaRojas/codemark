@@ -16,8 +16,8 @@ them.
 Browse collections with the arrow keys, open one with `Enter`, and step through
 its bookmarks with `→`. On a step, `]` flips between the Steps (code) / Info /
 Query preview tabs. The Query tab shows the stored tree-sitter query that
-finds the bookmark again, syntax-highlighted with the same tree-sitter
-highlighter as the code. The fixture includes one **Drifted** step, whose code
+finds the bookmark again, syntax-highlighted with tree-sitter using the same
+color theme as the code. The fixture includes one **Drifted** step, whose code
 changed after it was bookmarked, and one **Broken** bookmark, whose function
 was removed. That way you see how health shows up, not just the happy path.
 
