@@ -78,11 +78,11 @@ pub(super) fn candidates(db: &Database) -> Vec<MentionCandidate> {
     let mut names: Vec<(String, String)> = Vec::new();
     for p in &sessions {
         let status = p.status.as_deref().map(|s| format!(" · {s}")).unwrap_or_default();
-        // A label with spaces is offered in kebab case, the form `@` reaches.
-        names.push((
-            mention_handle(p.session.display_name()),
-            format!("{}{status}", p.session.kind),
-        ));
+        // A label with spaces is offered in kebab case, the form `@` reaches;
+        // an unlabelled session goes by its kind, which `@` matches as is.
+        let name =
+            p.session.label.as_deref().map_or_else(|| p.session.kind.clone(), mention_handle);
+        names.push((name, format!("{}{status}", p.session.kind)));
     }
     for p in &sessions {
         let kind = p.session.kind.split('-').next().unwrap_or(&p.session.kind);
