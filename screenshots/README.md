@@ -67,7 +67,7 @@ The generated images live in `screenshots/images/`; the tooling (tapes,
 
 | Tape | Output (in `images/`) | View |
 |------|------------------------|------|
-| `demo.tape` | `codemark_tui_demo.gif` | Animated tour: browse collections, open one and step through it (including a Drifted step), Steps/Info/Query tabs, then the Bookmarks list (with a Broken bookmark) |
+| `demo.tape` | `codemark_tui_demo.gif` | Animated tour: browse collections, open one and step through it (including a Drifted step), Steps/Info/Query tabs (the Query tab is syntax-highlighted), then the Bookmarks list (with a Broken bookmark) |
 | `settings.tape` | `codemark_tui_settings.gif` | Animated tour of the Settings overlay: open with `,`, cycle the Configuration/Theme/About tabs with `]`/`[` |
 | `settings-thumb.tape` | `codemark_tui_settings_thumb.png` | Static thumbnail (Theme tab) — the poster for the Settings demo in the [demo gallery](../dev-docs/guides/demo-gallery.md) |
 | `search.tape` | `codemark_tui_search.gif` | Animated tour of search: focus with `s`, type a query, toggle FTS/Semantic with `Ctrl+S` |
@@ -80,6 +80,8 @@ The generated images live in `screenshots/images/`; the tooling (tapes,
 | `comments-thumb.tape` | `codemark_tui_comments_thumb.png` | Static thumbnail (threads beside the code) — the poster for the comments demo in the [demo gallery](../dev-docs/guides/demo-gallery.md) |
 | `side-comments.tape` | `codemark_tui_side_comments.gif` | Animated tour of the side-by-side comments layout: `+` moves the threads into a rail beside the code, `n`/`N` walk them, reply (`r`) and start a thread (`c`) from the rail, `-` back to inline |
 | `side-comments-thumb.tape` | `codemark_tui_side_comments_thumb.png` | Static thumbnail (threads in the rail) — the poster for the side-comments demo in the [demo gallery](../dev-docs/guides/demo-gallery.md) |
+| `preview-find.tape` | `codemark_tui_preview_find.gif` | Animated tour of find in the preview: open a step, `/run_query` highlights matches as you type, `Enter` keeps the search, `n`/`N` walk the matches, `Esc` clears it |
+| `preview-find-thumb.tape` | `codemark_tui_preview_find_thumb.png` | Static thumbnail (matches highlighted in a step's code) — the poster for the preview-find demo in the [demo gallery](../dev-docs/guides/demo-gallery.md) |
 | `single-column.tape` | `codemark_tui_single_column.gif` | Animated tour of the single-column (portrait) layout in a narrow, tall window: browse collections, step through one, focus the details pane, switch to Bookmarks. Downscaled to 720px wide, not 1280 |
 | `single-column-thumb.tape` | `codemark_tui_single_column_thumb.png` | Static thumbnail (a collection step, stacked) — the poster for the single-column demo in the [demo gallery](../dev-docs/guides/demo-gallery.md) |
 | `move-collection.tape` | `codemark_tui_move_collection.gif` | Animated tour of moving (`m`) a collection to `feature/query-cache` and copying (`c`) one to `release/0.9` with the branch picker and confirmation |

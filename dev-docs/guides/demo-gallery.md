@@ -15,7 +15,9 @@ them.
 
 Browse collections with the arrow keys, open one with `Enter`, and step through
 its bookmarks with `→`. On a step, `]` flips between the Steps (code) / Info /
-Query preview tabs. The fixture includes one **Drifted** step, whose code
+Query preview tabs. The Query tab shows the stored tree-sitter query that
+finds the bookmark again, syntax-highlighted with the same tree-sitter
+highlighter as the code. The fixture includes one **Drifted** step, whose code
 changed after it was bookmarked, and one **Broken** bookmark, whose function
 was removed. That way you see how health shows up, not just the happy path.
 
@@ -53,6 +55,22 @@ then side by side, then preview only, then back to the split. `-` goes the other
 way.
 
 ![Codemark TUI anchored comments](../../screenshots/images/codemark_tui_comments.gif)
+
+---
+
+## Find in the preview
+
+With the right pane focused, `/` searches the preview the way vim does. Every
+match lights up as you type, and `Enter` keeps the search. `n` / `N` then jump
+to the next / previous match, wrapping around, and move the code cursor onto
+it. Matching ignores case unless the query has a capital letter. `Esc` leaves
+cursor mode first, then clears the search.
+
+It works on whatever the preview shows: a step's code, its Info tab, or a
+collection's overview. On a list pane, `/` still filters the list instead (see
+[Filtering pane contents](#filtering-pane-contents)).
+
+![Codemark TUI find in the preview](../../screenshots/images/codemark_tui_preview_find.gif)
 
 ---
 

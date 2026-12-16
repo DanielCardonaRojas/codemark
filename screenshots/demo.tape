@@ -12,7 +12,8 @@
 #      so it lists first
 #   2. open it and step through its bookmarks; the 4th step (relax_query) is
 #      Drifted, because seed-fixture.sh edits it after bookmarking
-#   3. on a step, cycle the preview tabs: Steps (code) -> Info -> Query
+#   3. on a step, cycle the preview tabs: Steps (code) -> Info -> Query (held
+#      longer so the highlighted query reads)
 #   4. go back and switch the pane to Bookmarks; the newest bookmark
 #      (build_auth_headers) is Broken, its function removed by the seed
 #
@@ -74,8 +75,9 @@ Sleep 1.3s
 # --- 3. Preview tabs on this step: Steps -> Info -> Query -------------------
 Type "]"
 Sleep 1.5s
+# Query tab: the stored tree-sitter query, syntax-highlighted.
 Type "]"
-Sleep 1.3s
+Sleep 2.4s
 Type "["
 Sleep 300ms
 Type "["
