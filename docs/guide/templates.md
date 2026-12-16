@@ -102,7 +102,10 @@ the bookmark templates:
 
 Loops: <code v-pre>{{#each tags}}</code> (each <code v-pre>{{this}}</code>), <code v-pre>{{#each links}}</code> (each <code v-pre>{{kind}}</code>,
 <code v-pre>{{label}}</code>, <code v-pre>{{url}}</code>), and <code v-pre>{{#each steps}}</code> (each <code v-pre>{{index}}</code>, <code v-pre>{{file_path}}</code>,
-<code v-pre>{{file_name}}</code>, <code v-pre>{{language}}</code>, <code v-pre>{{summary}}</code>).
+<code v-pre>{{file_name}}</code>, <code v-pre>{{language}}</code>, <code v-pre>{{summary}}</code>, <code v-pre>{{note}}</code>, and
+<code v-pre>{{#each comments}}</code> — each <code v-pre>{{author}}</code>, <code v-pre>{{body}}</code>, <code v-pre>{{body_nested}}</code>,
+<code v-pre>{{parent_id}}</code>, <code v-pre>{{anchor_hint}}</code>). The default template omits step comments to
+keep the step list readable; add the <code v-pre>comments</code> loop in a custom template to show them.
 
 ### Custom Helpers
 
