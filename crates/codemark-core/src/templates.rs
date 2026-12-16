@@ -1231,6 +1231,22 @@ mod tests {
             !output.contains("First paragraph") && !output.contains("originally on"),
             "comments stay out of the default overview:\n{output}"
         );
+
+        // Custom templates can still opt in, and multi-line bodies stay
+        // indented inside their step's nested list item.
+        let custom = "{{#each steps}}\n- `{{file_name}}`\n{{#each comments}}\n    - *{{author}}*{{#if anchor_hint}} (originally on {{code_span anchor_hint}}){{/if}}: {{body_nested}}\n{{/each}}\n{{/each}}\n";
+        let output = render_collection_overview_with_template(
+            custom,
+            &collection,
+            std::slice::from_ref(&bm),
+            vec![],
+            &[],
+        )
+        .unwrap();
+        assert!(
+            output.contains("    - *claude* (originally on `L3-L3: login()`): First paragraph.\n      \n      Second paragraph.\n      - a list item"),
+            "custom templates still get step comments, body lines indented:\n{output}"
+        );
     }
 
     #[test]
