@@ -7,7 +7,7 @@
 //! (`@claude`, `@opencode`) when exactly one live session has it, since a
 //! kind several sessions share goes to none of them.
 
-use codemark_core::engine::agent::{is_reachable, mentions};
+use codemark_core::engine::agent::{is_reachable, mention_handle, mentions};
 use codemark_core::storage::agent_repo::MentionTarget;
 use codemark_core::storage::db::Database;
 
@@ -67,8 +67,9 @@ pub(super) fn word_end(text: &str, cursor: usize) -> usize {
 
 /// The names worth offering: each name that reaches exactly one running
 /// session by [`Database::resolve_mention`]: every reachable session's own
-/// name, and a kind (`@pi`, `@claude`) when only one session has it. Names
-/// the mention parser would cut short are left out.
+/// name (in [`mention_handle`] form, so `Review Agent` is offered as
+/// `review-agent`), and a kind (`@pi`, `@claude`) when only one session has
+/// it. Names the mention parser would cut short are left out.
 pub(super) fn candidates(db: &Database) -> Vec<MentionCandidate> {
     let sessions: Vec<_> = super::agent_picker::pickable_sessions(db)
         .into_iter()
@@ -77,7 +78,11 @@ pub(super) fn candidates(db: &Database) -> Vec<MentionCandidate> {
     let mut names: Vec<(String, String)> = Vec::new();
     for p in &sessions {
         let status = p.status.as_deref().map(|s| format!(" · {s}")).unwrap_or_default();
-        names.push((p.session.display_name().to_string(), format!("{}{status}", p.session.kind)));
+        // A label with spaces is offered in kebab case, the form `@` reaches;
+        // an unlabelled session goes by its kind, which `@` matches as is.
+        let name =
+            p.session.label.as_deref().map_or_else(|| p.session.kind.clone(), mention_handle);
+        names.push((name, format!("{}{status}", p.session.kind)));
     }
     for p in &sessions {
         let kind = p.session.kind.split('-').next().unwrap_or(&p.session.kind);

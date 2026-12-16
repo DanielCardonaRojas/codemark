@@ -186,9 +186,34 @@ pub fn mentions(body: &str) -> Vec<String> {
     out
 }
 
-/// Whether `session` answers to `@name`: its label or its kind, ignoring case.
+/// The name `@` reaches an agent labelled `label` by: the label in kebab
+/// case, lowercased, each run of characters a mention can't hold (spaces,
+/// dots, non-ASCII letters...) turned into one `-`, so `Review Agent` is
+/// `@review-agent`. Empty when nothing in the label can be mentioned.
+pub fn mention_handle(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    for c in label.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.truncate(out.trim_end_matches('-').len());
+    out
+}
+
+/// Whether `session`'s label is `@name`: the same once both are in
+/// [`mention_handle`] form, so `@review-agent` reaches `Review Agent`.
+pub fn is_labelled(session: &AgentSession, name: &str) -> bool {
+    let name = mention_handle(name);
+    !name.is_empty() && session.label.as_deref().is_some_and(|l| mention_handle(l) == name)
+}
+
+/// Whether `session` answers to `@name`: its label (see [`is_labelled`]) or
+/// its kind, ignoring case.
 pub fn answers_to(session: &AgentSession, name: &str) -> bool {
-    session.label.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(name)) || is_kind(session, name)
+    is_labelled(session, name) || is_kind(session, name)
 }
 
 /// Whether `@name` names the session's kind: the kind itself, or its first
@@ -332,6 +357,19 @@ mod tests {
             "claude"
         ));
         assert!(!answers_to(&AgentSession::new("claude-code", None), "code"));
+    }
+
+    #[test]
+    fn a_label_with_spaces_is_mentioned_in_kebab_case() {
+        assert_eq!(mention_handle("Review Agent"), "review-agent");
+        assert_eq!(mention_handle("  fix: the  login bug. "), "fix-the-login-bug");
+        assert_eq!(mention_handle("agent-messaging"), "agent-messaging");
+        assert_eq!(mention_handle("v1.2_beta"), "v1-2_beta");
+        assert_eq!(mention_handle("é"), "");
+        let s = AgentSession::new("claude-code", Some("Review Agent".into()));
+        assert!(answers_to(&s, "review-agent") && answers_to(&s, "Review Agent"));
+        assert!(!answers_to(&s, "review"));
+        assert!(!is_labelled(&AgentSession::new("pi", Some("é".into())), "é"));
     }
 
     #[test]
