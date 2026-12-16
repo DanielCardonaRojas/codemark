@@ -304,6 +304,10 @@ rendered="$RENDER_DIR/layout-thumb.tape"
 sed "s#__OUT__#$IMAGES_DIR#g" "$SHOTS_DIR/layout-thumb.tape" > "$rendered"
 ( cd "$FIXTURE_REPO" && PATH="$BIN_DIR:$PATH" vhs "$rendered" )
 
+# Preview-find demo GIF: vim-style `/` search inside the code preview.
+record_gif preview-find codemark_tui_preview_find.gif
+record_png preview-find-thumb
+
 # Single-column demo GIF: the portrait layout a narrow, tall terminal gets.
 # Recorded in a narrow window, so keep it narrow (720px) instead of upscaling.
 record_gif single-column codemark_tui_single_column.gif 720

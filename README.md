@@ -192,6 +192,12 @@ codemark tui
         <br><sub><b>Move to another branch</b></sub>
       </a>
     </td>
+    <td align="center" width="240">
+      <a href="./dev-docs/guides/demo-gallery.md#find-in-the-preview">
+        <img src="./screenshots/images/codemark_tui_preview_find_thumb.png" width="220" alt="Find in the preview demo">
+        <br><sub><b>Find in the preview</b></sub>
+      </a>
+    </td>
   </tr>
 </table>
 
