@@ -411,7 +411,8 @@ pub struct CollectionStepTemplateContext {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// The bookmark's comments, oldest first; anchored ones carry an
-    /// `anchor_hint` naming the code they point at.
+    /// `anchor_hint` naming the code they point at. The default overview
+    /// leaves them out (they crowd the step list); custom templates may use them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub comments: Vec<CommentTemplateContext>,
 }
@@ -1153,7 +1154,7 @@ mod tests {
     }
 
     #[test]
-    fn collection_overview_keeps_multi_line_comments_inside_their_step() {
+    fn default_collection_overview_omits_step_comments() {
         use crate::engine::bookmark::{Annotation, Collection, CollectionHealth, Visibility};
 
         let collection = Collection {
@@ -1225,9 +1226,26 @@ mod tests {
             &[],
         )
         .unwrap();
+        assert!(output.contains("`login.rs`"), "the step is still listed:\n{output}");
+        assert!(
+            !output.contains("First paragraph") && !output.contains("originally on"),
+            "comments stay out of the default overview:\n{output}"
+        );
+
+        // Custom templates can still opt in, and multi-line bodies stay
+        // indented inside their step's nested list item.
+        let custom = "{{#each steps}}\n- `{{file_name}}`\n{{#each comments}}\n    - *{{author}}*{{#if anchor_hint}} (originally on {{code_span anchor_hint}}){{/if}}: {{body_nested}}\n{{/each}}\n{{/each}}\n";
+        let output = render_collection_overview_with_template(
+            custom,
+            &collection,
+            std::slice::from_ref(&bm),
+            vec![],
+            &[],
+        )
+        .unwrap();
         assert!(
             output.contains("    - *claude* (originally on `L3-L3: login()`): First paragraph.\n      \n      Second paragraph.\n      - a list item"),
-            "every body line stays indented under the step:\n{output}"
+            "custom templates still get step comments, body lines indented:\n{output}"
         );
     }
 
