@@ -93,7 +93,9 @@ pub fn container_scopes(tree: &tree_sitter::Tree, language: &Language) -> Vec<Co
             // line; its last line is not the one the position names.
             let end_line =
                 if end.column == 0 && end.row > start.row { end.row - 1 } else { end.row };
-            let same_start = scopes.iter().rev().any(|s| s.start_line == start.row);
+            // Pre-order visits nodes in start order, so a scope on the same
+            // line can only be the last one pushed.
+            let same_start = scopes.last().is_some_and(|s| s.start_line == start.row);
             if end_line > start.row && !same_start {
                 scopes.push(ContainerScope { start_line: start.row, end_line });
             }

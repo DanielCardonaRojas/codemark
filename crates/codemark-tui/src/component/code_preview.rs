@@ -277,8 +277,8 @@ impl CodePreview {
         self.extension = extension;
         self.reset_view();
 
+        self.refresh_scopes();
         let key = self.highlight_key();
-        self.refresh_scopes(key);
         if let Some(lines) = self.highlight_cache.borrow().get(&key) {
             *self.cached_lines.borrow_mut() = Rc::clone(lines);
             self.invalidate_layout();
@@ -353,14 +353,20 @@ impl CodePreview {
     /// — that is populated only via [`set_code_keyed`](Self::set_code_keyed).
     fn refresh_cache(&self) {
         *self.cached_lines.borrow_mut() = Rc::new(self.build_highlighted_lines());
-        self.refresh_scopes(self.highlight_key());
+        self.refresh_scopes();
         self.invalidate_layout();
     }
 
     /// Point [`scopes`](Self::scopes) at the current code's containers,
-    /// parsing it only when `key` (see [`Self::highlight_key`]) was not seen
-    /// before.
-    fn refresh_scopes(&self, key: u64) {
+    /// parsing it only when this code was not seen under the current set of
+    /// grammars. Keying on the registry's generation makes a grammar
+    /// installed (or reinstalled) mid-session take effect on the next visit
+    /// instead of serving the scopes parsed without it.
+    fn refresh_scopes(&self) {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.highlight_key().hash(&mut hasher);
+        codemark_core::parser::registry::LanguageRegistry::generation().hash(&mut hasher);
+        let key = hasher.finish();
         if let Some(scopes) = self.scope_cache.borrow().get(&key) {
             *self.scopes.borrow_mut() = Rc::clone(scopes);
             return;
@@ -1643,6 +1649,22 @@ impl CodePreview {
         pinned
     }
 
+    /// Scroll up just enough that a cursor on screen is not under the
+    /// sticky headers. A cursor the user scrolled off screen stays there.
+    fn keep_cursor_clear_of_sticky(&self) {
+        let Some((first, _)) = self.cursor_rows() else { return };
+        let height = self.last_area.get().height as usize;
+        let offset = self.visible_offset();
+        if first < offset || first >= offset + height {
+            return;
+        }
+        let clear = self.clear_of_sticky(first, offset, height);
+        if clear != offset {
+            tracing::trace!(target: "codemark::ui", offset, clear, "sticky headers: uncovering the cursor");
+            self.scroll_offset.set(clear as u16);
+        }
+    }
+
     /// Draw the sticky headers over the top rows of `code_area`, on the
     /// theme's raised surface so they read as pinned rather than as code.
     /// ANSI themes have no surface color; the last header is underlined
@@ -1905,7 +1927,12 @@ impl Component for CodePreview {
         };
 
         // Store the code area (not full area) so scroll calculations use the correct height
+        let previous_height = self.last_area.get().height;
         self.last_area.set(code_area);
+        // A taller pane can pin more headers, one of them over the cursor.
+        if previous_height != 0 && previous_height != code_area.height {
+            self.keep_cursor_clear_of_sticky();
+        }
         // Only the code is mouse-selectable, not the line number gutter or
         // the scrollbar column.
         crate::selection::register_content_region(
@@ -2044,6 +2071,22 @@ impl Component for CodePreview {
             };
             crate::selection::register_region(pane.intersection(code_area), content);
         }
+        // The sticky headers are code drawn over whatever scrolled under
+        // them, bubbles included: select them as code.
+        let pinned = self.sticky_lines(&layout, offset, height);
+        if !pinned.is_empty() {
+            let band = Rect { height: pinned.len() as u16, ..code_area };
+            crate::selection::register_content_region(
+                band,
+                Rect {
+                    x: code_area.x + self.gutter_width(),
+                    width: code_area
+                        .width
+                        .saturating_sub(self.gutter_width() + u16::from(self.scrollbar_in_pane())),
+                    ..band
+                },
+            );
+        }
 
         // The focused comment's node as (display row, from cell, to cell).
         let node_rows: Vec<(usize, usize, usize)> = focused_thread
@@ -2079,8 +2122,7 @@ impl Component for CodePreview {
         let search_cells = self.visible_search_cells(&layout, offset, height);
         // Sticky headers, drawn over the top rows last. The cursor never
         // sits under them (see `scroll_to_cursor`), so nothing is lost.
-        let sticky: Vec<Line<'static>> = self
-            .sticky_lines(&layout, offset, height)
+        let sticky: Vec<Line<'static>> = pinned
             .into_iter()
             .filter_map(|i| {
                 let line = cached.get(i)?;
@@ -4158,5 +4200,62 @@ mod tests {
         assert_eq!(preview.cursor_position(), Some((1, None)), "the `impl Thing` header");
         render_to_buffer(&preview, 60, 12);
         assert!(cursor_clear_of_sticky(&preview));
+    }
+
+    #[test]
+    fn growing_the_pane_does_not_pin_a_header_over_the_cursor() {
+        let mut preview = CodePreview::new(nested_rust(30), "rs");
+        preview.set_focus(true);
+        for line in 3..25 {
+            for offset in 0..line {
+                render_to_buffer(&preview, 60, 6);
+                preview.jump_to_range(line, None);
+                preview.scroll_offset.set(offset as u16);
+                render_to_buffer(&preview, 60, 6);
+                if !cursor_clear_of_sticky(&preview) || preview.visible_offset() != offset {
+                    continue;
+                }
+                render_to_buffer(&preview, 60, 9);
+                assert!(
+                    cursor_clear_of_sticky(&preview),
+                    "cursor on line {line} at offset {offset} covered after growing the pane"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_over_a_header_pinned_above_a_bubble_copies_the_header() {
+        use crate::selection::{MouseOutcome, MouseSelector, begin_frame};
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut preview = CodePreview::new(nested_rust(30), "rs");
+        render_to_buffer(&preview, 50, 12);
+        preview.set_threads(vec![thread("t1", 4, 4, &["body"])]);
+        // Find a view where a bubble row scrolled under a pinned header.
+        let (offset, row) = (0..20)
+            .find_map(|offset| {
+                let layout = preview.layout();
+                let pinned = preview.sticky_lines(&layout, offset, 12).len();
+                (0..pinned)
+                    .find(|k| matches!(layout.rows[offset + k], DisplayRow::Bubble { .. }))
+                    .map(|k| (offset, k as u16))
+            })
+            .expect("some view pins a header over the bubble");
+        preview.scroll_offset.set(offset as u16);
+        begin_frame();
+        let buf = render_to_buffer(&preview, 50, 12);
+        let header = row_text(&buf, row);
+        let ev =
+            |kind, column, row| MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE };
+        let mut selector = MouseSelector::new();
+        selector.handle(&ev(MouseEventKind::Down(MouseButton::Left), 0, row), &buf);
+        selector.handle(&ev(MouseEventKind::Drag(MouseButton::Left), 49, row), &buf);
+        let copied =
+            match selector.handle(&ev(MouseEventKind::Up(MouseButton::Left), 49, row), &buf) {
+                MouseOutcome::Copy(text) => text,
+                other => panic!("expected a copy, got {other:?}"),
+            };
+        begin_frame();
+        assert!(!copied.is_empty() && header.contains(copied.trim()), "{copied:?} vs {header:?}");
     }
 }
