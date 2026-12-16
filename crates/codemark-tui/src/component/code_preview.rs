@@ -2072,19 +2072,21 @@ impl Component for CodePreview {
             crate::selection::register_region(pane.intersection(code_area), content);
         }
         // The sticky headers are code drawn over whatever scrolled under
-        // them, bubbles included: select them as code.
+        // them, bubbles included: a drag from one selects as code. The band
+        // is only the hit area; the bounds are the whole code, so the drag
+        // can carry on into the lines below.
         let pinned = self.sticky_lines(&layout, offset, height);
         if !pinned.is_empty() {
             let band = Rect { height: pinned.len() as u16, ..code_area };
-            crate::selection::register_content_region(
+            crate::selection::register_region(
                 band,
-                Rect {
+                Some(Rect {
                     x: code_area.x + self.gutter_width(),
                     width: code_area
                         .width
                         .saturating_sub(self.gutter_width() + u16::from(self.scrollbar_in_pane())),
-                    ..band
-                },
+                    ..code_area
+                }),
             );
         }
 
@@ -4255,7 +4257,24 @@ mod tests {
                 MouseOutcome::Copy(text) => text,
                 other => panic!("expected a copy, got {other:?}"),
             };
-        begin_frame();
         assert!(!copied.is_empty() && header.contains(copied.trim()), "{copied:?} vs {header:?}");
+
+        // A drag from the header carries on into the code below it.
+        let below = row + 3;
+        let last_line = row_text(&buf, below);
+        let mut selector = MouseSelector::new();
+        selector.handle(&ev(MouseEventKind::Down(MouseButton::Left), 0, row), &buf);
+        selector.handle(&ev(MouseEventKind::Drag(MouseButton::Left), 49, below), &buf);
+        let copied =
+            match selector.handle(&ev(MouseEventKind::Up(MouseButton::Left), 49, below), &buf) {
+                MouseOutcome::Copy(text) => text,
+                other => panic!("expected a copy, got {other:?}"),
+            };
+        begin_frame();
+        let tail = copied.lines().last().unwrap_or_default().trim();
+        assert!(
+            !tail.is_empty() && last_line.contains(tail),
+            "{copied:?} stopped short of {last_line:?}"
+        );
     }
 }
