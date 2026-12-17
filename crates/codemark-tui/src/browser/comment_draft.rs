@@ -536,10 +536,16 @@ impl BrowserLayout {
         };
         match written {
             Ok((success, message)) => {
+                let path = db.path().to_path_buf();
+                // Before the inbox worker commits: else the next poll blames
+                // this comment on it and rebuilds every panel.
+                self.absorb_own_writes();
                 // What the save queued for a Claude Code session goes to its
                 // inbox now, off the event loop. (The 5 s tick keeps the
                 // repo's sessions mirrored, so `@codemark-47` reached one.)
-                super::agent_picker::run_inbox_in_background(db.path().to_path_buf());
+                super::agent_picker::run_inbox_in_background(path);
+                let repo_root = self.comment_draft.as_ref().and_then(|d| d.repo_root.clone());
+                let db = self.workspace.db_for(repo_root.as_deref());
                 self.right_pane.reload_step_comments(db);
                 self.close_comment_draft();
                 self.notify(success, message);

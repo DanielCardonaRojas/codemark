@@ -324,30 +324,14 @@ impl BrowserLayout {
     /// A database without the counter (it failed to install) falls back to
     /// treating every commit as a change.
     pub(super) fn external_write_seen(&mut self) -> bool {
+        self.absorb_own_writes();
         let mut changed = false;
         for (_, db) in self.workspace.dbs() {
             let Ok(data) = db.data_version() else { continue };
-            // This connection's own writes leave `data_version` alone but do
-            // bump `content_version`; `total_changes` (an in-memory counter)
-            // tells us they happened, so the content baseline is refreshed
-            // and a later unrelated commit (a heartbeat) isn't blamed for them.
             let own = db.conn().total_changes();
             let path = db.path().to_path_buf();
             let previous = self.db_versions.get(&path).copied();
-            if let Some(prev) = previous
-                && prev.data == data
-            {
-                if prev.own_changes != own {
-                    let content = db.content_version().ok();
-                    // A foreign commit landing between the two reads would be
-                    // folded into this baseline and never reloaded: accept the
-                    // new content counter only if `data_version` hasn't moved,
-                    // otherwise keep the old baseline so the next poll sees it.
-                    if db.data_version().ok() == Some(data) {
-                        self.db_versions
-                            .insert(path, ChangeMarkers { content, own_changes: own, ..prev });
-                    }
-                }
+            if previous.is_some_and(|prev| prev.data == data) {
                 continue;
             }
             let content = db.content_version().ok();
@@ -365,6 +349,37 @@ impl BrowserLayout {
             }
         }
         changed
+    }
+
+    /// Fold this connection's own writes into the content baseline, so a
+    /// later commit from another connection isn't blamed for them.
+    ///
+    /// Own writes leave `data_version` alone but bump `content_version`;
+    /// `total_changes` (an in-memory counter) says they happened. The tick
+    /// poll calls this first, but a write that hands work to another
+    /// connection must call it itself before doing so: saving a comment that
+    /// @mentions an agent starts the inbox worker, whose commit lands before
+    /// the next tick, and the poll would then take the comment for another
+    /// process's write and rebuild every panel.
+    pub(super) fn absorb_own_writes(&mut self) {
+        for (_, db) in self.workspace.dbs() {
+            let Ok(data) = db.data_version() else { continue };
+            let own = db.conn().total_changes();
+            let path = db.path().to_path_buf();
+            let Some(prev) = self.db_versions.get(&path).copied() else { continue };
+            if prev.data != data || prev.own_changes == own {
+                continue;
+            }
+            let content = db.content_version().ok();
+            // A foreign commit landing between the two reads would be folded
+            // into this baseline and never reloaded: accept the new content
+            // counter only if `data_version` hasn't moved, otherwise keep the
+            // old baseline so the next poll sees it.
+            if db.data_version().ok() == Some(data) {
+                tracing::trace!(target: "codemark::db", path = %path.display(), ?content, "own writes absorbed into the content baseline");
+                self.db_versions.insert(path, ChangeMarkers { content, own_changes: own, ..prev });
+            }
+        }
     }
 
     /// Re-read what may have changed behind the TUI's back and rebuild the
