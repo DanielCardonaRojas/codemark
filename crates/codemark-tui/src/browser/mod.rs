@@ -5524,6 +5524,15 @@ mod tests {
         other
     }
 
+    /// Commit to a table no view shows through a second connection, as the
+    /// inbox worker or an agent heartbeat does. (A `SET x = x` update writes
+    /// nothing: SQLite skips unchanged pages, so `data_version` stays put.)
+    fn bookkeeping_commit(root: &std::path::Path) {
+        let other = Database::open(&root.join(".codemark").join("codemark.db")).expect("open");
+        let session = codemark_core::engine::agent::AgentSession::new("pi", None);
+        other.insert_agent_session(&session).expect("bookkeeping write");
+    }
+
     fn tick(layout: &mut BrowserLayout) {
         layout.handle_event(&crate::event::Event::Tick);
     }
@@ -5605,14 +5614,41 @@ mod tests {
         layout.workspace.focus_db().insert_collection(&e2e_collection("mine", "mine")).unwrap();
         tick(&mut layout);
         // …then another process commits bookkeeping only.
-        let other = Database::open(&root.join(".codemark").join("codemark.db")).expect("open");
-        other
-            .conn()
-            .execute("UPDATE schema_meta SET value = value WHERE key = 'created_at'", [])
-            .expect("bookkeeping write");
+        bookkeeping_commit(&root);
         tick(&mut layout);
 
         assert!(layout.pending_external_reload.is_none(), "own write blamed on the heartbeat");
+    }
+
+    #[test]
+    fn a_saved_comment_is_not_blamed_on_the_inbox_worker() {
+        use codemark_core::engine::bookmark::BookmarkComment;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut layout, root, rt) = live_layout();
+        let _rt = rt.enter();
+        {
+            let db = layout.workspace.focus_db();
+            db.insert_bookmark(&e2e_bookmark("bm", "fn a", "src/a.rs")).unwrap();
+            let thread =
+                BookmarkComment { id: "root".into(), ..BookmarkComment::new("bm", "ana", "hi") };
+            db.insert_comments(&[thread]).unwrap();
+        }
+        tick(&mut layout); // baseline the setup writes
+        layout.comment_draft = Some(comment_draft::CommentDraft::new(
+            "bm".into(),
+            None,
+            comment_draft::DraftKind::Reply { root_id: "root".into() },
+            text_area::TextArea::new("a reply"),
+        ));
+        // Ctrl+S writes the comment and hands off to the inbox worker…
+        let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        layout.handle_event(&crate::event::Event::Key(save));
+        assert!(layout.comment_draft.is_none(), "saved");
+        // …which commits bookkeeping before the next tick.
+        bookkeeping_commit(&root);
+        tick(&mut layout);
+
+        assert!(layout.pending_external_reload.is_none(), "own comment blamed on the inbox worker");
     }
 
     #[test]
@@ -5620,12 +5656,8 @@ mod tests {
         let (mut layout, root, rt) = live_layout();
         let _rt = rt.enter();
         // Like an agent-bridge heartbeat: a commit to a table no view shows.
-        let other = Database::open(&root.join(".codemark").join("codemark.db")).expect("open");
         for _ in 0..3 {
-            other
-                .conn()
-                .execute("UPDATE schema_meta SET value = value WHERE key = 'created_at'", [])
-                .expect("bookkeeping write");
+            bookkeeping_commit(&root);
             tick(&mut layout);
             assert!(layout.pending_external_reload.is_none(), "heartbeat queued a reload");
         }
