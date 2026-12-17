@@ -64,6 +64,9 @@ pub(crate) struct CommentDraft {
     /// The anchor query, syntax-highlighted with the theme it was built for,
     /// so rendering doesn't re-parse it every frame. Rebuilt on theme change.
     query_highlight: std::cell::RefCell<Option<(Arc<Theme>, Vec<Line<'static>>)>>,
+    /// Where the Body and Query tab labels were last drawn, so a click on
+    /// one switches to it (empty for drafts without a Query tab).
+    tab_areas: std::cell::Cell<[(DraftTab, ratatui::layout::Rect); 2]>,
     /// Agents an `@` can complete to, read when the first `@` is typed.
     mentions: Option<Vec<MentionCandidate>>,
     /// The highlighted row of the `@` list.
@@ -89,6 +92,7 @@ impl CommentDraft {
             query_scroll_max: Default::default(),
             query_area: Default::default(),
             query_highlight: Default::default(),
+            tab_areas: Default::default(),
             mentions: None,
             mention_sel: 0,
             mention_dismissed: None,
@@ -445,19 +449,27 @@ impl BrowserLayout {
         }
     }
 
-    /// The mouse wheel over the draft's Query tab scrolls it (the body
-    /// follows its caret instead; the wheel elsewhere does nothing). The modal swallows mouse input, so
+    /// A left click on a tab label switches to it; the mouse wheel over the
+    /// draft's Query tab scrolls it (the body follows its caret instead; the
+    /// wheel elsewhere does nothing). The modal swallows mouse input, so
     /// this is always handled.
     pub(super) fn handle_comment_draft_mouse(
         &mut self,
         mouse: &ratatui::crossterm::event::MouseEvent,
     ) {
-        use ratatui::crossterm::event::MouseEventKind;
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
         let Some(draft) = self.comment_draft.as_mut() else { return };
-        let over_query = draft
-            .query_area
-            .get()
-            .contains(ratatui::layout::Position::new(mouse.column, mouse.row));
+        let pos = ratatui::layout::Position::new(mouse.column, mouse.row);
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) && draft.anchor().is_some() {
+            if let Some((tab, _)) =
+                draft.tab_areas.get().into_iter().find(|(_, rect)| rect.contains(pos))
+            {
+                tracing::debug!(target: "codemark::comments", ?tab, "draft tab clicked");
+                draft.tab = tab;
+            }
+            return;
+        }
+        let over_query = draft.query_area.get().contains(pos);
         if draft.tab != DraftTab::Query || !over_query {
             return;
         }
@@ -619,20 +631,34 @@ impl BrowserLayout {
         // `Paragraph::wrap`, so the cursor's row is known exactly and the
         // caret cell past a full line's end isn't dropped at the wrap.
         let width = inner.width as usize;
-        let header_lines: Vec<Line> = draft
-            .context()
-            .map(|c| Line::from(Span::styled(c, Style::default().fg(palette.dim))))
-            .into_iter()
-            .chain(std::iter::once(tab_bar))
-            .collect();
-        let header = Paragraph::new(header_lines).wrap(Wrap { trim: false });
-        let header_rows = header.line_count(inner.width).min(inner.height as usize);
-        header.render(Rect { height: header_rows as u16, ..inner }, buf);
-        let body_area = Rect {
-            y: inner.y + header_rows as u16,
-            height: inner.height - header_rows as u16,
-            ..inner
+        // The tab bar ("Body  Query", blank without an anchor) gets one row
+        // under the wrapped context. It's drawn unwrapped (clipped instead)
+        // so its labels sit exactly where the click areas say they do.
+        let tab_rows = inner.height.min(1);
+        let context = draft.context().map(|c| {
+            Paragraph::new(Line::from(Span::styled(c, Style::default().fg(palette.dim))))
+                .wrap(Wrap { trim: false })
+        });
+        let context_rows = context
+            .as_ref()
+            .map_or(0, |p| p.line_count(inner.width))
+            .min((inner.height - tab_rows) as usize) as u16;
+        if let Some(context) = context {
+            context.render(Rect { height: context_rows, ..inner }, buf);
+        }
+        let tab_bar_area = Rect { y: inner.y + context_rows, height: tab_rows, ..inner };
+        tab_bar.render(tab_bar_area, buf);
+        // Reset every render, so a too-small draft keeps no stale areas.
+        let label = |x: u16, w: u16| {
+            Rect { x: tab_bar_area.x + x, width: w, ..tab_bar_area }.intersection(tab_bar_area)
         };
+        draft.tab_areas.set(match draft.anchor() {
+            Some(_) => [(DraftTab::Body, label(0, 4)), (DraftTab::Query, label(6, 5))],
+            None => Default::default(),
+        });
+        let header_rows = context_rows + tab_rows;
+        let body_area =
+            Rect { y: inner.y + header_rows, height: inner.height - header_rows, ..inner };
 
         if let (DraftTab::Query, Some(anchor)) = (draft.tab, draft.anchor()) {
             let mut lines = draft.highlighted_query(&anchor.query);
@@ -1178,6 +1204,58 @@ mod tests {
         layout.handle_event(&key(KeyCode::Up));
         let max = layout.comment_draft.as_ref().unwrap().query_scroll_max.get();
         assert_eq!(layout.comment_draft.as_ref().unwrap().query_scroll, max - 1);
+    }
+
+    #[test]
+    fn clicking_a_tab_label_switches_tabs() {
+        use crate::event::Event;
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let (mut layout, _dir) = layout_with_draft();
+        layout.comment_draft.as_mut().unwrap().kind = DraftKind::Anchored(CommentAnchor {
+            query: "(call) @target".into(),
+            content_hash: "abc123".into(),
+            anchor_hint: "L3: ping();".into(),
+        });
+        rendered_text(&layout);
+        let click = |rect: Rect| {
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + 1,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let [(_, body), (_, query)] = layout.comment_draft.as_ref().unwrap().tab_areas.get();
+        layout.handle_event(&click(query));
+        assert_eq!(layout.comment_draft.as_ref().unwrap().tab, DraftTab::Query);
+        assert!(rendered_text(&layout).contains("content hash abc123"));
+        layout.handle_event(&click(body));
+        assert_eq!(layout.comment_draft.as_ref().unwrap().tab, DraftTab::Body);
+    }
+
+    #[test]
+    fn tab_click_areas_match_the_drawn_labels_when_narrow_or_hidden() {
+        let (mut layout, _dir) = layout_with_draft();
+        layout.comment_draft.as_mut().unwrap().kind = DraftKind::Anchored(CommentAnchor {
+            query: "(call) @target".into(),
+            content_hash: "abc123".into(),
+            anchor_hint: "L3: ping();".into(),
+        });
+        // Too narrow for "Body  Query" on one row: the bar is clipped, not
+        // wrapped, and each area still starts on its label.
+        let area = Rect::new(0, 0, 12, 14);
+        let mut buf = Buffer::empty(area);
+        layout.render_comment_draft(area, &mut buf);
+        let [(_, body), (_, query)] = layout.comment_draft.as_ref().unwrap().tab_areas.get();
+        assert_eq!(body.y, query.y);
+        assert_eq!(buf[(body.x, body.y)].symbol(), "B");
+        assert_eq!(buf[(query.x, query.y)].symbol(), "Q");
+
+        // No inner rows: no label is drawn, so no stale area remains.
+        let area = Rect::new(0, 0, 70, 2);
+        layout.render_comment_draft(area, &mut Buffer::empty(area));
+        let areas = layout.comment_draft.as_ref().unwrap().tab_areas.get();
+        assert!(areas.iter().all(|(_, rect)| rect.is_empty()), "{areas:?}");
     }
 
     #[test]
