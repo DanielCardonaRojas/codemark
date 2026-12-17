@@ -5621,17 +5621,34 @@ mod tests {
     }
 
     #[test]
-    fn an_own_write_absorbed_before_handing_off_is_not_blamed_on_the_worker() {
+    fn a_saved_comment_is_not_blamed_on_the_inbox_worker() {
+        use codemark_core::engine::bookmark::BookmarkComment;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (mut layout, root, rt) = live_layout();
         let _rt = rt.enter();
-        // Saving a comment that @mentions an agent: the TUI writes content…
-        layout.workspace.focus_db().insert_collection(&e2e_collection("mine", "mine")).unwrap();
-        layout.absorb_own_writes();
-        // …and the inbox worker commits bookkeeping before the next tick.
+        {
+            let db = layout.workspace.focus_db();
+            db.insert_bookmark(&e2e_bookmark("bm", "fn a", "src/a.rs")).unwrap();
+            let thread =
+                BookmarkComment { id: "root".into(), ..BookmarkComment::new("bm", "ana", "hi") };
+            db.insert_comments(&[thread]).unwrap();
+        }
+        tick(&mut layout); // baseline the setup writes
+        layout.comment_draft = Some(comment_draft::CommentDraft::new(
+            "bm".into(),
+            None,
+            comment_draft::DraftKind::Reply { root_id: "root".into() },
+            text_area::TextArea::new("a reply"),
+        ));
+        // Ctrl+S writes the comment and hands off to the inbox worker…
+        let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        layout.handle_event(&crate::event::Event::Key(save));
+        assert!(layout.comment_draft.is_none(), "saved");
+        // …which commits bookkeeping before the next tick.
         bookkeeping_commit(&root);
         tick(&mut layout);
 
-        assert!(layout.pending_external_reload.is_none(), "own write blamed on the inbox worker");
+        assert!(layout.pending_external_reload.is_none(), "own comment blamed on the inbox worker");
     }
 
     #[test]

@@ -73,7 +73,7 @@ pub(crate) struct CommentDraft {
 }
 
 impl CommentDraft {
-    fn new(
+    pub(super) fn new(
         bookmark_id: String,
         repo_root: Option<String>,
         kind: DraftKind,
