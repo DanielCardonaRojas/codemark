@@ -414,12 +414,18 @@ impl StaleEmbeddings {
 
     /// Re-embed off the UI thread (it loads the model). Each repo's own
     /// config decides whether semantic search is on and which model to use.
+    /// Refreshes run one at a time (see the lock below).
     #[cfg(feature = "semantic")]
     fn refresh_in_background(jobs: Vec<Self>) {
         if jobs.is_empty() {
             return;
         }
         tokio::task::spawn_blocking(move || {
+            // One refresh at a time. Each reads the rows when it runs, not when
+            // it was queued, so whichever finishes last saved the latest tags
+            // and an older edit's refresh can't overwrite a newer one.
+            static REFRESH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _turn = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
             let handle = tokio::runtime::Handle::current();
             for job in jobs {
                 if let Err(e) = job.refresh(&handle) {
