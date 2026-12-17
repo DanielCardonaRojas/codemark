@@ -545,26 +545,50 @@ pub fn open_db(cli: &Cli) -> Result<Database> {
     Workspace::open_primary(cli.db.first().map(|p| p.as_path()))
 }
 
-/// No-op stand-in used when the crate is built without the `semantic` feature,
-/// so bookmark handlers can call it unconditionally.
-#[cfg(not(feature = "semantic"))]
-pub async fn generate_embedding_for_bookmark(
-    _cli: &Cli,
-    _config: &Config,
-    _bookmark: &Bookmark,
-) -> Result<()> {
-    Ok(())
-}
-
 /// Generate embedding for a bookmark if semantic search is enabled.
 /// Returns Ok(()) even if semantic search is disabled or fails.
-#[cfg(feature = "semantic")]
 pub async fn generate_embedding_for_bookmark(
     cli: &Cli,
     config: &Config,
     bookmark: &Bookmark,
 ) -> Result<()> {
-    if !config.semantic.is_enabled() {
+    if !semantic_enabled(config) {
+        return Ok(());
+    }
+    let mut db = open_db_for_write(cli)?;
+    generate_embeddings_for_bookmarks_on(config, &mut db, std::slice::from_ref(bookmark)).await
+}
+
+fn semantic_enabled(config: &Config) -> bool {
+    #[cfg(feature = "semantic")]
+    return config.semantic.is_enabled();
+    #[cfg(not(feature = "semantic"))]
+    {
+        let _ = config;
+        false
+    }
+}
+
+/// No-op stand-in used when the crate is built without the `semantic` feature.
+#[cfg(not(feature = "semantic"))]
+pub async fn generate_embeddings_for_bookmarks_on(
+    _config: &Config,
+    _db: &mut Database,
+    _bookmarks: &[Bookmark],
+) -> Result<()> {
+    Ok(())
+}
+
+/// Refresh the embeddings of `bookmarks` through an open database, if
+/// semantic search is enabled. Failures are logged, never returned, so they
+/// don't block the command that changed the bookmarks.
+#[cfg(feature = "semantic")]
+pub async fn generate_embeddings_for_bookmarks_on(
+    config: &Config,
+    db: &mut Database,
+    bookmarks: &[Bookmark],
+) -> Result<()> {
+    if !config.semantic.is_enabled() || bookmarks.is_empty() {
         return Ok(());
     }
 
@@ -585,19 +609,14 @@ pub async fn generate_embedding_for_bookmark(
 
     let semantic_repo = SemanticRepo::with_config(models_dir, model, distance_metric, threshold);
 
-    // Open database for writing embedding
-    let mut db = open_db_for_write(cli)?;
-
-    // Generate and store the embedding
-    let conn = db.conn_mut();
     // Embedding failures never block the calling command, but log them so a
     // missing or stale vector can be traced.
-    if let Err(e) = semantic_repo.store_embeddings(conn, std::slice::from_ref(bookmark)).await {
+    if let Err(e) = semantic_repo.store_embeddings(db.conn_mut(), bookmarks).await {
         tracing::warn!(
             target: "codemark::embeddings",
-            bookmark_id = %bookmark.id,
+            bookmarks = bookmarks.len(),
             error = %e,
-            "failed to generate or store bookmark embedding"
+            "failed to generate or store bookmark embeddings"
         );
     }
 

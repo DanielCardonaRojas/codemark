@@ -362,7 +362,12 @@ impl Database {
             stmt.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
         for old in tags {
             let new = crate::engine::tag::normalize_tag(&old);
-            if new != old {
+            if new.is_empty() {
+                // Whitespace SQLite's trim() misses (tabs, non-breaking
+                // spaces): there's no tag left, so drop the rows.
+                tracing::debug!(target: "codemark::db", %old, "dropping blank stored tag");
+                crate::storage::tag_repo::remove_tag_rows_on(conn, &old)?;
+            } else if new != old {
                 tracing::debug!(target: "codemark::db", %old, %new, "normalizing stored tag");
                 crate::storage::tag_repo::retag_rows_on(conn, &old, &new)?;
             }

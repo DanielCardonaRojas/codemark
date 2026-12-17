@@ -14,8 +14,10 @@ use crate::error::{Error, Result};
 use crate::storage::db::Database;
 
 /// Move every bookmark and collection use of tag `old` to `new`, merging with
-/// rows that already carry `new` (the primary keys are `(owner, tag)`).
-/// Touches only the join tables; the registry is the caller's business.
+/// rows that already carry `new` (the primary keys are `(owner, tag)`). A
+/// merged row keeps the earlier of the two `added_at` dates, so the tag's
+/// first use survives. Touches only the join tables; the registry is the
+/// caller's business.
 pub(crate) fn retag_rows_on(conn: &Connection, old: &str, new: &str) -> Result<()> {
     for (table, owner) in [("bookmark_tags", "bookmark_id"), ("collection_tags", "collection_id")] {
         conn.execute(
@@ -25,9 +27,29 @@ pub(crate) fn retag_rows_on(conn: &Connection, old: &str, new: &str) -> Result<(
             ),
             [old, new],
         )?;
+        // Owners that already had `new`: keep the older date.
+        conn.execute(
+            &format!(
+                "UPDATE {table} SET added_at = (
+                     SELECT o.added_at FROM {table} o
+                     WHERE o.{owner} = {table}.{owner} AND o.tag = ?1)
+                 WHERE tag = ?2 AND EXISTS (
+                     SELECT 1 FROM {table} o
+                     WHERE o.{owner} = {table}.{owner} AND o.tag = ?1
+                       AND o.added_at < {table}.added_at)"
+            ),
+            [old, new],
+        )?;
         conn.execute(&format!("DELETE FROM {table} WHERE tag = ?1"), [old])?;
     }
     Ok(())
+}
+
+/// Remove every bookmark and collection use of tag `name` (join tables only).
+pub(crate) fn remove_tag_rows_on(conn: &Connection, name: &str) -> Result<usize> {
+    let mut removed = conn.execute("DELETE FROM bookmark_tags WHERE tag = ?1", [name])?;
+    removed += conn.execute("DELETE FROM collection_tags WHERE tag = ?1", [name])?;
+    Ok(removed)
 }
 
 /// Run `body` in a transaction, or inside the caller's if one is already open
@@ -107,8 +129,7 @@ impl Database {
         let conn = self.conn();
         let existed = in_txn(conn, || {
             let mut removed = conn.execute("DELETE FROM tags WHERE name = ?1", [&name])?;
-            removed += conn.execute("DELETE FROM bookmark_tags WHERE tag = ?1", [&name])?;
-            removed += conn.execute("DELETE FROM collection_tags WHERE tag = ?1", [&name])?;
+            removed += remove_tag_rows_on(conn, &name)?;
             Ok(removed > 0)
         })?;
         tracing::debug!(target: "codemark::db", tag = %name, existed, "deleted tag");
@@ -143,6 +164,16 @@ impl Database {
         let name = crate::engine::tag::normalize_tag(raw);
         let mut stmt =
             self.conn().prepare("SELECT collection_id FROM collection_tags WHERE tag = ?1")?;
+        let rows = stmt.query_map([name], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Ids of the bookmarks a tag is applied to, e.g. to refresh their
+    /// embeddings after a rename or delete.
+    pub fn bookmark_ids_with_tag(&self, raw: &str) -> Result<Vec<String>> {
+        let name = crate::engine::tag::normalize_tag(raw);
+        let mut stmt =
+            self.conn().prepare("SELECT bookmark_id FROM bookmark_tags WHERE tag = ?1")?;
         let rows = stmt.query_map([name], |r| r.get(0))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
@@ -370,11 +401,13 @@ mod tests {
             Database::drop_tag_registry_on(conn).unwrap();
             conn.execute_batch(&format!(
                 "INSERT INTO collection_tags (collection_id, tag, added_at) VALUES
-                     ('{c}', 'Auth', '2026-02-01T00:00:00Z'),
-                     ('{c}', 'auth', '2026-01-01T00:00:00Z'),
-                     ('{c}', 'ÑANDÚ', '2026-01-01T00:00:00Z');
+                     ('{c}', 'Auth', '2026-01-01T00:00:00Z'),
+                     ('{c}', 'auth', '2026-02-01T00:00:00Z'),
+                     ('{c}', 'ÑANDÚ', '2026-01-01T00:00:00Z'),
+                     ('{c}', ' ', '2026-01-01T00:00:00Z');
                  INSERT INTO bookmark_tags (bookmark_id, tag, added_at) VALUES
                      ('{b}', ' API ', '2026-01-01T00:00:00Z'),
+                     ('{b}', '	', '2026-01-01T00:00:00Z'),
                      ('{b}', 'imported:http://x/tours/1', '2026-01-01T00:00:00Z');
                  PRAGMA user_version = 29;"
             ))
@@ -385,7 +418,24 @@ mod tests {
         assert_eq!(names(&db), ["api", "auth", "ñandú"]);
         assert_eq!(usage(&db, "auth"), (1, 0));
         assert_eq!(usage(&db, "api"), (0, 1));
-        // The registry dates a tag by its first use.
+        // Blank tags (tab, non-breaking space) are dropped, not stored as "".
+        let blank: i64 = db
+            .conn()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM bookmark_tags WHERE tag = '')
+                      + (SELECT COUNT(*) FROM collection_tags WHERE tag = '')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(blank, 0);
+        // Merging `Auth` (older) into `auth` keeps the first use, and the
+        // registry dates the tag by it.
+        let added_at: String = db
+            .conn()
+            .query_row("SELECT added_at FROM collection_tags WHERE tag = 'auth'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(added_at, "2026-01-01T00:00:00Z");
         let auth = db.list_tags_with_usage().unwrap().into_iter().find(|t| t.name == "auth");
         assert_eq!(auth.unwrap().created_at, "2026-01-01T00:00:00Z");
         let version = db.content_version().unwrap();

@@ -168,6 +168,10 @@ codemark tag rename authn auth      # renaming onto an existing tag merges them
 codemark tag delete wip             # also removes it from every collection and bookmark
 ```
 
+Each command works on one repository: the current one, or the one named by a
+single `--repo` or `--db`. `tag delete` with several names deletes all of them
+or, if any is missing, none.
+
 Pulling a tour brings its tags along. A tag you delete or rename on a
 pulled bookmark comes back the next time you pull that tour.
 

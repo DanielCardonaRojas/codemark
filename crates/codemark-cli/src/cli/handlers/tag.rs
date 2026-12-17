@@ -7,13 +7,16 @@ use crate::cli::*;
 use codemark_core::error::{Error, Result};
 use codemark_core::storage::db::Database;
 
-use super::{generate_embedding_for_collection, open_db, open_db_for_write};
+use super::{
+    generate_embedding_for_collection, generate_embeddings_for_bookmarks_on, open_all_dbs, open_db,
+    open_db_for_write,
+};
 
 /// Handle `codemark tag` subcommands.
 pub async fn handle_tag(cli: &Cli, mode: &OutputMode, args: &TagArgs) -> Result<()> {
     match &args.command {
         TagCommand::List(list_args) => {
-            let db = open_db(cli)?;
+            let db = open_tag_db(cli, false)?;
             let tags: Vec<_> = db
                 .list_tags_with_usage()?
                 .into_iter()
@@ -30,7 +33,7 @@ pub async fn handle_tag(cli: &Cli, mode: &OutputMode, args: &TagArgs) -> Result<
             }
         }
         TagCommand::Create(create_args) => {
-            let db = open_db_for_write(cli)?;
+            let db = open_tag_db(cli, true)?;
             // Validate every name before creating any, so a typo doesn't
             // leave half the list created.
             let names = create_args
@@ -53,10 +56,10 @@ pub async fn handle_tag(cli: &Cli, mode: &OutputMode, args: &TagArgs) -> Result<
             )?;
         }
         TagCommand::Rename(rename_args) => {
-            let mut db = open_db_for_write(cli)?;
-            let affected = db.collection_ids_with_tag(&rename_args.old)?;
+            let mut db = open_tag_db(cli, true)?;
+            let affected = Affected::collect(&db, std::slice::from_ref(&rename_args.old))?;
             let new = db.rename_tag(&rename_args.old, &rename_args.new)?;
-            refresh_collection_embeddings(cli, &mut db, &affected).await;
+            affected.refresh_embeddings(cli, &mut db).await;
             write_success(
                 mode,
                 &format!(
@@ -66,37 +69,98 @@ pub async fn handle_tag(cli: &Cli, mode: &OutputMode, args: &TagArgs) -> Result<
             )?;
         }
         TagCommand::Delete(delete_args) => {
-            let mut db = open_db_for_write(cli)?;
-            let mut affected = Vec::new();
+            let mut db = open_tag_db(cli, true)?;
+            // Names that differ only in case are the same tag; delete it once.
+            let mut names: Vec<String> = delete_args
+                .names
+                .iter()
+                .map(|n| codemark_core::engine::tag::normalize_tag(n))
+                .collect();
+            names.sort();
+            names.dedup();
+            // All or nothing: check every name exists before deleting any.
             let mut missing = Vec::new();
-            for name in &delete_args.names {
-                affected.extend(db.collection_ids_with_tag(name)?);
-                if !db.delete_tag(name)? {
+            for name in &names {
+                if !db.tag_exists(name)? {
                     missing.push(name.as_str());
                 }
             }
-            affected.sort();
-            affected.dedup();
-            refresh_collection_embeddings(cli, &mut db, &affected).await;
             if !missing.is_empty() {
-                return Err(Error::Input(format!("tag(s) not found: {}", missing.join(", "))));
+                return Err(Error::Input(format!(
+                    "tag(s) not found: {} (nothing was deleted)",
+                    missing.join(", ")
+                )));
             }
-            write_success(mode, &format!("Deleted {} tag(s)", delete_args.names.len()))?;
+            let affected = Affected::collect(&db, &names)?;
+            for name in &names {
+                db.delete_tag(name)?;
+            }
+            affected.refresh_embeddings(cli, &mut db).await;
+            write_success(mode, &format!("Deleted {} tag(s)", names.len()))?;
         }
     }
     Ok(())
 }
 
-/// Tags are part of a collection's embedded text, so re-embed the collections
-/// a rename or delete touched. Best effort, like `collection tag add|rm`.
-async fn refresh_collection_embeddings(cli: &Cli, db: &mut Database, collection_ids: &[String]) {
-    if collection_ids.is_empty() {
-        return;
+/// Open the one database a tag command works on. `--repo` resolves through
+/// the registry like the read commands; tags belong to one repository, so
+/// naming several is an error rather than a silent pick.
+fn open_tag_db(cli: &Cli, write: bool) -> Result<Database> {
+    if cli.repo.is_empty() {
+        return if write { open_db_for_write(cli) } else { open_db(cli) };
     }
-    let config = super::load_config(cli);
-    for id in collection_ids {
-        if let Ok(Some(collection)) = db.get_collection_by_id(id) {
-            let _ = generate_embedding_for_collection(&config, db, &collection).await;
+    if cli.repo.len() + cli.db.len() > 1 {
+        return Err(Error::Input(
+            "tag commands work on one repository at a time: pass a single --repo or --db"
+                .to_string(),
+        ));
+    }
+    let mut dbs = open_all_dbs(cli)?;
+    match dbs.len() {
+        1 => Ok(dbs.remove(0).1),
+        0 => Err(Error::Input(format!("repository '{}' not found", cli.repo[0]))),
+        _ => Err(Error::Input(format!(
+            "repository '{}' matches several databases; pass --db instead",
+            cli.repo[0]
+        ))),
+    }
+}
+
+/// The collections and bookmarks using some tags, collected before a rename
+/// or delete so their embeddings can be refreshed after it: tags are part of
+/// both embedded texts.
+struct Affected {
+    collections: Vec<String>,
+    bookmarks: Vec<String>,
+}
+
+impl Affected {
+    fn collect(db: &Database, names: &[String]) -> Result<Self> {
+        let (mut collections, mut bookmarks) = (Vec::new(), Vec::new());
+        for name in names {
+            collections.extend(db.collection_ids_with_tag(name)?);
+            bookmarks.extend(db.bookmark_ids_with_tag(name)?);
         }
+        for ids in [&mut collections, &mut bookmarks] {
+            ids.sort();
+            ids.dedup();
+        }
+        Ok(Self { collections, bookmarks })
+    }
+
+    /// Best effort, like `collection tag add|rm` and `annotate --tag`.
+    async fn refresh_embeddings(&self, cli: &Cli, db: &mut Database) {
+        if self.collections.is_empty() && self.bookmarks.is_empty() {
+            return;
+        }
+        let config = super::load_config(cli);
+        for id in &self.collections {
+            if let Ok(Some(collection)) = db.get_collection_by_id(id) {
+                let _ = generate_embedding_for_collection(&config, db, &collection).await;
+            }
+        }
+        let bookmarks: Vec<_> =
+            self.bookmarks.iter().filter_map(|id| db.get_bookmark(id).ok().flatten()).collect();
+        let _ = generate_embeddings_for_bookmarks_on(&config, db, &bookmarks).await;
     }
 }
