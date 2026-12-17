@@ -106,14 +106,16 @@ pub async fn handle_tag(cli: &Cli, mode: &OutputMode, args: &TagArgs) -> Result<
 /// the registry like the read commands; tags belong to one repository, so
 /// naming several is an error rather than a silent pick.
 fn open_tag_db(cli: &Cli, write: bool) -> Result<Database> {
-    if cli.repo.is_empty() {
-        return if write { open_db_for_write(cli) } else { open_db(cli) };
-    }
+    // Checked first, so neither several --db paths nor --db plus --repo
+    // silently fall back to one of them.
     if cli.repo.len() + cli.db.len() > 1 {
         return Err(Error::Input(
             "tag commands work on one repository at a time: pass a single --repo or --db"
                 .to_string(),
         ));
+    }
+    if cli.repo.is_empty() {
+        return if write { open_db_for_write(cli) } else { open_db(cli) };
     }
     let mut dbs = open_all_dbs(cli)?;
     match dbs.len() {
