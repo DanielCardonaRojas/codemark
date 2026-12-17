@@ -148,10 +148,18 @@ impl BrowserLayout {
         names
     }
 
-    /// `n` on the Tags tab.
+    /// `n` on the Tags tab. The new tag goes to the focused repo, so only its
+    /// tags count as "already exists"; a tag that lives only in another
+    /// checked repo can still be created here.
     pub(super) fn open_tag_create(&mut self) -> bool {
         tracing::debug!(target: "codemark::ui", "tag input opened (create)");
-        self.tag_input = Some(TagInput::create(self.known_tags()));
+        let existing = self
+            .workspace
+            .focus_db()
+            .list_tags_with_usage()
+            .map(|tags| tags.into_iter().map(|t| t.name).collect())
+            .unwrap_or_default();
+        self.tag_input = Some(TagInput::create(existing));
         true
     }
 
@@ -256,6 +264,7 @@ impl BrowserLayout {
             .is_some_and(|p| p.active_items().iter().any(|t| t == old));
         let mut renamed = 0;
         let mut errors = Vec::new();
+        let mut stale = Vec::new();
         for (root, db) in self.workspace.dbs() {
             match db.tag_exists(old) {
                 Ok(false) => continue,
@@ -265,12 +274,17 @@ impl BrowserLayout {
                     continue;
                 }
             }
+            let indexed = StaleEmbeddings::find(db, old);
             match db.rename_tag(old, new) {
-                Ok(_) => renamed += 1,
+                Ok(_) => {
+                    renamed += 1;
+                    stale.extend(indexed);
+                }
                 Err(e) => errors.push(format!("{}: {e}", repo_label(root))),
             }
         }
         tracing::debug!(target: "codemark::ui", %old, %new, renamed, failed = errors.len(), "tag renamed");
+        StaleEmbeddings::refresh_in_background(stale);
 
         self.refresh_all_panels();
         if let Some(panel) =
@@ -298,17 +312,24 @@ impl BrowserLayout {
     /// Repos that have left the scope since are opened directly.
     pub(super) fn delete_tag_everywhere(&mut self, name: &str, repo_roots: &[PathBuf]) {
         let mut errors = Vec::new();
+        let mut stale = Vec::new();
         for root in repo_roots {
-            let result = match self.workspace.get(root) {
-                Some(db) => db.delete_tag(name),
-                None => Database::open(&root.join(".codemark").join("codemark.db"))
-                    .and_then(|db| db.delete_tag(name)),
+            let delete = |db: &Database| {
+                let indexed = StaleEmbeddings::find(db, name);
+                db.delete_tag(name).map(|_| indexed)
             };
-            if let Err(e) = result {
-                errors.push(format!("{}: {e}", repo_label(root)));
+            let result = match self.workspace.get(root) {
+                Some(db) => delete(db),
+                None => Database::open(&root.join(".codemark").join("codemark.db"))
+                    .and_then(|db| delete(&db)),
+            };
+            match result {
+                Ok(indexed) => stale.extend(indexed),
+                Err(e) => errors.push(format!("{}: {e}", repo_label(root))),
             }
         }
         tracing::debug!(target: "codemark::ui", tag = %name, repos = repo_roots.len(), failed = errors.len(), "tag deleted");
+        StaleEmbeddings::refresh_in_background(stale);
         // A checked filter on the tag disappears with its row in the refresh.
         self.refresh_all_panels();
         if errors.is_empty() {
@@ -328,6 +349,131 @@ impl BrowserLayout {
         if let Some(input) = &self.tag_input {
             render_input(input, area, buf);
         }
+    }
+}
+
+/// The end of `text` that fits in `width` columns, so the cursor and the
+/// latest typing stay visible once a long name fills the input.
+fn visible_tail(text: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let mut used = 0;
+    let mut start = text.len();
+    for (i, c) in text.char_indices().rev() {
+        let w = c.width().unwrap_or(0);
+        if used + w > width {
+            break;
+        }
+        used += w;
+        start = i;
+    }
+    text[start..].to_string()
+}
+
+/// Collections and bookmarks in one repo that use a tag and already have a
+/// search embedding. Tags are part of the embedded text, so a rename or
+/// delete leaves those vectors stale. Rows that were never embedded are
+/// skipped: there is nothing stale, and refreshing them would load the model
+/// for nothing.
+#[cfg_attr(not(feature = "semantic"), allow(dead_code))]
+struct StaleEmbeddings {
+    db_path: PathBuf,
+    collections: Vec<String>,
+    bookmarks: Vec<String>,
+}
+
+impl StaleEmbeddings {
+    /// Collected before the write, while the rows still carry the tag.
+    #[cfg(feature = "semantic")]
+    fn find(db: &Database, tag: &str) -> Option<Self> {
+        codemark_core::embeddings::VecStore::ensure_extension_loaded();
+        // A missing embeddings table reads as "nothing embedded".
+        let embedded = |table: &str, column: &str, ids: Vec<String>| -> Vec<String> {
+            let sql = format!("SELECT 1 FROM {table} WHERE {column} = ?1");
+            ids.into_iter()
+                .filter(|id| db.conn().query_row(&sql, [id], |_| Ok(())).is_ok())
+                .collect()
+        };
+        let collections = embedded(
+            "collection_embeddings",
+            "collection_id",
+            db.collection_ids_with_tag(tag).ok()?,
+        );
+        let bookmarks =
+            embedded("bookmark_embeddings", "bookmark_id", db.bookmark_ids_with_tag(tag).ok()?);
+        (!collections.is_empty() || !bookmarks.is_empty()).then(|| Self {
+            db_path: db.path().to_path_buf(),
+            collections,
+            bookmarks,
+        })
+    }
+
+    #[cfg(not(feature = "semantic"))]
+    fn find(_db: &Database, _tag: &str) -> Option<Self> {
+        None
+    }
+
+    /// Re-embed off the UI thread (it loads the model). Each repo's own
+    /// config decides whether semantic search is on and which model to use.
+    #[cfg(feature = "semantic")]
+    fn refresh_in_background(jobs: Vec<Self>) {
+        if jobs.is_empty() {
+            return;
+        }
+        tokio::task::spawn_blocking(move || {
+            let handle = tokio::runtime::Handle::current();
+            for job in jobs {
+                if let Err(e) = job.refresh(&handle) {
+                    tracing::warn!(
+                        target: "codemark::embeddings",
+                        db = %job.db_path.display(),
+                        error = %e,
+                        "refreshing embeddings after a tag edit failed"
+                    );
+                }
+            }
+        });
+    }
+
+    #[cfg(not(feature = "semantic"))]
+    fn refresh_in_background(_jobs: Vec<Self>) {}
+
+    #[cfg(feature = "semantic")]
+    fn refresh(&self, handle: &tokio::runtime::Handle) -> codemark_core::error::Result<()> {
+        use codemark_core::embeddings::EmbeddingModel;
+        let Some(codemark_dir) = self.db_path.parent() else { return Ok(()) };
+        let config = codemark_core::config::Config::load_layered(codemark_dir);
+        if !config.semantic.is_enabled() {
+            return Ok(());
+        }
+        let model = config
+            .semantic
+            .model
+            .as_deref()
+            .and_then(|m| m.parse::<EmbeddingModel>().ok())
+            .unwrap_or(EmbeddingModel::AllMiniLmL6V2);
+        let repo = codemark_core::storage::SemanticRepo::with_config(
+            config.semantic.get_models_dir(),
+            model,
+            config.semantic.get_distance_metric(),
+            config.semantic.effective_threshold(),
+        );
+        let mut db = Database::open(&self.db_path)?;
+        let collections: Vec<_> = self
+            .collections
+            .iter()
+            .filter_map(|id| db.get_collection_by_id(id).ok().flatten())
+            .collect();
+        let bookmarks: Vec<_> =
+            self.bookmarks.iter().filter_map(|id| db.get_bookmark(id).ok().flatten()).collect();
+        handle.block_on(repo.store_collection_embeddings(db.conn_mut(), &collections))?;
+        handle.block_on(repo.store_embeddings(db.conn_mut(), &bookmarks))?;
+        tracing::debug!(
+            target: "codemark::embeddings",
+            collections = collections.len(),
+            bookmarks = bookmarks.len(),
+            "refreshed embeddings after a tag edit"
+        );
+        Ok(())
     }
 }
 
@@ -358,7 +504,7 @@ fn render_input(input: &TagInput, area: Rect, buf: &mut Buffer) {
     }
     let line = Line::from(vec![
         Span::styled("#", Style::default().fg(palette.accent).bold()),
-        Span::raw(input.text().to_string()),
+        Span::raw(visible_tail(input.text(), inner.width.saturating_sub(2) as usize)),
         Span::styled("█", Style::default().fg(palette.accent)),
     ]);
     buf.set_line(inner.x, inner.y, &line, inner.width);
@@ -507,6 +653,27 @@ mod tests {
     }
 
     #[test]
+    fn a_long_name_scrolls_so_its_end_stays_visible() {
+        assert_eq!(visible_tail("short", 10), "short");
+        assert_eq!(visible_tail("a-very-long-tag", 6), "ng-tag");
+        assert_eq!(visible_tail("abcdef", 3), "def");
+        assert_eq!(visible_tail("ab日本", 3), "本", "a wide char that doesn't fit is left out");
+    }
+
+    #[test]
+    fn create_only_refuses_names_the_focused_repo_has() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _rt = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut layout, a, b) = layout(dir.path(), true);
+        open(&b).create_tag("only-in-b", None).unwrap();
+        layout.handle_event(&Event::Key(key(KeyCode::Char('n'))));
+        type_str(&mut layout, "only-in-b");
+        layout.handle_event(&Event::Key(key(KeyCode::Enter)));
+        assert!(open(&a).tag_exists("only-in-b").unwrap(), "created in the focused repo");
+    }
+
+    #[test]
     fn esc_closes_the_input_without_creating() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _rt = rt.enter();
@@ -584,6 +751,36 @@ mod tests {
         assert!(open(&a).list_collection_tags().unwrap().is_empty());
         let checked = layout.left_pane.filters_panel.get_list_panel_mut(0).unwrap().active_items();
         assert!(checked.is_empty(), "the checkmark goes with the tag");
+    }
+
+    #[test]
+    fn the_tours_tab_counts_only_tours() {
+        use super::super::{ContentTab, TabbedPanel};
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&repo("a", dir.path()));
+        tag_collection(&db, "draft", "auth");
+        let mut tour = collection("tour");
+        tour.published_at = Some("2026-01-02T00:00:00Z".into());
+        db.insert_collection(&tour).unwrap();
+        db.apply_collection_tag("tour", "auth", None).unwrap();
+        db.apply_collection_tag("draft", "wip", None).unwrap();
+
+        let count = |tab| -> Vec<(String, String)> {
+            let (tags, _) = TabbedPanel::build_tags_branches_items(std::iter::once(&db), tab);
+            tags.iter()
+                .map(|i| {
+                    (i.user_data.clone().unwrap(), i.get_metadata().unwrap_or_default().to_string())
+                })
+                .collect()
+        };
+        assert_eq!(
+            count(ContentTab::Collections),
+            [("auth".into(), "2".into()), ("wip".into(), "1".into())]
+        );
+        assert_eq!(
+            count(ContentTab::Tours),
+            [("auth".into(), "1".into()), ("wip".into(), "0".into())]
+        );
     }
 
     #[test]

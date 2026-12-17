@@ -463,8 +463,8 @@ impl TabbedPanel {
         dbs: impl Iterator<Item = &'a Database>,
         active_tab: ContentTab,
     ) -> (Vec<PanelItem>, Vec<PanelItem>) {
-        // name -> (collections, bookmarks), summed across repos.
-        let mut all_tags: std::collections::BTreeMap<String, (usize, usize)> =
+        // name -> (collections, bookmarks, tours), summed across repos.
+        let mut all_tags: std::collections::BTreeMap<String, (usize, usize, usize)> =
             std::collections::BTreeMap::new();
         let mut all_branches = std::collections::HashSet::new();
         let mut tag_errors = Vec::new();
@@ -480,6 +480,13 @@ impl TabbedPanel {
                     }
                 }
                 Err(e) => tag_errors.push(e.to_string()),
+            }
+            // The Tours tab lists only published or pulled collections, so
+            // count only those there. Only computed when it's showing.
+            if active_tab == ContentTab::Tours {
+                for (tag, tours) in Self::tour_tag_counts(db) {
+                    all_tags.entry(tag).or_default().2 += tours;
+                }
             }
             match db.list_all_branches() {
                 Ok(branches) => all_branches.extend(branches),
@@ -499,10 +506,11 @@ impl TabbedPanel {
         } else {
             all_tags
                 .into_iter()
-                .map(|(tag, (collections, bookmarks))| {
+                .map(|(tag, (collections, bookmarks, tours))| {
                     let uses = match active_tab {
                         ContentTab::Bookmarks => bookmarks,
-                        ContentTab::Collections | ContentTab::Tours => collections,
+                        ContentTab::Collections => collections,
+                        ContentTab::Tours => tours,
                     };
                     PanelItem::new(format!("#{tag}"))
                         .user_data(tag)
@@ -531,6 +539,22 @@ impl TabbedPanel {
         };
 
         (tags, branches)
+    }
+
+    /// How many tours (published or pulled collections) use each tag.
+    fn tour_tag_counts(db: &Database) -> std::collections::HashMap<String, usize> {
+        let mut counts = std::collections::HashMap::new();
+        let tours = db
+            .list_collections()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(c, _)| c.published_at.is_some() || c.imported_from_url.is_some());
+        for (collection, _) in tours {
+            for tag in db.list_tags_for_collection(&collection.id).unwrap_or_default() {
+                *counts.entry(tag.tag).or_default() += 1;
+            }
+        }
+        counts
     }
 
     /// Build tours, collections, and bookmarks items.
