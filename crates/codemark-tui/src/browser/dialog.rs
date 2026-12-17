@@ -118,9 +118,9 @@ impl BrowserLayout {
                 self.pending_notification = Some(HealNotification { message, success });
                 return;
             }
-            DialogAction::DeleteTag { name, repo_roots } => {
+            DialogAction::DeleteTag { name, repo_roots, usage } => {
                 // Reports its own outcome and refreshes the panels.
-                self.delete_tag_everywhere(name, repo_roots);
+                self.delete_confirmed_tag(name, repo_roots, *usage);
                 return;
             }
             DialogAction::DeleteBookmark { id, repo_root } => {

@@ -110,8 +110,10 @@ pub enum DialogAction {
         db_path: std::path::PathBuf,
     },
     /// Delete a tag (and every use of it) from the repos that had it when the
-    /// dialog opened.
-    DeleteTag { name: String, repo_roots: Vec<std::path::PathBuf> },
+    /// dialog opened. `usage` is the (collections, bookmarks) count the dialog
+    /// showed; if it changed by the time the user confirms, they're asked
+    /// again.
+    DeleteTag { name: String, repo_roots: Vec<std::path::PathBuf>, usage: (usize, usize) },
 }
 
 impl DialogAction {

@@ -175,42 +175,115 @@ impl BrowserLayout {
     /// `false` when no tag is selected.
     pub(super) fn confirm_delete_tag(&mut self) -> bool {
         let Some(name) = self.selected_tag() else { return false };
+        self.open_delete_dialog(&name, None);
+        true
+    }
+
+    /// Ask to delete `name`, or report why it can't be asked. `changed_from`
+    /// is the usage an earlier confirmation showed, when this is asking again.
+    fn open_delete_dialog(&mut self, name: &str, changed_from: Option<(usize, usize)>) {
+        match self.delete_scope(name) {
+            Err(unreadable) => {
+                // Deleting from the readable repos only would leave the tag
+                // behind in the others while reporting success.
+                self.notify(
+                    false,
+                    format!("Can't delete #{name}: can't read tags in {}", unreadable.join(", ")),
+                );
+            }
+            Ok(None) => {
+                self.notify(false, format!("Tag #{name} no longer exists"));
+                self.refresh_tags();
+            }
+            Ok(Some((roots, usage))) => {
+                let (collections, bookmarks) = usage;
+                let mut message = String::new();
+                if changed_from.is_some() {
+                    message.push_str("What uses this tag changed since you confirmed.\n");
+                }
+                message.push_str(&format!("Delete tag #{name}?"));
+                if collections + bookmarks == 0 {
+                    message.push_str("\nNothing uses it.");
+                } else {
+                    message.push_str(&format!(
+                        "\nUsed by {}, {}",
+                        plural(collections, "collection", "collections"),
+                        plural(bookmarks, "bookmark", "bookmarks"),
+                    ));
+                    if self.workspace.is_multi() {
+                        let repos: Vec<_> = roots.iter().map(|r| repo_label(r)).collect();
+                        message.push_str(&format!(" in {}", repos.join(", ")));
+                    }
+                    message.push_str(".\nIt will be removed from all of them.");
+                }
+                self.request_confirmation(ConfirmDialog::new(
+                    "Delete Tag",
+                    message,
+                    DialogAction::DeleteTag { name: name.to_string(), repo_roots: roots, usage },
+                ));
+            }
+        }
+    }
+
+    /// The checked repos that have `name` and its total (collections,
+    /// bookmarks) usage there; `None` if no checked repo has it. `Err` names
+    /// the repos whose tags can't be read, so "unreadable" isn't taken as
+    /// "doesn't have it".
+    #[allow(clippy::type_complexity)]
+    fn delete_scope(
+        &self,
+        name: &str,
+    ) -> Result<Option<(Vec<PathBuf>, (usize, usize))>, Vec<String>> {
         let (mut collections, mut bookmarks) = (0, 0);
         let mut roots = Vec::new();
+        let mut unreadable = Vec::new();
         for (root, db) in self.workspace.dbs() {
-            let Ok(tags) = db.list_tags_with_usage() else { continue };
-            if let Some(t) = tags.into_iter().find(|t| t.name == name) {
-                collections += t.collections;
-                bookmarks += t.bookmarks;
-                roots.push(root.to_path_buf());
+            match db.list_tags_with_usage() {
+                Ok(tags) => {
+                    if let Some(t) = tags.into_iter().find(|t| t.name == name) {
+                        collections += t.collections;
+                        bookmarks += t.bookmarks;
+                        roots.push(root.to_path_buf());
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(target: "codemark::db", repo = %root.display(), error = %e, "reading tags failed");
+                    unreadable.push(repo_label(root));
+                }
             }
         }
-        if roots.is_empty() {
-            self.notify(false, format!("Tag #{name} no longer exists"));
-            self.refresh_tags();
-            return true;
+        if !unreadable.is_empty() {
+            return Err(unreadable);
         }
-        let mut message = format!("Delete tag #{name}?");
-        if collections + bookmarks == 0 {
-            message.push_str("\nNothing uses it.");
-        } else {
-            message.push_str(&format!(
-                "\nUsed by {}, {}",
-                plural(collections, "collection", "collections"),
-                plural(bookmarks, "bookmark", "bookmarks"),
-            ));
-            if self.workspace.is_multi() {
-                let repos: Vec<_> = roots.iter().map(|r| repo_label(r)).collect();
-                message.push_str(&format!(" in {}", repos.join(", ")));
+        Ok((!roots.is_empty()).then_some((roots, (collections, bookmarks))))
+    }
+
+    /// Run a confirmed delete, unless what it would remove changed while the
+    /// dialog was open (another process can write meanwhile): then ask again
+    /// with the current usage.
+    pub(super) fn delete_confirmed_tag(
+        &mut self,
+        name: &str,
+        repo_roots: &[PathBuf],
+        confirmed: (usize, usize),
+    ) {
+        match self.delete_scope(name) {
+            Ok(Some((roots, usage))) if roots == repo_roots && usage == confirmed => {
+                self.delete_tag_everywhere(name, repo_roots);
             }
-            message.push_str(".\nIt will be removed from all of them.");
+            Ok(Some(_)) => {
+                tracing::debug!(target: "codemark::ui", tag = %name, "tag usage changed; asking again");
+                self.open_delete_dialog(name, Some(confirmed));
+            }
+            _ => self.open_delete_dialog(name, None),
         }
-        self.request_confirmation(ConfirmDialog::new(
-            "Delete Tag",
-            message,
-            DialogAction::DeleteTag { name, repo_roots: roots },
-        ));
-        true
+    }
+
+    /// Rebuild the panels after a tag edit, keeping an active search's
+    /// results (reconciled against the edit) instead of the full lists.
+    fn refresh_after_tag_edit(&mut self) {
+        self.refresh_all_panels_preserving_search();
+        self.reconcile_preserved_search_rows();
     }
 
     /// Route a key to the open tag input. Always returns `true` (modal).
@@ -286,17 +359,21 @@ impl BrowserLayout {
         tracing::debug!(target: "codemark::ui", %old, %new, renamed, failed = errors.len(), "tag renamed");
         StaleEmbeddings::refresh_in_background(stale);
 
-        self.refresh_all_panels();
-        if let Some(panel) =
-            self.left_pane.filters_panel.get_list_panel_mut(FiltersTab::Tags.index())
+        self.refresh_after_tag_edit();
+        // Move the checkmark only if some repo actually renamed the tag; if
+        // every write failed, the old name is still the one to filter on.
+        let moved = was_checked && renamed > 0;
+        if renamed > 0
+            && let Some(panel) =
+                self.left_pane.filters_panel.get_list_panel_mut(FiltersTab::Tags.index())
         {
-            if was_checked {
+            if moved {
                 panel.activate_by_user_data(new);
             }
             panel.select_by_user_data(new);
         }
-        if was_checked {
-            self.update_tours_collections();
+        if moved {
+            self.update_tours_collections_inner(true);
         }
 
         if !errors.is_empty() {
@@ -310,7 +387,7 @@ impl BrowserLayout {
 
     /// Delete a tag from the given repos (pinned when the dialog opened).
     /// Repos that have left the scope since are opened directly.
-    pub(super) fn delete_tag_everywhere(&mut self, name: &str, repo_roots: &[PathBuf]) {
+    fn delete_tag_everywhere(&mut self, name: &str, repo_roots: &[PathBuf]) {
         let mut errors = Vec::new();
         let mut stale = Vec::new();
         for root in repo_roots {
@@ -331,7 +408,7 @@ impl BrowserLayout {
         tracing::debug!(target: "codemark::ui", tag = %name, repos = repo_roots.len(), failed = errors.len(), "tag deleted");
         StaleEmbeddings::refresh_in_background(stale);
         // A checked filter on the tag disappears with its row in the refresh.
-        self.refresh_all_panels();
+        self.refresh_after_tag_edit();
         if errors.is_empty() {
             self.notify(true, format!("Deleted tag #{name}"));
         } else {
@@ -787,6 +864,59 @@ mod tests {
             count(ContentTab::Tours),
             [("auth".into(), "1".into()), ("wip".into(), "0".into())]
         );
+    }
+
+    #[test]
+    fn delete_asks_again_if_usage_changed_while_the_dialog_was_open() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _rt = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut layout, a, _) = layout(dir.path(), false);
+        tag_collection(&open(&a), "ca", "wip");
+        select_tag(&mut layout, "wip");
+        layout.handle_event(&Event::Key(key(KeyCode::Char('d'))));
+
+        // Another process tags a second collection before the user confirms.
+        tag_collection(&open(&a), "cb", "wip");
+        layout.handle_event(&Event::Key(key(KeyCode::Tab)));
+        layout.handle_event(&Event::Key(key(KeyCode::Enter)));
+        assert!(open(&a).tag_exists("wip").unwrap(), "nothing deleted yet");
+        let dialog = layout.dialog.as_ref().expect("asked again");
+        assert!(dialog.message.contains("changed since you confirmed"), "{}", dialog.message);
+        assert!(dialog.message.contains("Used by 2 collections"), "{}", dialog.message);
+
+        layout.handle_event(&Event::Key(key(KeyCode::Tab)));
+        layout.handle_event(&Event::Key(key(KeyCode::Enter)));
+        assert!(!open(&a).tag_exists("wip").unwrap());
+    }
+
+    #[test]
+    fn a_rename_that_changes_nothing_does_not_check_the_target() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _rt = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut layout, a, _) = layout(dir.path(), false);
+        tag_collection(&open(&a), "ca", "authn");
+        tag_collection(&open(&a), "cb", "auth");
+        select_tag(&mut layout, "authn");
+        layout
+            .left_pane
+            .filters_panel
+            .get_list_panel_mut(0)
+            .unwrap()
+            .activate_by_user_data("authn");
+
+        layout.handle_event(&Event::Key(key(KeyCode::Char('R'))));
+        layout.handle_event(&Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
+        type_str(&mut layout, "auth");
+        // Another process deletes `authn` first, so the rename writes nothing.
+        open(&a).delete_tag("authn").unwrap();
+        layout.handle_event(&Event::Key(key(KeyCode::Enter)));
+
+        let checked = layout.left_pane.filters_panel.get_list_panel_mut(0).unwrap().active_items();
+        assert!(!checked.contains(&"auth".to_string()), "the target isn't checked: {checked:?}");
+        let n = layout.pending_notification.take().expect("notification");
+        assert!(!n.success);
     }
 
     #[test]
