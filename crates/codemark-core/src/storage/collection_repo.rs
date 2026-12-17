@@ -188,7 +188,7 @@ impl Database {
             conditions.push(
                 "c.id IN (SELECT collection_id FROM collection_tags WHERE tag = ?)".to_string(),
             );
-            params.push(Box::new(t.to_string()));
+            params.push(Box::new(crate::engine::tag::normalize_tag(t)));
         }
 
         if !conditions.is_empty() {

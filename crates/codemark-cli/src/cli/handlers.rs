@@ -41,6 +41,7 @@ pub mod pull;
 pub mod repo;
 pub mod search;
 pub mod skill;
+pub mod tag;
 pub mod tour;
 pub mod transfer;
 
@@ -219,6 +220,12 @@ fn merge_globals(cli: &mut Cli) {
             crate::cli::AuthCommand::Logout(a) => g_output(&a.output),
             crate::cli::AuthCommand::List(a) => g_output(&a.output),
         },
+        Command::Tag(args) => match &args.command {
+            crate::cli::TagCommand::List(a) => g_global(&a.global),
+            crate::cli::TagCommand::Create(a) => g_global(&a.global),
+            crate::cli::TagCommand::Rename(a) => g_global(&a.global),
+            crate::cli::TagCommand::Delete(a) => g_global(&a.global),
+        },
         Command::Languages(args) => match &args.command {
             Some(crate::cli::LanguagesCommand::Add(a)) => g_output(&a.output),
             Some(crate::cli::LanguagesCommand::List(a)) => g_output(&a.output),
@@ -271,6 +278,7 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
         Command::List(args) => handle_list(cli, &mode, args).await,
         Command::Search(args) => search::handle_search(cli, &mode, args).await,
         Command::Languages(args) => languages::handle_languages(cli, &mode, args).await,
+        Command::Tag(args) => tag::handle_tag(cli, &mode, args).await,
         #[cfg(feature = "semantic")]
         Command::Reindex(args) => search::handle_reindex(cli, &mode, args).await,
         Command::Collection(args) => dispatch_collection(cli, &mode, args).await,
@@ -537,26 +545,50 @@ pub fn open_db(cli: &Cli) -> Result<Database> {
     Workspace::open_primary(cli.db.first().map(|p| p.as_path()))
 }
 
-/// No-op stand-in used when the crate is built without the `semantic` feature,
-/// so bookmark handlers can call it unconditionally.
-#[cfg(not(feature = "semantic"))]
-pub async fn generate_embedding_for_bookmark(
-    _cli: &Cli,
-    _config: &Config,
-    _bookmark: &Bookmark,
-) -> Result<()> {
-    Ok(())
-}
-
 /// Generate embedding for a bookmark if semantic search is enabled.
 /// Returns Ok(()) even if semantic search is disabled or fails.
-#[cfg(feature = "semantic")]
 pub async fn generate_embedding_for_bookmark(
     cli: &Cli,
     config: &Config,
     bookmark: &Bookmark,
 ) -> Result<()> {
-    if !config.semantic.is_enabled() {
+    if !semantic_enabled(config) {
+        return Ok(());
+    }
+    let mut db = open_db_for_write(cli)?;
+    generate_embeddings_for_bookmarks_on(config, &mut db, std::slice::from_ref(bookmark)).await
+}
+
+fn semantic_enabled(config: &Config) -> bool {
+    #[cfg(feature = "semantic")]
+    return config.semantic.is_enabled();
+    #[cfg(not(feature = "semantic"))]
+    {
+        let _ = config;
+        false
+    }
+}
+
+/// No-op stand-in used when the crate is built without the `semantic` feature.
+#[cfg(not(feature = "semantic"))]
+pub async fn generate_embeddings_for_bookmarks_on(
+    _config: &Config,
+    _db: &mut Database,
+    _bookmarks: &[Bookmark],
+) -> Result<()> {
+    Ok(())
+}
+
+/// Refresh the embeddings of `bookmarks` through an open database, if
+/// semantic search is enabled. Failures are logged, never returned, so they
+/// don't block the command that changed the bookmarks.
+#[cfg(feature = "semantic")]
+pub async fn generate_embeddings_for_bookmarks_on(
+    config: &Config,
+    db: &mut Database,
+    bookmarks: &[Bookmark],
+) -> Result<()> {
+    if !config.semantic.is_enabled() || bookmarks.is_empty() {
         return Ok(());
     }
 
@@ -577,19 +609,14 @@ pub async fn generate_embedding_for_bookmark(
 
     let semantic_repo = SemanticRepo::with_config(models_dir, model, distance_metric, threshold);
 
-    // Open database for writing embedding
-    let mut db = open_db_for_write(cli)?;
-
-    // Generate and store the embedding
-    let conn = db.conn_mut();
     // Embedding failures never block the calling command, but log them so a
     // missing or stale vector can be traced.
-    if let Err(e) = semantic_repo.store_embeddings(conn, std::slice::from_ref(bookmark)).await {
+    if let Err(e) = semantic_repo.store_embeddings(db.conn_mut(), bookmarks).await {
         tracing::warn!(
             target: "codemark::embeddings",
-            bookmark_id = %bookmark.id,
+            bookmarks = bookmarks.len(),
             error = %e,
-            "failed to generate or store bookmark embedding"
+            "failed to generate or store bookmark embeddings"
         );
     }
 

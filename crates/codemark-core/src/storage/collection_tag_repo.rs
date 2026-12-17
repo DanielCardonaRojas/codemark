@@ -5,27 +5,36 @@ use crate::error::Result;
 use crate::storage::db::Database;
 
 impl Database {
-    /// Insert a tag for a collection.
+    /// Insert a tag for a collection. The tag is stored in its
+    /// [`normalize_tag`](crate::engine::tag::normalize_tag) form (blank tags
+    /// are skipped) and, unless auto-populated, registered by the
+    /// tag-registry trigger.
     pub fn insert_collection_tag(&self, tag: &CollectionTag) -> Result<()> {
-        self.conn().execute(
-            "INSERT OR IGNORE INTO collection_tags (collection_id, tag, added_at, added_by)
-             VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![tag.collection_id, tag.tag, tag.added_at, tag.added_by],
-        )?;
-        Ok(())
+        Self::insert_collection_tag_on(self.conn(), tag)
     }
 
-    /// Insert multiple tags for a collection.
+    /// Insert multiple tags for a collection, atomically. Runs inside the
+    /// caller's transaction when one is open.
     pub fn insert_collection_tags(&self, tags: &[CollectionTag]) -> Result<()> {
-        let tx = self.conn().unchecked_transaction()?;
-        for tag in tags {
-            tx.execute(
-                "INSERT OR IGNORE INTO collection_tags (collection_id, tag, added_at, added_by)
-                 VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![tag.collection_id, tag.tag, tag.added_at, tag.added_by],
-            )?;
+        let conn = self.conn();
+        crate::storage::tag_repo::in_txn(conn, || {
+            for tag in tags {
+                Self::insert_collection_tag_on(conn, tag)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn insert_collection_tag_on(conn: &rusqlite::Connection, tag: &CollectionTag) -> Result<()> {
+        let name = crate::engine::tag::normalize_tag(&tag.tag);
+        if name.is_empty() {
+            return Ok(());
         }
-        tx.commit()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO collection_tags (collection_id, tag, added_at, added_by)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![tag.collection_id, name, tag.added_at, tag.added_by],
+        )?;
         Ok(())
     }
 
@@ -49,11 +58,13 @@ impl Database {
         Ok(results)
     }
 
-    /// Delete a tag from a collection.
+    /// Remove a tag from a collection. The tag stays registered (see
+    /// [`Database::delete_tag`] to delete it everywhere).
     pub fn delete_collection_tag(&self, collection_id: &str, tag: &str) -> Result<bool> {
+        let tag = crate::engine::tag::normalize_tag(tag);
         let count = self.conn().execute(
             "DELETE FROM collection_tags WHERE collection_id = ?1 AND tag = ?2",
-            [collection_id, tag],
+            rusqlite::params![collection_id, tag],
         )?;
         Ok(count > 0)
     }
