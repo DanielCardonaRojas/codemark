@@ -58,6 +58,10 @@ use ratatui::{
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+/// Start of the request IDs used by background search reconciles; user
+/// searches count up from 0 and never get here.
+const RECONCILE_REQUEST_BASE: u64 = 1 << 63;
+
 /// Number of ticks (tick rate ≈ 100ms) to wait after the last Content panel selection
 /// change before spawning the background preview resolve. Coalesces fast
 /// scrolling so only the item the user lands on is resolved.
@@ -258,6 +262,11 @@ pub struct BrowserLayout {
     bookmark_live_health: HashMap<String, crate::component::HealthStatus>,
     /// ID of the most recent search request, used to discard stale background results.
     pub active_search_request: u64,
+    /// Last ID handed to a background reconcile re-run. Drawn from the top
+    /// half of the ID space ([`RECONCILE_REQUEST_BASE`]) so a re-run never
+    /// advances [`Self::active_search_request`] and makes a user search still
+    /// in flight on another tab look stale.
+    reconcile_request_seq: u64,
     /// The query and mode that produced the search results currently shown in
     /// each searchable content panel, keyed by the *stable* [`ContentTab`] index
     /// — [`ContentTab::index`], not the configurable display position — so a
@@ -461,6 +470,7 @@ impl BrowserLayout {
             active_preview_request: 0,
             health_generation: 0,
             active_search_request: 0,
+            reconcile_request_seq: RECONCILE_REQUEST_BASE,
             search_contexts: [None, None],
             reconcile_search_requests: std::collections::HashMap::new(),
             pending_preview: None,
@@ -2010,8 +2020,11 @@ impl BrowserLayout {
                 // spinner until the fresh set lands, so nothing flickers.
                 Some((query, SearchMode::Semantic)) => {
                     let query = query.clone();
-                    self.active_search_request = self.active_search_request.wrapping_add(1);
-                    let request_id = self.active_search_request;
+                    // Its own ID range: bumping `active_search_request` would
+                    // drop a user search still running on another tab.
+                    self.reconcile_request_seq =
+                        self.reconcile_request_seq.wrapping_add(1) | RECONCILE_REQUEST_BASE;
+                    let request_id = self.reconcile_request_seq;
                     // A re-run still in flight for this panel from an earlier
                     // reload is superseded: forget its marker so its (older)
                     // result is dropped on arrival instead of overwriting this
