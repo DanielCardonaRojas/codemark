@@ -1930,7 +1930,9 @@ impl Component for CodePreview {
         let previous_height = self.last_area.get().height;
         self.last_area.set(code_area);
         // A taller pane can pin more headers, one of them over the cursor.
-        if previous_height != 0 && previous_height != code_area.height {
+        // The first frame counts too: a range jumped to before it was placed
+        // without knowing which headers this height pins.
+        if previous_height != code_area.height {
             self.keep_cursor_clear_of_sticky();
         }
         // Only the code is mouse-selectable, not the line number gutter or
@@ -4276,5 +4278,15 @@ mod tests {
             !tail.is_empty() && last_line.contains(tail),
             "{copied:?} stopped short of {last_line:?}"
         );
+    }
+
+    #[test]
+    fn a_range_jumped_to_before_the_first_frame_is_not_pinned_over() {
+        let mut preview = CodePreview::new(nested_rust(30), "rs");
+        // No frame yet: the jump leaves two rows above line 6, which the
+        // three enclosing headers would cover.
+        preview.jump_to_range(6, None);
+        render_to_buffer(&preview, 60, 12);
+        assert!(cursor_clear_of_sticky(&preview));
     }
 }
