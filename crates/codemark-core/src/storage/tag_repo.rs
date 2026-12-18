@@ -244,7 +244,11 @@ impl Database {
                 Ok(())
             };
             for raw in create {
-                insert(&validate_tag_name(raw)?)?;
+                let name = validate_tag_name(raw)?;
+                // Registered here, not left to the trigger: it skips rows
+                // added by the auto-author marker.
+                self.create_tag(&name, added_by)?;
+                insert(&name)?;
             }
             for raw in apply {
                 let name = crate::engine::tag::normalize_tag(raw);
@@ -404,6 +408,18 @@ mod tests {
         assert!(db.tag_exists("old").unwrap(), "removing keeps the tag");
         // Typed names are still checked strictly.
         assert!(db.edit_collection_tags(&c, &s(&["bad name"]), &[], &[], None).is_err());
+
+        // A created tag is registered whoever adds it.
+        db.edit_collection_tags(
+            &c,
+            &s(&["auto"]),
+            &[],
+            &[],
+            Some(crate::engine::tag::AUTO_TAG_AUTHOR),
+        )
+        .unwrap();
+        assert!(db.tag_exists("auto").unwrap());
+        db.edit_collection_tags(&c, &[], &[], &s(&["auto"]), None).unwrap();
 
         // Inside a caller's transaction, a failed edit still undoes itself.
         db.conn().execute_batch("BEGIN").unwrap();
