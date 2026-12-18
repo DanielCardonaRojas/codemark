@@ -699,6 +699,11 @@ impl BrowserLayout {
                 self.on_transfer_planned(planned);
                 Some(true)
             }
+            Event::EmbeddingsRefreshed => {
+                // Re-run any preserved search (a no-op without one).
+                self.reconcile_preserved_search_rows();
+                Some(true)
+            }
             Event::SyncComplete(msg, success) => {
                 self.pending_notification =
                     Some(HealNotification { message: msg.clone(), success: *success });

@@ -357,7 +357,7 @@ impl BrowserLayout {
             }
         }
         tracing::debug!(target: "codemark::ui", %old, %new, renamed, failed = errors.len(), "tag renamed");
-        StaleEmbeddings::refresh_in_background(stale);
+        StaleEmbeddings::refresh_in_background(stale, &self.event_handler);
 
         self.refresh_after_tag_edit();
         // Move the checkmark only if some repo actually renamed the tag; if
@@ -406,7 +406,7 @@ impl BrowserLayout {
             }
         }
         tracing::debug!(target: "codemark::ui", tag = %name, repos = repo_roots.len(), failed = errors.len(), "tag deleted");
-        StaleEmbeddings::refresh_in_background(stale);
+        StaleEmbeddings::refresh_in_background(stale, &self.event_handler);
         // A checked filter on the tag disappears with its row in the refresh.
         self.refresh_after_tag_edit();
         if errors.is_empty() {
@@ -491,12 +491,17 @@ impl StaleEmbeddings {
 
     /// Re-embed off the UI thread (it loads the model). Each repo's own
     /// config decides whether semantic search is on and which model to use.
-    /// Refreshes run one at a time (see the lock below).
+    /// Refreshes run one at a time (see the lock below). When done, sends
+    /// [`Event::EmbeddingsRefreshed`] so an active search re-runs against the
+    /// new vectors; the search right after the edit may have read the old ones.
+    ///
+    /// [`Event::EmbeddingsRefreshed`]: crate::event::Event::EmbeddingsRefreshed
     #[cfg(feature = "semantic")]
-    fn refresh_in_background(jobs: Vec<Self>) {
+    fn refresh_in_background(jobs: Vec<Self>, events: &crate::event::EventHandler) {
         if jobs.is_empty() {
             return;
         }
+        let events = events.clone();
         tokio::task::spawn_blocking(move || {
             // One refresh at a time. Each reads the rows when it runs, not when
             // it was queued, so whichever finishes last saved the latest tags
@@ -514,11 +519,12 @@ impl StaleEmbeddings {
                     );
                 }
             }
+            let _ = events.send(crate::event::Event::EmbeddingsRefreshed);
         });
     }
 
     #[cfg(not(feature = "semantic"))]
-    fn refresh_in_background(_jobs: Vec<Self>) {}
+    fn refresh_in_background(_jobs: Vec<Self>, _events: &crate::event::EventHandler) {}
 
     #[cfg(feature = "semantic")]
     fn refresh(&self, handle: &tokio::runtime::Handle) -> codemark_core::error::Result<()> {
@@ -917,6 +923,16 @@ mod tests {
         assert!(!checked.contains(&"auth".to_string()), "the target isn't checked: {checked:?}");
         let n = layout.pending_notification.take().expect("notification");
         assert!(!n.success);
+    }
+
+    #[test]
+    fn finished_embedding_refreshes_are_handled() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _rt = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut layout, _, _) = layout(dir.path(), false);
+        // With no active search there's nothing to re-run.
+        assert!(layout.handle_event(&Event::EmbeddingsRefreshed));
     }
 
     #[test]
