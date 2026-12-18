@@ -58,10 +58,120 @@ pub fn extract_breadcrumbs(
     breadcrumbs
 }
 
+/// The lines a container spans, for pinning its header while scrolling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContainerScope {
+    /// First line (0-based): the header that gets pinned.
+    pub start_line: usize,
+    /// Last line (0-based, inclusive).
+    pub end_line: usize,
+}
+
+/// Every multi-line container in `tree`, in document order (outer before
+/// inner), for sticky headers.
+///
+/// Containers are the profile's [`containers`](crate::parser::profile::Profile::containers),
+/// the same whitelist as [`extract_breadcrumbs`]. A single-line container is
+/// left out: its header is never off screen while its body is on it. As in
+/// the breadcrumb walker, containers starting on the same line keep only the
+/// outermost (Go's `type_declaration` around `type_spec`).
+pub fn container_scopes(tree: &tree_sitter::Tree, language: &Language) -> Vec<ContainerScope> {
+    let profile = language.profile();
+    let whitelist = profile.containers.resolve_kinds(&profile.node_labels);
+    let mut scopes: Vec<ContainerScope> = Vec::new();
+    if whitelist.is_empty() {
+        return scopes;
+    }
+
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        if whitelist.iter().any(|k| k == node.kind()) {
+            let start = node.start_position();
+            let end = node.end_position();
+            // A node that ends at column 0 stops at the end of the previous
+            // line; its last line is not the one the position names.
+            let end_line =
+                if end.column == 0 && end.row > start.row { end.row - 1 } else { end.row };
+            // Pre-order visits nodes in start order, so a scope on the same
+            // line can only be the last one pushed.
+            let same_start = scopes.last().is_some_and(|s| s.start_line == start.row);
+            if end_line > start.row && !same_start {
+                scopes.push(ContainerScope { start_line: start.row, end_line });
+            }
+        }
+        // Pre-order walk: down, else across, else up and across.
+        if cursor.goto_first_child() || cursor.goto_next_sibling() {
+            continue;
+        }
+        loop {
+            if !cursor.goto_parent() {
+                return scopes;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::parser::languages::Parser;
+
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn container_scopes_nest_in_document_order() {
+        let source = "mod auth {\n    impl User {\n        fn validate(&self) {\n            run();\n        }\n\n        fn one() {}\n    }\n}\n";
+        let lang = crate::testing::grammar("rust");
+        let mut parser = Parser::new(lang.clone()).unwrap();
+        let tree = parser.parse(source.as_bytes()).unwrap();
+
+        let scopes = container_scopes(&tree, &lang);
+        // `fn one() {}` fits on one line, so it never needs pinning.
+        assert_eq!(
+            scopes,
+            vec![
+                ContainerScope { start_line: 0, end_line: 8 },
+                ContainerScope { start_line: 1, end_line: 7 },
+                ContainerScope { start_line: 2, end_line: 4 },
+            ]
+        );
+    }
+
+    /// Go's `type_declaration` and `type_spec` start on the same line; only
+    /// one header is pinned for them.
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn container_scopes_collapse_same_line_wrappers() {
+        let source = "package main\n\ntype S struct {\n\tName string\n}\n";
+        let lang = crate::testing::grammar("go");
+        let mut parser = Parser::new(lang.clone()).unwrap();
+        let tree = parser.parse(source.as_bytes()).unwrap();
+
+        let scopes = container_scopes(&tree, &lang);
+        assert_eq!(scopes, vec![ContainerScope { start_line: 2, end_line: 4 }]);
+    }
+
+    /// Python bodies end on their last statement, not on a closing brace.
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn container_scopes_end_on_the_last_body_line() {
+        let source = "class C:\n    def f(self):\n        return 1\n\nx = 1\n";
+        let lang = crate::testing::grammar("python");
+        let mut parser = Parser::new(lang.clone()).unwrap();
+        let tree = parser.parse(source.as_bytes()).unwrap();
+
+        let scopes = container_scopes(&tree, &lang);
+        assert_eq!(
+            scopes,
+            vec![
+                ContainerScope { start_line: 0, end_line: 2 },
+                ContainerScope { start_line: 1, end_line: 2 },
+            ]
+        );
+    }
 
     #[test]
     #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]

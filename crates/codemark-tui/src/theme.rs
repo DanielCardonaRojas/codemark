@@ -403,6 +403,22 @@ impl Palette {
         }
     }
 
+    /// Background for a band pinned over the code, such as the preview's
+    /// sticky headers: the theme's background darkened toward black, so it
+    /// reads as sunken beneath the code on dark and light themes alike. ANSI
+    /// palettes, which have no RGB to blend, keep the terminal's own
+    /// background (`Color::Reset`).
+    pub fn sunken(&self) -> Color {
+        const DARKEN: f32 = 0.3;
+        match self.inverse {
+            Color::Rgb(r, g, b) => {
+                let darken = |x: u8| (x as f32 * (1.0 - DARKEN)).round() as u8;
+                Color::Rgb(darken(r), darken(g), darken(b))
+            }
+            _ => Color::Reset,
+        }
+    }
+
     /// Derive the full chrome palette from a syntect theme.
     ///
     /// Structural roles come from the global settings (`emphasis` from the
@@ -810,6 +826,21 @@ mod tests {
         assert_ne!(palette.linked(), palette.accent);
         // ANSI palettes can't blend and fall back to gray.
         assert_eq!(Palette::default().linked(), Color::Gray);
+    }
+
+    #[test]
+    fn sunken_darkens_the_background() {
+        let registry = registry_with_no_user_dir();
+        for theme in ["Everforest Dark", "InspiredGitHub"] {
+            let (_, palette) = registry.resolve_full(theme);
+            let (Color::Rgb(sr, sg, sb), Color::Rgb(br, bg, bb)) =
+                (palette.sunken(), palette.inverse)
+            else {
+                panic!("RGB theme should give an RGB sunken color");
+            };
+            assert!(sr <= br && sg <= bg && sb <= bb && (sr, sg, sb) != (br, bg, bb), "{theme}");
+        }
+        assert_eq!(Palette::default().sunken(), Color::Reset);
     }
 
     #[test]

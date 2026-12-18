@@ -36,6 +36,11 @@ use crate::parser::profile::Profile;
 static GLOBAL_REGISTRY: LazyLock<RwLock<LanguageRegistry>> =
     LazyLock::new(|| RwLock::new(LanguageRegistry::discover()));
 
+/// Bumped each time [`LanguageRegistry::refresh`] finds the grammars changed,
+/// so caches derived from a parse (e.g. the TUI's sticky-header scopes) can
+/// key on it and miss once a grammar is installed, removed or reinstalled.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Size and modification time of a file, or `None` if it couldn't be read.
 type FileStamp = Option<(u64, Option<std::time::SystemTime>)>;
 
@@ -281,7 +286,17 @@ impl LanguageRegistry {
         let changed = !fresh.same_grammars(&current);
         tracing::debug!(target: "codemark::registry", changed, "re-scanned grammar cache");
         *current = fresh;
+        if changed {
+            GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         changed
+    }
+
+    /// How many times [`refresh`](Self::refresh) has changed the set of
+    /// grammars in this process. Results computed with an older value may
+    /// come from a grammar that is no longer the one answering.
+    pub fn generation() -> u64 {
+        GENERATION.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether `self` and `other` register the same grammars, loaded from the
