@@ -438,7 +438,7 @@ impl BrowserLayout {
 
 /// The end of `text` that fits in `width` columns, so the cursor and the
 /// latest typing stay visible once a long name fills the input.
-fn visible_tail(text: &str, width: usize) -> String {
+pub(super) fn visible_tail(text: &str, width: usize) -> String {
     use unicode_width::UnicodeWidthChar;
     let mut used = 0;
     let mut start = text.len();

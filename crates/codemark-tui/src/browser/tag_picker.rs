@@ -392,7 +392,11 @@ fn render_picker(picker: &TagPicker, area: Rect, buf: &mut Buffer) {
 
     let input = Line::from(vec![
         Span::styled("> ", Style::default().fg(palette.accent).bold()),
-        Span::raw(picker.filter().to_string()),
+        // Keep the end (where typing happens) and the cursor in view.
+        Span::raw(super::tag_manager::visible_tail(
+            picker.filter(),
+            inner.width.saturating_sub(3) as usize,
+        )),
         Span::styled("█", Style::default().fg(palette.accent)),
     ]);
     buf.set_line(inner.x, inner.y, &input, inner.width);
@@ -527,6 +531,21 @@ mod tests {
         );
         assert_eq!(p.handle_key(&key(KeyCode::Enter)), TagPickerOutcome::Save);
         assert_eq!(p.handle_key(&key(KeyCode::Esc)), TagPickerOutcome::Cancel);
+    }
+
+    #[test]
+    fn a_long_filter_keeps_its_end_and_the_cursor_visible() {
+        let mut p = picker();
+        let name = format!("{}-end", "x".repeat(80));
+        type_str(&mut p, &name);
+        let area = Rect::new(0, 0, 100, 20);
+        let mut buf = Buffer::empty(area);
+        render_picker(&p, area, &mut buf);
+        let line: String = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .find(|l| l.contains("> "))
+            .unwrap();
+        assert!(line.contains("-end█"), "{line}");
     }
 
     #[test]
