@@ -52,8 +52,9 @@ pub(crate) fn remove_tag_rows_on(conn: &Connection, name: &str) -> Result<usize>
     Ok(removed)
 }
 
-/// Run `body` in a transaction, or inside the caller's if one is already open
-/// (SQLite can't nest `BEGIN`), mirroring `insert_bookmark`.
+/// Run `body` in a transaction. Inside a caller's transaction (SQLite can't
+/// nest `BEGIN`) it runs in a savepoint instead, so a failure still undoes
+/// all of `body`'s writes, and only those.
 pub(crate) fn in_txn<T>(conn: &Connection, body: impl FnOnce() -> Result<T>) -> Result<T> {
     in_txn_with(conn, "BEGIN", body)
 }
@@ -67,17 +68,23 @@ pub(crate) fn in_write_txn<T>(conn: &Connection, body: impl FnOnce() -> Result<T
 }
 
 fn in_txn_with<T>(conn: &Connection, begin: &str, body: impl FnOnce() -> Result<T>) -> Result<T> {
-    let owns_txn = conn.is_autocommit();
-    if owns_txn {
-        conn.execute_batch(begin)?;
-    }
-    let result = body();
-    if owns_txn {
+    if !conn.is_autocommit() {
+        conn.execute_batch("SAVEPOINT tag_edit")?;
+        let result = body();
         match &result {
-            Ok(_) => conn.execute_batch("COMMIT")?,
+            Ok(_) => conn.execute_batch("RELEASE tag_edit")?,
             Err(_) => {
-                let _ = conn.execute_batch("ROLLBACK");
+                let _ = conn.execute_batch("ROLLBACK TO tag_edit; RELEASE tag_edit");
             }
+        }
+        return result;
+    }
+    conn.execute_batch(begin)?;
+    let result = body();
+    match &result {
+        Ok(_) => conn.execute_batch("COMMIT")?,
+        Err(_) => {
+            let _ = conn.execute_batch("ROLLBACK");
         }
     }
     result
@@ -397,6 +404,13 @@ mod tests {
         assert!(db.tag_exists("old").unwrap(), "removing keeps the tag");
         // Typed names are still checked strictly.
         assert!(db.edit_collection_tags(&c, &s(&["bad name"]), &[], &[], None).is_err());
+
+        // Inside a caller's transaction, a failed edit still undoes itself.
+        db.conn().execute_batch("BEGIN").unwrap();
+        assert!(db.edit_collection_tags(&c, &s(&["inner"]), &s(&["gone"]), &[], None).is_err());
+        db.conn().execute_batch("COMMIT").unwrap();
+        assert_eq!(on(&db), ["needs review", "new"]);
+        assert!(!db.tag_exists("inner").unwrap());
     }
 
     #[test]
