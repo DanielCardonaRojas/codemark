@@ -206,15 +206,15 @@ impl BrowserLayout {
                     message.push_str("\nNothing uses it.");
                 } else {
                     message.push_str(&format!(
-                        "\nUsed by {}, {}",
+                        "\nUsed by {}, {}.\nIt will be removed from all of them.",
                         plural(collections, "collection", "collections"),
                         plural(bookmarks, "bookmark", "bookmarks"),
                     ));
-                    if self.workspace.is_multi() {
-                        let repos: Vec<_> = roots.iter().map(|r| repo_label(r)).collect();
-                        message.push_str(&format!(" in {}", repos.join(", ")));
-                    }
-                    message.push_str(".\nIt will be removed from all of them.");
+                }
+                // Deleting reaches every listed repo, used or not.
+                if self.workspace.is_multi() {
+                    let repos: Vec<_> = roots.iter().map(|r| repo_label(r)).collect();
+                    message.push_str(&format!("\nDeletes it in {}.", repos.join(", ")));
                 }
                 self.request_confirmation(ConfirmDialog::new(
                     "Delete Tag",
@@ -281,9 +281,16 @@ impl BrowserLayout {
 
     /// Rebuild the panels after a tag edit, keeping an active search's
     /// results (reconciled against the edit) instead of the full lists.
-    fn refresh_after_tag_edit(&mut self) {
+    pub(super) fn refresh_after_tag_edit(&mut self) {
+        // A preview resolved before the edit would land afterwards showing the
+        // old tags; drop it, and load the selection again if it was loading.
+        let was_loading = self.inflight_preview.is_some() || self.pending_preview.is_some();
+        self.cancel_inflight_preview();
         self.refresh_all_panels_preserving_search();
         self.reconcile_preserved_search_rows();
+        if was_loading {
+            self.update_content_live_preview();
+        }
     }
 
     /// Route a key to the open tag input. Always returns `true` (modal).
@@ -554,8 +561,12 @@ impl StaleEmbeddings {
             .collect();
         let bookmarks: Vec<_> =
             self.bookmarks.iter().filter_map(|id| db.get_bookmark(id).ok().flatten()).collect();
-        handle.block_on(repo.store_collection_embeddings(db.conn_mut(), &collections))?;
-        handle.block_on(repo.store_embeddings(db.conn_mut(), &bookmarks))?;
+        // Each kind is refreshed even if the other fails.
+        let collections_result =
+            handle.block_on(repo.store_collection_embeddings(db.conn_mut(), &collections));
+        let bookmarks_result = handle.block_on(repo.store_embeddings(db.conn_mut(), &bookmarks));
+        collections_result?;
+        bookmarks_result?;
         tracing::debug!(
             target: "codemark::embeddings",
             collections = collections.len(),
@@ -821,7 +832,8 @@ mod tests {
         let dialog = layout.dialog.as_ref().expect("confirmation");
         assert_eq!(dialog.title, "Delete Tag");
         assert!(
-            dialog.message.contains("Used by 1 collection, 0 bookmarks in a, b"),
+            dialog.message.contains("Used by 1 collection, 0 bookmarks.")
+                && dialog.message.contains("Deletes it in a, b."),
             "{}",
             dialog.message
         );
@@ -923,6 +935,64 @@ mod tests {
         assert!(!checked.contains(&"auth".to_string()), "the target isn't checked: {checked:?}");
         let n = layout.pending_notification.take().expect("notification");
         assert!(!n.success);
+    }
+
+    #[test]
+    fn deleting_an_unused_tag_still_names_the_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut layout, a, b) = layout(dir.path(), true);
+        open(&a).create_tag("idle", None).unwrap();
+        open(&b).create_tag("idle", None).unwrap();
+        select_tag(&mut layout, "idle");
+
+        layout.handle_event(&Event::Key(key(KeyCode::Char('d'))));
+        let message = &layout.dialog.as_ref().expect("confirmation").message;
+        assert!(message.contains("Nothing uses it."), "{message}");
+        assert!(message.contains("Deletes it in a, b."), "{message}");
+    }
+
+    #[test]
+    fn a_tag_edit_drops_a_preview_resolved_before_it() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _rt = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut layout, _, _) = layout(dir.path(), false);
+        layout.inflight_preview = Some((None, 0));
+        let before = layout.active_preview_request;
+
+        layout.refresh_after_tag_edit();
+        assert_ne!(layout.active_preview_request, before, "the old result is stale");
+        assert!(layout.inflight_preview.is_none());
+    }
+
+    #[test]
+    fn esc_in_search_drops_reconcile_re_runs_too() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _rt = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut layout, _, _) = layout(dir.path(), false);
+        layout.reconcile_search_requests.insert(super::super::RECONCILE_REQUEST_BASE | 1, 0);
+        layout.search_contexts[0] = Some(("q".into(), super::super::SearchMode::Semantic));
+        layout.pending_user_search =
+            Some((layout.active_search_request, super::super::ContentTab::Bookmarks));
+        layout.set_focus(FocusArea::Search);
+
+        layout.handle_event(&Event::Key(key(KeyCode::Esc)));
+        assert!(layout.reconcile_search_requests.is_empty());
+        assert_eq!(layout.search_contexts, [None, None]);
+        assert!(layout.pending_user_search.is_none());
+    }
+
+    #[test]
+    fn a_search_result_settles_the_pending_search() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _rt = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut layout, _, _) = layout(dir.path(), false);
+        let id = layout.active_search_request;
+        layout.pending_user_search = Some((id, super::super::ContentTab::Bookmarks));
+        layout.handle_event(&Event::SearchError { request_id: id, msg: "x".into() });
+        assert!(layout.pending_user_search.is_none());
     }
 
     #[test]

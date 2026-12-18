@@ -99,14 +99,16 @@ impl Database {
     pub fn rename_tag(&self, old: &str, new: &str) -> Result<String> {
         let old = crate::engine::tag::normalize_tag(old);
         let new = validate_tag_name(new)?;
-        if !self.tag_exists(&old)? {
-            return Err(Error::Input(format!("tag '{old}' not found")));
-        }
-        if old == new {
-            return Ok(new);
-        }
         let conn = self.conn();
         in_txn(conn, || {
+            // Checked inside the transaction so another connection deleting
+            // the tag can't turn this into a no-op that still reports success.
+            if !self.tag_exists(&old)? {
+                return Err(Error::Input(format!("tag '{old}' not found")));
+            }
+            if old == new {
+                return Ok(());
+            }
             // Register the target first (keeping the old tag's creation
             // metadata) so the retag triggers find it already present.
             conn.execute(

@@ -284,6 +284,11 @@ pub struct BrowserLayout {
     /// search. A map (not a single id) so a refocus can reconcile the Bookmarks
     /// and Collections panels concurrently without one superseding the other.
     reconcile_search_requests: std::collections::HashMap<u64, usize>,
+    /// The semantic user search still waiting for results: its request id and
+    /// the tab it searches. A reconcile restarts it instead of letting its
+    /// result (read from vectors that may since have been rebuilt) land after
+    /// the fresh one.
+    pending_user_search: Option<(u64, ContentTab)>,
     /// A debounced, not-yet-spawned preview request:
     /// (bookmark_id, label, repo_root, due tick). `repo_root` is the selected
     /// row's owning repo tag (None → focused repo) so the resolve reads from the
@@ -473,6 +478,7 @@ impl BrowserLayout {
             reconcile_request_seq: RECONCILE_REQUEST_BASE,
             search_contexts: [None, None],
             reconcile_search_requests: std::collections::HashMap::new(),
+            pending_user_search: None,
             pending_preview: None,
             inflight_preview: None,
             step_preview_dirty: false,
@@ -1009,9 +1015,7 @@ impl BrowserLayout {
             // "clear search", but without moving focus, so the user can start a
             // new query immediately. Drop any in-flight search, clear the
             // recorded search contexts, and rebuild the panels from the DB.
-            self.reconcile_search_requests.clear();
-            self.active_search_request = self.active_search_request.wrapping_add(1);
-            self.search_contexts = [None, None];
+            self.clear_search_requests();
             self.refresh_all_panels();
             return;
         }
@@ -1023,18 +1027,63 @@ impl BrowserLayout {
         let request_id = self.active_search_request;
 
         let mode = self.left_pane.search.mode();
+        let tab = match self.active_content_tab() {
+            Some(ContentTab::Collections) => ContentTab::Collections,
+            _ => ContentTab::Bookmarks,
+        };
+        self.pending_user_search = (mode == SearchMode::Semantic).then_some((request_id, tab));
 
         // The active Content panel tab decides what the query searches: the
         // Collections tab searches collections (name/description/tags), every
         // other tab searches bookmarks. Record the query+mode against the target
         // panel so a later refocus reconcile can re-run this exact search.
-        if let Some(ContentTab::Collections) = self.active_content_tab() {
+        if tab == ContentTab::Collections {
             self.search_contexts[Self::SEARCH_CTX_COLLECTIONS] = Some((query.clone(), mode));
             self.execute_collection_search(request_id, mode, query);
             return;
         }
         self.search_contexts[Self::SEARCH_CTX_BOOKMARKS] = Some((query.clone(), mode));
         self.execute_bookmark_search(request_id, mode, query);
+    }
+
+    /// Drop every in-flight search (user and reconcile) and the recorded
+    /// search contexts, so no late result can narrow the cleared lists.
+    pub(super) fn clear_search_requests(&mut self) {
+        self.reconcile_search_requests.clear();
+        self.pending_user_search = None;
+        self.active_search_request = self.active_search_request.wrapping_add(1);
+        self.search_contexts = [None, None];
+    }
+
+    /// The tab of the semantic user search still waiting for results, if it
+    /// is the current request.
+    fn pending_user_search_tab(&self) -> Option<ContentTab> {
+        self.pending_user_search
+            .filter(|(id, _)| *id == self.active_search_request)
+            .map(|(_, tab)| tab)
+    }
+
+    /// Forget the pending user search once `request_id`'s result or error
+    /// has arrived.
+    pub(super) fn settle_user_search(&mut self, request_id: u64) {
+        if self.pending_user_search.is_some_and(|(id, _)| id == request_id) {
+            self.pending_user_search = None;
+        }
+    }
+
+    /// Run the pending user search on `tab` again under a new request id, so
+    /// its earlier result is dropped and the new one reads current vectors.
+    fn restart_user_search(&mut self, tab: ContentTab, query: String) {
+        self.active_search_request = self.active_search_request.wrapping_add(1);
+        let request_id = self.active_search_request;
+        self.pending_user_search = Some((request_id, tab));
+        tracing::debug!(target: "codemark::ui", request_id, "restarting a pending search");
+        match tab {
+            ContentTab::Collections => {
+                self.execute_collection_search(request_id, SearchMode::Semantic, query)
+            }
+            _ => self.execute_bookmark_search(request_id, SearchMode::Semantic, query),
+        }
     }
 
     /// The focus repo's `(display_name, root)` tag, matching what a merged row
@@ -1978,6 +2027,18 @@ impl BrowserLayout {
             // Panels are addressed by display position; `search_contexts` by the
             // tab's stable index. The two differ under a custom `content_tab_order`.
             let idx = self.tab_position(tab);
+            // A semantic user search still running on this tab may have read
+            // the old vectors (and, with results shown, would overwrite the
+            // reconciled ones): run it again instead of reconciling.
+            if self.pending_user_search_tab() == Some(tab) {
+                if let Some((query, SearchMode::Semantic)) =
+                    self.search_contexts[tab.index()].clone()
+                {
+                    self.reconcile_search_requests.retain(|_, target| *target != idx);
+                    self.restart_user_search(tab, query);
+                }
+                continue;
+            }
             let search_active = self
                 .left_pane
                 .content_panel

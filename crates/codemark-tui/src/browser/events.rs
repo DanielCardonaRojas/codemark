@@ -639,6 +639,7 @@ impl BrowserLayout {
     fn handle_app_event(&mut self, event: &Event) -> Option<bool> {
         match event {
             Event::SearchResults { request_id, hits } => {
+                self.settle_user_search(*request_id);
                 // Apply the latest user search, or any in-flight reconcile re-run
                 // (which may not be the newest request when two panels reconcile
                 // at once).
@@ -650,6 +651,7 @@ impl BrowserLayout {
                 Some(true)
             }
             Event::CollectionSearchResults { request_id, hits } => {
+                self.settle_user_search(*request_id);
                 if *request_id == self.active_search_request
                     || self.is_reconcile_request(*request_id)
                 {
@@ -658,6 +660,7 @@ impl BrowserLayout {
                 Some(true)
             }
             Event::SearchError { request_id, msg } => {
+                self.settle_user_search(*request_id);
                 if let Some(idx) = self.take_reconcile_target(*request_id) {
                     // A background semantic reconcile failed. Refresh the panel from
                     // current DB records so deleted/renamed rows still reconcile, but
@@ -1687,8 +1690,9 @@ impl BrowserLayout {
             ratatui::crossterm::event::KeyCode::Esc => {
                 if self.focus == FocusArea::Search {
                     self.left_pane.search.clear();
-                    // Invalidate any in-flight search so it doesn't overwrite the refreshed panels
-                    self.active_search_request = self.active_search_request.wrapping_add(1);
+                    // Invalidate every in-flight search, reconcile re-runs
+                    // included, so none overwrites the refreshed panels.
+                    self.clear_search_requests();
                     self.refresh_all_panels();
                     self.set_focus(FocusArea::ContentPanel);
                     return Some(true);
