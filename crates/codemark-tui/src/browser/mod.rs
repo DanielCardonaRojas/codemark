@@ -2027,23 +2027,31 @@ impl BrowserLayout {
             // Panels are addressed by display position; `search_contexts` by the
             // tab's stable index. The two differ under a custom `content_tab_order`.
             let idx = self.tab_position(tab);
-            // A semantic user search still running on this tab may have read
-            // the old vectors (and, with results shown, would overwrite the
-            // reconciled ones): run it again instead of reconciling.
-            if self.pending_user_search_tab() == Some(tab) {
-                if let Some((query, SearchMode::Semantic)) =
-                    self.search_contexts[tab.index()].clone()
-                {
-                    self.reconcile_search_requests.retain(|_, target| *target != idx);
-                    self.restart_user_search(tab, query);
-                }
-                continue;
-            }
             let search_active = self
                 .left_pane
                 .content_panel
                 .get_list_panel_mut(idx)
                 .is_some_and(|p| p.is_search_active());
+            // A semantic user search still running on this tab may have read
+            // the old vectors.
+            if self.pending_user_search_tab() == Some(tab) {
+                if search_active {
+                    // Results are already shown: drop the old request so it
+                    // can't overwrite them, and reconcile in place below (a
+                    // user result would be discarded on an inactive tab).
+                    self.active_search_request = self.active_search_request.wrapping_add(1);
+                    self.pending_user_search = None;
+                } else {
+                    // A first search: run it again as one.
+                    if let Some((query, SearchMode::Semantic)) =
+                        self.search_contexts[tab.index()].clone()
+                    {
+                        self.reconcile_search_requests.retain(|_, target| *target != idx);
+                        self.restart_user_search(tab, query);
+                    }
+                    continue;
+                }
+            }
             if !search_active {
                 continue;
             }
