@@ -285,12 +285,24 @@ impl BrowserLayout {
         // A preview resolved before the edit would land afterwards showing the
         // old tags; drop it, and load the selection again if it was loading.
         let was_loading = self.inflight_preview.is_some() || self.pending_preview.is_some();
+        let before = self.selected_content_row();
         self.cancel_inflight_preview();
         self.refresh_all_panels_preserving_search();
         self.reconcile_preserved_search_rows();
-        if was_loading {
+        // A checked tag filter can drop the selected row; the list then
+        // selects another (at the same index), or none. Follow it.
+        let after = self.selected_content_row();
+        if self.focus == FocusArea::ContentPanel && before.is_some() && after.is_none() {
+            self.right_pane.clear_preview_state(self.workspace.focus_db());
+        } else if was_loading || after != before {
             self.update_content_live_preview();
         }
+    }
+
+    /// The (id, repo) of the selected row in the active content tab.
+    fn selected_content_row(&self) -> Option<(Option<String>, Option<String>)> {
+        let row = self.left_pane.content_panel.active_panel()?.selected()?;
+        Some((row.user_data.clone(), row.repo_root().map(str::to_string)))
     }
 
     /// Route a key to the open tag input. Always returns `true` (modal).
@@ -438,7 +450,7 @@ impl BrowserLayout {
 
 /// The end of `text` that fits in `width` columns, so the cursor and the
 /// latest typing stay visible once a long name fills the input.
-fn visible_tail(text: &str, width: usize) -> String {
+pub(super) fn visible_tail(text: &str, width: usize) -> String {
     use unicode_width::UnicodeWidthChar;
     let mut used = 0;
     let mut start = text.len();
@@ -459,7 +471,7 @@ fn visible_tail(text: &str, width: usize) -> String {
 /// skipped: there is nothing stale, and refreshing them would load the model
 /// for nothing.
 #[cfg_attr(not(feature = "semantic"), allow(dead_code))]
-struct StaleEmbeddings {
+pub(super) struct StaleEmbeddings {
     db_path: PathBuf,
     collections: Vec<String>,
     bookmarks: Vec<String>,
@@ -496,6 +508,27 @@ impl StaleEmbeddings {
         None
     }
 
+    /// One collection whose tags changed, if it has an embedding.
+    #[cfg(feature = "semantic")]
+    pub(super) fn for_collection(db: &Database, id: &str) -> Option<Self> {
+        codemark_core::embeddings::VecStore::ensure_extension_loaded();
+        db.conn()
+            .query_row("SELECT 1 FROM collection_embeddings WHERE collection_id = ?1", [id], |_| {
+                Ok(())
+            })
+            .ok()?;
+        Some(Self {
+            db_path: db.path().to_path_buf(),
+            collections: vec![id.to_string()],
+            bookmarks: Vec::new(),
+        })
+    }
+
+    #[cfg(not(feature = "semantic"))]
+    pub(super) fn for_collection(_db: &Database, _id: &str) -> Option<Self> {
+        None
+    }
+
     /// Re-embed off the UI thread (it loads the model). Each repo's own
     /// config decides whether semantic search is on and which model to use.
     /// Refreshes run one at a time (see the lock below). When done, sends
@@ -504,7 +537,7 @@ impl StaleEmbeddings {
     ///
     /// [`Event::EmbeddingsRefreshed`]: crate::event::Event::EmbeddingsRefreshed
     #[cfg(feature = "semantic")]
-    fn refresh_in_background(jobs: Vec<Self>, events: &crate::event::EventHandler) {
+    pub(super) fn refresh_in_background(jobs: Vec<Self>, events: &crate::event::EventHandler) {
         if jobs.is_empty() {
             return;
         }
@@ -516,6 +549,7 @@ impl StaleEmbeddings {
             static REFRESH: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let _turn = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
             let handle = tokio::runtime::Handle::current();
+            let mut failed = Vec::new();
             for job in jobs {
                 if let Err(e) = job.refresh(&handle) {
                     tracing::warn!(
@@ -524,14 +558,19 @@ impl StaleEmbeddings {
                         error = %e,
                         "refreshing embeddings after a tag edit failed"
                     );
+                    // `<repo>/.codemark/codemark.db` → the repo's name.
+                    let repo = job.db_path.parent().and_then(|d| d.parent());
+                    failed.push(
+                        repo.map(repo_label).unwrap_or_else(|| job.db_path.display().to_string()),
+                    );
                 }
             }
-            let _ = events.send(crate::event::Event::EmbeddingsRefreshed);
+            let _ = events.send(crate::event::Event::EmbeddingsRefreshed { failed });
         });
     }
 
     #[cfg(not(feature = "semantic"))]
-    fn refresh_in_background(_jobs: Vec<Self>, _events: &crate::event::EventHandler) {}
+    pub(super) fn refresh_in_background(_jobs: Vec<Self>, _events: &crate::event::EventHandler) {}
 
     #[cfg(feature = "semantic")]
     fn refresh(&self, handle: &tokio::runtime::Handle) -> codemark_core::error::Result<()> {
@@ -1002,7 +1041,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut layout, _, _) = layout(dir.path(), false);
         // With no active search there's nothing to re-run.
-        assert!(layout.handle_event(&Event::EmbeddingsRefreshed));
+        assert!(layout.handle_event(&Event::EmbeddingsRefreshed { failed: vec![] }));
+        assert!(layout.pending_notification.is_none());
+        // A failed refresh is reported, not passed off as a rebuilt index.
+        layout.handle_event(&Event::EmbeddingsRefreshed { failed: vec!["b".into()] });
+        let n = layout.pending_notification.take().expect("notification");
+        assert!(!n.success);
+        assert!(n.message.contains("b"), "{}", n.message);
     }
 
     #[test]

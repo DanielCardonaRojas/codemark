@@ -18,6 +18,7 @@ mod search;
 mod tabbed_panel;
 pub(crate) mod tabs;
 mod tag_manager;
+mod tag_picker;
 mod text_area;
 mod transfer;
 mod types;
@@ -30,6 +31,7 @@ pub use search::{SearchBar, SearchMode};
 pub use tabbed_panel::{TabbedPanel, bookmark_to_panel_item};
 pub use tabs::{ContentTab, ContentTabOrder, ContextTab, FiltersTab, Tab, TabSelection};
 pub use tag_manager::{TagInput, TagInputKind};
+pub use tag_picker::TagPicker;
 pub use transfer::{BranchPicker, TransferKind, TransferPlanned};
 pub use types::{
     ConfirmDialog, DetailsPaneSize, DialogAction, DialogButton, ExternalCommand, FocusArea,
@@ -320,6 +322,8 @@ pub struct BrowserLayout {
     /// Name input for creating or renaming a tag on the Tags tab (`n` / `R`).
     /// Modal like `dialog`.
     tag_input: Option<TagInput>,
+    /// Tag checklist for the selected collection (`t`). Modal like `dialog`.
+    tag_picker: Option<TagPicker>,
     /// Comment being written from the code preview (`c` / `r`). Modal like
     /// `dialog`.
     comment_draft: Option<comment_draft::CommentDraft>,
@@ -487,6 +491,7 @@ impl BrowserLayout {
             branch_picker: None,
             agent_picker: None,
             tag_input: None,
+            tag_picker: None,
             comment_draft: None,
             transfer_planning: false,
             queued_dialog: None,
@@ -3735,6 +3740,7 @@ impl BrowserLayout {
         self.render_branch_picker(area, buf);
         self.render_agent_picker(area, buf);
         self.render_tag_input(area, buf);
+        self.render_tag_picker(area, buf);
         self.render_comment_draft(area, buf);
     }
 }

@@ -52,8 +52,9 @@ pub(crate) fn remove_tag_rows_on(conn: &Connection, name: &str) -> Result<usize>
     Ok(removed)
 }
 
-/// Run `body` in a transaction, or inside the caller's if one is already open
-/// (SQLite can't nest `BEGIN`), mirroring `insert_bookmark`.
+/// Run `body` in a transaction. Inside a caller's transaction (SQLite can't
+/// nest `BEGIN`) it runs in a savepoint instead, so a failure still undoes
+/// all of `body`'s writes, and only those.
 pub(crate) fn in_txn<T>(conn: &Connection, body: impl FnOnce() -> Result<T>) -> Result<T> {
     in_txn_with(conn, "BEGIN", body)
 }
@@ -67,17 +68,23 @@ pub(crate) fn in_write_txn<T>(conn: &Connection, body: impl FnOnce() -> Result<T
 }
 
 fn in_txn_with<T>(conn: &Connection, begin: &str, body: impl FnOnce() -> Result<T>) -> Result<T> {
-    let owns_txn = conn.is_autocommit();
-    if owns_txn {
-        conn.execute_batch(begin)?;
-    }
-    let result = body();
-    if owns_txn {
+    if !conn.is_autocommit() {
+        conn.execute_batch("SAVEPOINT tag_edit")?;
+        let result = body();
         match &result {
-            Ok(_) => conn.execute_batch("COMMIT")?,
+            Ok(_) => conn.execute_batch("RELEASE tag_edit")?,
             Err(_) => {
-                let _ = conn.execute_batch("ROLLBACK");
+                let _ = conn.execute_batch("ROLLBACK TO tag_edit; RELEASE tag_edit");
             }
+        }
+        return result;
+    }
+    conn.execute_batch(begin)?;
+    let result = body();
+    match &result {
+        Ok(_) => conn.execute_batch("COMMIT")?,
+        Err(_) => {
+            let _ = conn.execute_batch("ROLLBACK");
         }
     }
     result
@@ -210,6 +217,62 @@ impl Database {
         Ok((name, added))
     }
 
+    /// Apply one edit of a collection's tags in a single transaction, so
+    /// either all of it is saved or none of it is.
+    ///
+    /// `create` are names typed as new tags: validated strictly, and
+    /// registered on apply. `apply` are tags picked from the registry: used
+    /// by their stored name (which may predate today's naming rules), and the
+    /// edit fails if one was renamed or deleted meanwhile rather than quietly
+    /// bringing it back. `remove` leaves the tags registered.
+    pub fn edit_collection_tags(
+        &self,
+        collection_id: &str,
+        create: &[String],
+        apply: &[String],
+        remove: &[String],
+        added_by: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn();
+        in_write_txn(conn, || {
+            let insert = |name: &str| -> Result<()> {
+                conn.execute(
+                    "INSERT OR IGNORE INTO collection_tags (collection_id, tag, added_at, added_by)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![collection_id, name, Utc::now().to_rfc3339(), added_by],
+                )?;
+                Ok(())
+            };
+            for raw in create {
+                let name = validate_tag_name(raw)?;
+                // Registered here, not left to the trigger: it skips rows
+                // added by the auto-author marker.
+                self.create_tag(&name, added_by)?;
+                insert(&name)?;
+            }
+            for raw in apply {
+                let name = crate::engine::tag::normalize_tag(raw);
+                if !self.tag_exists(&name)? {
+                    return Err(Error::Input(format!("tag '{name}' no longer exists")));
+                }
+                insert(&name)?;
+            }
+            for raw in remove {
+                self.delete_collection_tag(collection_id, raw)?;
+            }
+            Ok(())
+        })?;
+        tracing::debug!(
+            target: "codemark::db",
+            collection_id,
+            created = create.len(),
+            applied = apply.len(),
+            removed = remove.len(),
+            "edited collection tags"
+        );
+        Ok(())
+    }
+
     /// Remove a tag from a collection. The tag itself stays registered.
     /// Returns whether the collection had it.
     pub fn unapply_collection_tag(&self, collection_id: &str, raw: &str) -> Result<bool> {
@@ -311,6 +374,59 @@ mod tests {
         assert!(db.unapply_collection_tag(&c, "AUTH").unwrap());
         assert_eq!(names(&db), ["auth"]);
         assert_eq!(usage(&db, "auth"), (0, 0));
+    }
+
+    #[test]
+    fn a_collection_tag_edit_is_all_or_nothing() {
+        let db = db();
+        let c = collection(&db, "c");
+        db.apply_collection_tag(&c, "old", None).unwrap();
+        // Stored by an older write path: not a valid name to type today.
+        db.conn()
+            .execute(
+                "INSERT INTO tags (name, created_at) VALUES ('needs review', '2026-01-01')",
+                [],
+            )
+            .unwrap();
+        let s = |v: &[&str]| v.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        let on = |db: &Database| {
+            let mut t: Vec<_> =
+                db.list_tags_for_collection(&c).unwrap().into_iter().map(|t| t.tag).collect();
+            t.sort();
+            t
+        };
+
+        // A picked tag deleted meanwhile fails the whole edit.
+        let err = db.edit_collection_tags(&c, &s(&["new"]), &s(&["gone"]), &s(&["old"]), None);
+        assert!(err.is_err());
+        assert_eq!(on(&db), ["old"]);
+        assert!(!db.tag_exists("new").unwrap(), "nothing was registered");
+
+        db.edit_collection_tags(&c, &s(&["New"]), &s(&["needs review"]), &s(&["old"]), None)
+            .unwrap();
+        assert_eq!(on(&db), ["needs review", "new"]);
+        assert!(db.tag_exists("old").unwrap(), "removing keeps the tag");
+        // Typed names are still checked strictly.
+        assert!(db.edit_collection_tags(&c, &s(&["bad name"]), &[], &[], None).is_err());
+
+        // A created tag is registered whoever adds it.
+        db.edit_collection_tags(
+            &c,
+            &s(&["auto"]),
+            &[],
+            &[],
+            Some(crate::engine::tag::AUTO_TAG_AUTHOR),
+        )
+        .unwrap();
+        assert!(db.tag_exists("auto").unwrap());
+        db.edit_collection_tags(&c, &[], &[], &s(&["auto"]), None).unwrap();
+
+        // Inside a caller's transaction, a failed edit still undoes itself.
+        db.conn().execute_batch("BEGIN").unwrap();
+        assert!(db.edit_collection_tags(&c, &s(&["inner"]), &s(&["gone"]), &[], None).is_err());
+        db.conn().execute_batch("COMMIT").unwrap();
+        assert_eq!(on(&db), ["needs review", "new"]);
+        assert!(!db.tag_exists("inner").unwrap());
     }
 
     #[test]

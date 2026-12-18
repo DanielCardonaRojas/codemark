@@ -80,6 +80,8 @@ impl BrowserLayout {
                         picker.push_str(text);
                     } else if let Some(input) = self.tag_input.as_mut() {
                         input.push_str(text);
+                    } else if let Some(picker) = self.tag_picker.as_mut() {
+                        picker.push_str(text);
                     } else {
                         self.paste_into_comment_draft(text);
                     }
@@ -702,9 +704,20 @@ impl BrowserLayout {
                 self.on_transfer_planned(planned);
                 Some(true)
             }
-            Event::EmbeddingsRefreshed => {
-                // Re-run any preserved search (a no-op without one).
+            Event::EmbeddingsRefreshed { failed } => {
+                // Re-run any preserved search (a no-op without one); repos
+                // that did refresh have new vectors even if others failed.
                 self.reconcile_preserved_search_rows();
+                if !failed.is_empty() {
+                    self.notify(
+                        false,
+                        format!(
+                            "Tags saved, but the search index wasn't updated in {}; \
+                             run `codemark reindex` there",
+                            failed.join(", ")
+                        ),
+                    );
+                }
                 Some(true)
             }
             Event::SyncComplete(msg, success) => {
@@ -1814,6 +1827,14 @@ impl BrowserLayout {
                     && self.focus == FocusArea::ContentPanel =>
             {
                 return self.open_branch_picker(super::TransferKind::Move);
+            }
+            // `t` tags the selected collection.
+            ratatui::crossterm::event::KeyCode::Char('t')
+                if key.modifiers.is_empty()
+                    && self.should_handle_keybindings()
+                    && self.focus == FocusArea::ContentPanel =>
+            {
+                return self.open_tag_picker();
             }
             ratatui::crossterm::event::KeyCode::Char('P')
                 if self.should_handle_keybindings()
