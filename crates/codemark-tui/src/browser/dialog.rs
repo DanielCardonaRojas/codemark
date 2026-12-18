@@ -21,6 +21,7 @@ impl BrowserLayout {
         self.dialog.is_some()
             || self.branch_picker.is_some()
             || self.agent_picker.is_some()
+            || self.tag_input.is_some()
             || self.comment_draft.is_some()
     }
 
@@ -46,6 +47,9 @@ impl BrowserLayout {
         }
         if self.agent_picker.is_some() {
             return self.handle_agent_picker_key(key);
+        }
+        if self.tag_input.is_some() {
+            return self.handle_tag_input_key(key);
         }
         if self.comment_draft.is_some() {
             self.handle_comment_draft_key(key);
@@ -112,6 +116,11 @@ impl BrowserLayout {
                 }
                 let message = result.unwrap_or_else(|e| e);
                 self.pending_notification = Some(HealNotification { message, success });
+                return;
+            }
+            DialogAction::DeleteTag { name, repo_roots, usage } => {
+                // Reports its own outcome and refreshes the panels.
+                self.delete_confirmed_tag(name, repo_roots, *usage);
                 return;
             }
             DialogAction::DeleteBookmark { id, repo_root } => {

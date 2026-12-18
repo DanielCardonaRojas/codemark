@@ -78,6 +78,8 @@ impl BrowserLayout {
                 Event::Paste(text) => {
                     if let Some(picker) = self.branch_picker.as_mut() {
                         picker.push_str(text);
+                    } else if let Some(input) = self.tag_input.as_mut() {
+                        input.push_str(text);
                     } else {
                         self.paste_into_comment_draft(text);
                     }
@@ -637,6 +639,7 @@ impl BrowserLayout {
     fn handle_app_event(&mut self, event: &Event) -> Option<bool> {
         match event {
             Event::SearchResults { request_id, hits } => {
+                self.settle_user_search(*request_id);
                 // Apply the latest user search, or any in-flight reconcile re-run
                 // (which may not be the newest request when two panels reconcile
                 // at once).
@@ -648,6 +651,7 @@ impl BrowserLayout {
                 Some(true)
             }
             Event::CollectionSearchResults { request_id, hits } => {
+                self.settle_user_search(*request_id);
                 if *request_id == self.active_search_request
                     || self.is_reconcile_request(*request_id)
                 {
@@ -656,6 +660,7 @@ impl BrowserLayout {
                 Some(true)
             }
             Event::SearchError { request_id, msg } => {
+                self.settle_user_search(*request_id);
                 if let Some(idx) = self.take_reconcile_target(*request_id) {
                     // A background semantic reconcile failed. Refresh the panel from
                     // current DB records so deleted/renamed rows still reconcile, but
@@ -695,6 +700,11 @@ impl BrowserLayout {
             }
             Event::TransferPlanned(planned) => {
                 self.on_transfer_planned(planned);
+                Some(true)
+            }
+            Event::EmbeddingsRefreshed => {
+                // Re-run any preserved search (a no-op without one).
+                self.reconcile_preserved_search_rows();
                 Some(true)
             }
             Event::SyncComplete(msg, success) => {
@@ -1680,8 +1690,9 @@ impl BrowserLayout {
             ratatui::crossterm::event::KeyCode::Esc => {
                 if self.focus == FocusArea::Search {
                     self.left_pane.search.clear();
-                    // Invalidate any in-flight search so it doesn't overwrite the refreshed panels
-                    self.active_search_request = self.active_search_request.wrapping_add(1);
+                    // Invalidate every in-flight search, reconcile re-runs
+                    // included, so none overwrites the refreshed panels.
+                    self.clear_search_requests();
                     self.refresh_all_panels();
                     self.set_focus(FocusArea::ContentPanel);
                     return Some(true);
@@ -1719,6 +1730,30 @@ impl BrowserLayout {
                 if self.should_handle_keybindings() && self.focus == FocusArea::ContentPanel =>
             {
                 return self.handle_delete_key();
+            }
+            // On the Filters panel's Tags tab: `n` creates a tag, `R` renames
+            // the selected one and `d` deletes it.
+            ratatui::crossterm::event::KeyCode::Char('n')
+                if key.modifiers.is_empty()
+                    && self.should_handle_keybindings()
+                    && self.tags_tab_focused() =>
+            {
+                return Some(self.open_tag_create());
+            }
+            ratatui::crossterm::event::KeyCode::Char('R')
+                if self.should_handle_keybindings()
+                    && self.tags_tab_focused()
+                    && self.open_tag_rename() =>
+            {
+                return Some(true);
+            }
+            ratatui::crossterm::event::KeyCode::Char('d')
+                if key.modifiers.is_empty()
+                    && self.should_handle_keybindings()
+                    && self.tags_tab_focused()
+                    && self.confirm_delete_tag() =>
+            {
+                return Some(true);
             }
             // In the code preview, `c` comments on the code under the cursor,
             // `r` replies to the comment the cursor is on and `d` deletes it.

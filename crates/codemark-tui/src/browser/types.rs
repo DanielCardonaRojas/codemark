@@ -109,6 +109,11 @@ pub enum DialogAction {
         mode: codemark_core::engine::transfer::TransferMode,
         db_path: std::path::PathBuf,
     },
+    /// Delete a tag (and every use of it) from the repos that had it when the
+    /// dialog opened. `usage` is the (collections, bookmarks) count the dialog
+    /// showed; if it changed by the time the user confirms, they're asked
+    /// again.
+    DeleteTag { name: String, repo_roots: Vec<std::path::PathBuf>, usage: (usize, usize) },
 }
 
 impl DialogAction {
@@ -120,6 +125,7 @@ impl DialogAction {
             Self::DeleteCollection { .. } => "delete_collection",
             Self::DeleteCommentThread { .. } => "delete_comment_thread",
             Self::ApplyTransfer { .. } => "apply_transfer",
+            Self::DeleteTag { .. } => "delete_tag",
         }
     }
 }

@@ -55,9 +55,21 @@ pub(crate) fn remove_tag_rows_on(conn: &Connection, name: &str) -> Result<usize>
 /// Run `body` in a transaction, or inside the caller's if one is already open
 /// (SQLite can't nest `BEGIN`), mirroring `insert_bookmark`.
 pub(crate) fn in_txn<T>(conn: &Connection, body: impl FnOnce() -> Result<T>) -> Result<T> {
+    in_txn_with(conn, "BEGIN", body)
+}
+
+/// [`in_txn`], but taking the write lock up front. For a body that reads
+/// before it writes: a deferred transaction can't upgrade its read snapshot
+/// once another connection commits, and fails at once instead of waiting
+/// out the busy timeout.
+pub(crate) fn in_write_txn<T>(conn: &Connection, body: impl FnOnce() -> Result<T>) -> Result<T> {
+    in_txn_with(conn, "BEGIN IMMEDIATE", body)
+}
+
+fn in_txn_with<T>(conn: &Connection, begin: &str, body: impl FnOnce() -> Result<T>) -> Result<T> {
     let owns_txn = conn.is_autocommit();
     if owns_txn {
-        conn.execute_batch("BEGIN")?;
+        conn.execute_batch(begin)?;
     }
     let result = body();
     if owns_txn {
@@ -99,14 +111,16 @@ impl Database {
     pub fn rename_tag(&self, old: &str, new: &str) -> Result<String> {
         let old = crate::engine::tag::normalize_tag(old);
         let new = validate_tag_name(new)?;
-        if !self.tag_exists(&old)? {
-            return Err(Error::Input(format!("tag '{old}' not found")));
-        }
-        if old == new {
-            return Ok(new);
-        }
         let conn = self.conn();
-        in_txn(conn, || {
+        in_write_txn(conn, || {
+            // Checked inside the transaction so another connection deleting
+            // the tag can't turn this into a no-op that still reports success.
+            if !self.tag_exists(&old)? {
+                return Err(Error::Input(format!("tag '{old}' not found")));
+            }
+            if old == new {
+                return Ok(());
+            }
             // Register the target first (keeping the old tag's creation
             // metadata) so the retag triggers find it already present.
             conn.execute(

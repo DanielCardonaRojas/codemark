@@ -17,6 +17,7 @@ mod right_pane;
 mod search;
 mod tabbed_panel;
 pub(crate) mod tabs;
+mod tag_manager;
 mod text_area;
 mod transfer;
 mod types;
@@ -28,6 +29,7 @@ pub use right_pane::{RightPane, RightPaneFocus};
 pub use search::{SearchBar, SearchMode};
 pub use tabbed_panel::{TabbedPanel, bookmark_to_panel_item};
 pub use tabs::{ContentTab, ContentTabOrder, ContextTab, FiltersTab, Tab, TabSelection};
+pub use tag_manager::{TagInput, TagInputKind};
 pub use transfer::{BranchPicker, TransferKind, TransferPlanned};
 pub use types::{
     ConfirmDialog, DetailsPaneSize, DialogAction, DialogButton, ExternalCommand, FocusArea,
@@ -55,6 +57,10 @@ use ratatui::{
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+/// Start of the request IDs used by background search reconciles; user
+/// searches count up from 0 and never get here.
+const RECONCILE_REQUEST_BASE: u64 = 1 << 63;
 
 /// Number of ticks (tick rate ≈ 100ms) to wait after the last Content panel selection
 /// change before spawning the background preview resolve. Coalesces fast
@@ -256,6 +262,11 @@ pub struct BrowserLayout {
     bookmark_live_health: HashMap<String, crate::component::HealthStatus>,
     /// ID of the most recent search request, used to discard stale background results.
     pub active_search_request: u64,
+    /// Last ID handed to a background reconcile re-run. Drawn from the top
+    /// half of the ID space ([`RECONCILE_REQUEST_BASE`]) so a re-run never
+    /// advances [`Self::active_search_request`] and makes a user search still
+    /// in flight on another tab look stale.
+    reconcile_request_seq: u64,
     /// The query and mode that produced the search results currently shown in
     /// each searchable content panel, keyed by the *stable* [`ContentTab`] index
     /// — [`ContentTab::index`], not the configurable display position — so a
@@ -273,6 +284,11 @@ pub struct BrowserLayout {
     /// search. A map (not a single id) so a refocus can reconcile the Bookmarks
     /// and Collections panels concurrently without one superseding the other.
     reconcile_search_requests: std::collections::HashMap<u64, usize>,
+    /// The semantic user search still waiting for results: its request id and
+    /// the tab it searches. A reconcile restarts it instead of letting its
+    /// result (read from vectors that may since have been rebuilt) land after
+    /// the fresh one.
+    pending_user_search: Option<(u64, ContentTab)>,
     /// A debounced, not-yet-spawned preview request:
     /// (bookmark_id, label, repo_root, due tick). `repo_root` is the selected
     /// row's owning repo tag (None → focused repo) so the resolve reads from the
@@ -301,6 +317,9 @@ pub struct BrowserLayout {
     branch_picker: Option<BranchPicker>,
     /// `a` on a thread: the agent session list (see [`agent_picker`]).
     agent_picker: Option<agent_picker::AgentPicker>,
+    /// Name input for creating or renaming a tag on the Tags tab (`n` / `R`).
+    /// Modal like `dialog`.
+    tag_input: Option<TagInput>,
     /// Comment being written from the code preview (`c` / `r`). Modal like
     /// `dialog`.
     comment_draft: Option<comment_draft::CommentDraft>,
@@ -456,8 +475,10 @@ impl BrowserLayout {
             active_preview_request: 0,
             health_generation: 0,
             active_search_request: 0,
+            reconcile_request_seq: RECONCILE_REQUEST_BASE,
             search_contexts: [None, None],
             reconcile_search_requests: std::collections::HashMap::new(),
+            pending_user_search: None,
             pending_preview: None,
             inflight_preview: None,
             step_preview_dirty: false,
@@ -465,6 +486,7 @@ impl BrowserLayout {
             dialog: None,
             branch_picker: None,
             agent_picker: None,
+            tag_input: None,
             comment_draft: None,
             transfer_planning: false,
             queued_dialog: None,
@@ -993,9 +1015,7 @@ impl BrowserLayout {
             // "clear search", but without moving focus, so the user can start a
             // new query immediately. Drop any in-flight search, clear the
             // recorded search contexts, and rebuild the panels from the DB.
-            self.reconcile_search_requests.clear();
-            self.active_search_request = self.active_search_request.wrapping_add(1);
-            self.search_contexts = [None, None];
+            self.clear_search_requests();
             self.refresh_all_panels();
             return;
         }
@@ -1007,18 +1027,63 @@ impl BrowserLayout {
         let request_id = self.active_search_request;
 
         let mode = self.left_pane.search.mode();
+        let tab = match self.active_content_tab() {
+            Some(ContentTab::Collections) => ContentTab::Collections,
+            _ => ContentTab::Bookmarks,
+        };
+        self.pending_user_search = (mode == SearchMode::Semantic).then_some((request_id, tab));
 
         // The active Content panel tab decides what the query searches: the
         // Collections tab searches collections (name/description/tags), every
         // other tab searches bookmarks. Record the query+mode against the target
         // panel so a later refocus reconcile can re-run this exact search.
-        if let Some(ContentTab::Collections) = self.active_content_tab() {
+        if tab == ContentTab::Collections {
             self.search_contexts[Self::SEARCH_CTX_COLLECTIONS] = Some((query.clone(), mode));
             self.execute_collection_search(request_id, mode, query);
             return;
         }
         self.search_contexts[Self::SEARCH_CTX_BOOKMARKS] = Some((query.clone(), mode));
         self.execute_bookmark_search(request_id, mode, query);
+    }
+
+    /// Drop every in-flight search (user and reconcile) and the recorded
+    /// search contexts, so no late result can narrow the cleared lists.
+    pub(super) fn clear_search_requests(&mut self) {
+        self.reconcile_search_requests.clear();
+        self.pending_user_search = None;
+        self.active_search_request = self.active_search_request.wrapping_add(1);
+        self.search_contexts = [None, None];
+    }
+
+    /// The tab of the semantic user search still waiting for results, if it
+    /// is the current request.
+    fn pending_user_search_tab(&self) -> Option<ContentTab> {
+        self.pending_user_search
+            .filter(|(id, _)| *id == self.active_search_request)
+            .map(|(_, tab)| tab)
+    }
+
+    /// Forget the pending user search once `request_id`'s result or error
+    /// has arrived.
+    pub(super) fn settle_user_search(&mut self, request_id: u64) {
+        if self.pending_user_search.is_some_and(|(id, _)| id == request_id) {
+            self.pending_user_search = None;
+        }
+    }
+
+    /// Run the pending user search on `tab` again under a new request id, so
+    /// its earlier result is dropped and the new one reads current vectors.
+    fn restart_user_search(&mut self, tab: ContentTab, query: String) {
+        self.active_search_request = self.active_search_request.wrapping_add(1);
+        let request_id = self.active_search_request;
+        self.pending_user_search = Some((request_id, tab));
+        tracing::debug!(target: "codemark::ui", request_id, "restarting a pending search");
+        match tab {
+            ContentTab::Collections => {
+                self.execute_collection_search(request_id, SearchMode::Semantic, query)
+            }
+            _ => self.execute_bookmark_search(request_id, SearchMode::Semantic, query),
+        }
     }
 
     /// The focus repo's `(display_name, root)` tag, matching what a merged row
@@ -1967,6 +2032,26 @@ impl BrowserLayout {
                 .content_panel
                 .get_list_panel_mut(idx)
                 .is_some_and(|p| p.is_search_active());
+            // A semantic user search still running on this tab may have read
+            // the old vectors.
+            if self.pending_user_search_tab() == Some(tab) {
+                if search_active {
+                    // Results are already shown: drop the old request so it
+                    // can't overwrite them, and reconcile in place below (a
+                    // user result would be discarded on an inactive tab).
+                    self.active_search_request = self.active_search_request.wrapping_add(1);
+                    self.pending_user_search = None;
+                } else {
+                    // A first search: run it again as one.
+                    if let Some((query, SearchMode::Semantic)) =
+                        self.search_contexts[tab.index()].clone()
+                    {
+                        self.reconcile_search_requests.retain(|_, target| *target != idx);
+                        self.restart_user_search(tab, query);
+                    }
+                    continue;
+                }
+            }
             if !search_active {
                 continue;
             }
@@ -2004,8 +2089,11 @@ impl BrowserLayout {
                 // spinner until the fresh set lands, so nothing flickers.
                 Some((query, SearchMode::Semantic)) => {
                     let query = query.clone();
-                    self.active_search_request = self.active_search_request.wrapping_add(1);
-                    let request_id = self.active_search_request;
+                    // Its own ID range: bumping `active_search_request` would
+                    // drop a user search still running on another tab.
+                    self.reconcile_request_seq =
+                        self.reconcile_request_seq.wrapping_add(1) | RECONCILE_REQUEST_BASE;
+                    let request_id = self.reconcile_request_seq;
                     // A re-run still in flight for this panel from an earlier
                     // reload is superseded: forget its marker so its (older)
                     // result is dropped on arrival instead of overwriting this
@@ -3646,6 +3734,7 @@ impl BrowserLayout {
         self.render_dialog(area, buf);
         self.render_branch_picker(area, buf);
         self.render_agent_picker(area, buf);
+        self.render_tag_input(area, buf);
         self.render_comment_draft(area, buf);
     }
 }

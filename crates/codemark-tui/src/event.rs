@@ -74,6 +74,9 @@ pub enum Event {
     SyncComplete(String, bool), // (message, success)
     /// A collection copy/move plan finished on a background task.
     TransferPlanned(Box<crate::browser::TransferPlanned>),
+    /// Search embeddings were rebuilt after a tag edit, so an active
+    /// semantic search should run again against the new vectors.
+    EmbeddingsRefreshed,
     /// A remote tour pull task finished (success or failure), carrying the tour
     /// id so the in-flight guard can release it. Decoupled from the global
     /// spinner sweep so overlapping pulls of *different* tours each release
