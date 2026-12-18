@@ -78,8 +78,13 @@ fn container_scopes(code: &str, extension: &str) -> Vec<ContainerScope> {
         return Vec::new();
     }
     let Some(language) = Language::from_extension(extension) else { return Vec::new() };
-    let tree = match Parser::new(language.clone()).and_then(|mut p| p.parse(code.as_bytes())) {
-        Ok(tree) => tree,
+    // `Parser::new` may fall back to a built-in when an override fails to
+    // load, so read containers from the profile of the grammar that parsed.
+    let parsed = Parser::new(language).and_then(|mut p| {
+        p.parse(code.as_bytes()).map(|tree| (tree, p.codemark_language().clone()))
+    });
+    let (tree, language) = match parsed {
+        Ok(parsed) => parsed,
         Err(e) => {
             tracing::debug!(target: "codemark::ui", extension, error = %e, "sticky headers: parse failed");
             return Vec::new();
@@ -1598,13 +1603,16 @@ impl CodePreview {
             return;
         }
         let offset = self.scroll_offset.get() as usize;
-        if last >= offset + height {
-            self.scroll_offset.set((last + 1).saturating_sub(height).min(first) as u16);
+        let target = if last >= offset + height {
+            (last + 1).saturating_sub(height).min(first)
         } else {
-            let clear = self.clear_of_sticky(first, offset, height);
-            if clear != offset {
-                self.scroll_offset.set(clear as u16);
-            }
+            offset
+        };
+        // Either way, the cursor's first row must not be under a pinned
+        // header; when it can't all fit, its beginning wins.
+        let clear = self.clear_of_sticky(first, target, height);
+        if clear != offset {
+            self.scroll_offset.set(clear as u16);
         }
     }
 
@@ -4114,6 +4122,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
     fn scrolled_off_containers_are_pinned_at_the_top() {
         let preview = CodePreview::new(nested_rust(30), "rs");
         render_to_buffer(&preview, 60, 12);
@@ -4145,6 +4154,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
     fn a_header_is_released_once_its_body_scrolls_away() {
         // `fn run` ends on line 5; with its closing brace at the top there
         // is no body left to name, so only the outer two stay pinned.
@@ -4158,6 +4168,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
     fn moving_up_keeps_the_cursor_clear_of_the_sticky_headers() {
         let mut preview = CodePreview::new(nested_rust(30), "rs");
         preview.set_focus(true);
@@ -4176,6 +4187,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
     fn jumping_to_a_nested_range_keeps_its_first_line_clear() {
         let mut preview = CodePreview::new(nested_rust(30), "rs");
         render_to_buffer(&preview, 60, 12);
@@ -4186,6 +4198,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
     fn clicking_a_sticky_header_moves_the_cursor_to_it() {
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         let mut preview = CodePreview::new(nested_rust(30), "rs");
@@ -4207,6 +4220,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
     fn growing_the_pane_does_not_pin_a_header_over_the_cursor() {
         let mut preview = CodePreview::new(nested_rust(30), "rs");
         preview.set_focus(true);
@@ -4229,6 +4243,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
     fn dragging_over_a_header_pinned_above_a_bubble_copies_the_header() {
         use crate::selection::{MouseOutcome, MouseSelector, begin_frame};
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -4281,6 +4296,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
     fn a_range_jumped_to_before_the_first_frame_is_not_pinned_over() {
         let mut preview = CodePreview::new(nested_rust(30), "rs");
         // No frame yet: the jump leaves two rows above line 6, which the
@@ -4288,5 +4304,24 @@ mod tests {
         preview.jump_to_range(6, None);
         render_to_buffer(&preview, 60, 12);
         assert!(cursor_clear_of_sticky(&preview));
+    }
+
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn picking_a_tall_comment_shows_its_top_below_the_sticky_headers() {
+        let mut preview = CodePreview::new(nested_rust(30), "rs");
+        preview.set_focus(true);
+        render_to_buffer(&preview, 60, 12);
+        let bodies: Vec<String> = (0..9).map(|i| format!("note {i}")).collect();
+        let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+        preview.set_threads(vec![thread("tall", 19, 19, &bodies)]);
+        render_to_buffer(&preview, 60, 12);
+        assert!(press(&mut preview, 'n'));
+        render_to_buffer(&preview, 60, 12);
+
+        let (first, _) = preview.cursor_rows().expect("the comment is picked");
+        let offset = preview.visible_offset();
+        let pinned = preview.sticky_lines(&preview.layout(), offset, 12).len();
+        assert!(first >= offset + pinned, "bubble top {first} under {pinned} headers at {offset}");
     }
 }
