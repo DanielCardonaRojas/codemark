@@ -459,7 +459,7 @@ fn visible_tail(text: &str, width: usize) -> String {
 /// skipped: there is nothing stale, and refreshing them would load the model
 /// for nothing.
 #[cfg_attr(not(feature = "semantic"), allow(dead_code))]
-struct StaleEmbeddings {
+pub(super) struct StaleEmbeddings {
     db_path: PathBuf,
     collections: Vec<String>,
     bookmarks: Vec<String>,
@@ -496,6 +496,27 @@ impl StaleEmbeddings {
         None
     }
 
+    /// One collection whose tags changed, if it has an embedding.
+    #[cfg(feature = "semantic")]
+    pub(super) fn for_collection(db: &Database, id: &str) -> Option<Self> {
+        codemark_core::embeddings::VecStore::ensure_extension_loaded();
+        db.conn()
+            .query_row("SELECT 1 FROM collection_embeddings WHERE collection_id = ?1", [id], |_| {
+                Ok(())
+            })
+            .ok()?;
+        Some(Self {
+            db_path: db.path().to_path_buf(),
+            collections: vec![id.to_string()],
+            bookmarks: Vec::new(),
+        })
+    }
+
+    #[cfg(not(feature = "semantic"))]
+    pub(super) fn for_collection(_db: &Database, _id: &str) -> Option<Self> {
+        None
+    }
+
     /// Re-embed off the UI thread (it loads the model). Each repo's own
     /// config decides whether semantic search is on and which model to use.
     /// Refreshes run one at a time (see the lock below). When done, sends
@@ -504,7 +525,7 @@ impl StaleEmbeddings {
     ///
     /// [`Event::EmbeddingsRefreshed`]: crate::event::Event::EmbeddingsRefreshed
     #[cfg(feature = "semantic")]
-    fn refresh_in_background(jobs: Vec<Self>, events: &crate::event::EventHandler) {
+    pub(super) fn refresh_in_background(jobs: Vec<Self>, events: &crate::event::EventHandler) {
         if jobs.is_empty() {
             return;
         }
@@ -531,7 +552,7 @@ impl StaleEmbeddings {
     }
 
     #[cfg(not(feature = "semantic"))]
-    fn refresh_in_background(_jobs: Vec<Self>, _events: &crate::event::EventHandler) {}
+    pub(super) fn refresh_in_background(_jobs: Vec<Self>, _events: &crate::event::EventHandler) {}
 
     #[cfg(feature = "semantic")]
     fn refresh(&self, handle: &tokio::runtime::Handle) -> codemark_core::error::Result<()> {

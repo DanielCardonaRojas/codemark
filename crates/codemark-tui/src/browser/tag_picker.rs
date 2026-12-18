@@ -21,6 +21,7 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Widget};
 
+use super::tag_manager::StaleEmbeddings;
 use super::{BrowserLayout, ContentTab};
 
 /// One row of the picker list.
@@ -295,14 +296,15 @@ impl BrowserLayout {
             tracing::debug!(target: "codemark::ui", "tag picker closed without changes");
             return;
         }
-        let write = |db: &Database| -> codemark_core::error::Result<()> {
+        let write = |db: &Database| -> codemark_core::error::Result<Option<StaleEmbeddings>> {
             for tag in &added {
                 db.apply_collection_tag(&picker.collection_id, tag, Some("user"))?;
             }
             for tag in &removed {
                 db.unapply_collection_tag(&picker.collection_id, tag)?;
             }
-            Ok(())
+            // Tags are part of the embedded text.
+            Ok(StaleEmbeddings::for_collection(db, &picker.collection_id))
         };
         // Write through the pinned database, even if its repo has since left
         // the scope.
@@ -311,7 +313,11 @@ impl BrowserLayout {
             None => Database::open(&picker.db_path).and_then(|db| write(&db)),
         };
         match result {
-            Ok(()) => {
+            Ok(stale) => {
+                StaleEmbeddings::refresh_in_background(
+                    stale.into_iter().collect(),
+                    &self.event_handler,
+                );
                 tracing::debug!(
                     target: "codemark::ui",
                     collection = %picker.collection_name,
@@ -319,7 +325,8 @@ impl BrowserLayout {
                     removed = removed.len(),
                     "collection tags saved"
                 );
-                self.refresh_all_panels();
+                // Keep an active search's results, reconciled against the edit.
+                self.refresh_after_tag_edit();
                 let mut parts = Vec::new();
                 if !added.is_empty() {
                     parts.push(format!("added {}", hashtags(&added)));
@@ -332,7 +339,7 @@ impl BrowserLayout {
             Err(e) => {
                 tracing::warn!(target: "codemark::ui", error = %e, "saving collection tags failed");
                 // Earlier tags may have been written; show what's stored now.
-                self.refresh_all_panels();
+                self.refresh_after_tag_edit();
                 self.notify(false, format!("Can't tag \"{}\": {e}", picker.collection_name));
             }
         }
@@ -655,6 +662,36 @@ mod tests {
             let n = layout.pending_notification.take().expect("notification");
             assert!(n.success);
             assert_eq!(n.message, "\"in-b\": added #new, removed #drop");
+        }
+
+        #[test]
+        fn saving_keeps_an_active_search() {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let _rt = rt.enter();
+            let dir = tempfile::tempdir().unwrap();
+            let (mut layout, _a, _b) = layout(dir.path());
+            let pos = layout.tab_position(ContentTab::Collections);
+            layout.left_pane.search.set_query("in-b");
+            layout.search_contexts[ContentTab::Collections.index()] =
+                Some(("in-b".into(), crate::browser::SearchMode::Fts));
+            let panel = layout.left_pane.content_panel.get_list_panel_mut(pos).unwrap();
+            let row = panel
+                .all_items()
+                .iter()
+                .find(|i| i.user_data.as_deref() == Some("in-b"))
+                .cloned()
+                .unwrap();
+            panel.set_search_items(vec![row]);
+
+            layout.handle_event(&Event::Key(key(KeyCode::Char('t'))));
+            press(&mut layout, KeyCode::Char(' '));
+            press(&mut layout, KeyCode::Enter);
+
+            let panel = layout.left_pane.content_panel.get_list_panel_mut(pos).unwrap();
+            assert!(panel.is_search_active(), "the search survives the save");
+            let ids: Vec<_> =
+                panel.all_items().iter().filter_map(|i| i.user_data.clone()).collect();
+            assert_eq!(ids, ["in-b"]);
         }
 
         #[test]
