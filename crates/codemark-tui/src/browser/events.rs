@@ -704,9 +704,20 @@ impl BrowserLayout {
                 self.on_transfer_planned(planned);
                 Some(true)
             }
-            Event::EmbeddingsRefreshed => {
-                // Re-run any preserved search (a no-op without one).
+            Event::EmbeddingsRefreshed { failed } => {
+                // Re-run any preserved search (a no-op without one); repos
+                // that did refresh have new vectors even if others failed.
                 self.reconcile_preserved_search_rows();
+                if !failed.is_empty() {
+                    self.notify(
+                        false,
+                        format!(
+                            "Tags saved, but the search index wasn't updated in {}; \
+                             run `codemark reindex` there",
+                            failed.join(", ")
+                        ),
+                    );
+                }
                 Some(true)
             }
             Event::SyncComplete(msg, success) => {

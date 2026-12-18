@@ -75,8 +75,9 @@ pub enum Event {
     /// A collection copy/move plan finished on a background task.
     TransferPlanned(Box<crate::browser::TransferPlanned>),
     /// Search embeddings were rebuilt after a tag edit, so an active
-    /// semantic search should run again against the new vectors.
-    EmbeddingsRefreshed,
+    /// semantic search should run again against the new vectors. `failed`
+    /// repos kept their old vectors.
+    EmbeddingsRefreshed { failed: Vec<String> },
     /// A remote tour pull task finished (success or failure), carrying the tour
     /// id so the in-flight guard can release it. Decoupled from the global
     /// spinner sweep so overlapping pulls of *different* tours each release

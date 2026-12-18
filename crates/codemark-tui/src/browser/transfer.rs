@@ -453,9 +453,10 @@ impl BrowserLayout {
                 db_path: planned.db_path.clone(),
             },
         );
-        if self.dialog.is_some() {
-            // Don't clobber a dialog the user opened while the plan ran (e.g. a
-            // delete confirmation); show this one once that closes.
+        if self.has_active_dialog() {
+            // Don't clobber or hide behind a modal the user opened while the
+            // plan ran (a delete confirmation, the tag picker); show this one
+            // once that closes.
             tracing::debug!(target: "codemark::ui", "transfer confirmation queued");
             self.queued_dialog = Some(dialog);
         } else {

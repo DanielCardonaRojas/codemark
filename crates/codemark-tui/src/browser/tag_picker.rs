@@ -54,6 +54,11 @@ pub struct TagPicker {
     /// Tags on the collection when the picker opened.
     original: BTreeSet<String>,
     checked: BTreeSet<String>,
+    /// Names typed as new tags in this session (the rest are picked from
+    /// the registry, and saving checks they still exist).
+    created: BTreeSet<String>,
+    /// Tags the user toggled with Space, so Enter doesn't undo an uncheck.
+    toggled: BTreeSet<String>,
     filter: String,
     /// Index into [`Self::rows`].
     selected: usize,
@@ -78,6 +83,8 @@ impl TagPicker {
             tags: tags.into_iter().collect(),
             checked: original.clone(),
             original,
+            created: BTreeSet::new(),
+            toggled: BTreeSet::new(),
             filter: String::new(),
             selected: 0,
         }
@@ -121,6 +128,11 @@ impl TagPicker {
 
     pub fn selected_row(&self) -> Option<TagRow> {
         self.rows().into_iter().nth(self.selected)
+    }
+
+    /// Whether `tag` was typed as a new tag rather than picked.
+    pub fn is_created(&self, tag: &str) -> bool {
+        self.created.contains(tag)
     }
 
     /// Tags to apply and to remove on save.
@@ -169,11 +181,14 @@ impl TagPicker {
         TagPickerOutcome::Continue
     }
 
-    /// Check the highlighted row without ever unchecking it.
+    /// Check the highlighted row without ever unchecking it, unless the user
+    /// already toggled it: then their choice stands.
     fn check_selected(&mut self) {
         match self.selected_row() {
             Some(TagRow::Tag(t)) => {
-                self.checked.insert(t);
+                if !self.toggled.contains(&t) {
+                    self.checked.insert(t);
+                }
             }
             Some(TagRow::Create(_)) => self.toggle_selected(),
             None => {}
@@ -184,10 +199,12 @@ impl TagPicker {
         match self.selected_row() {
             Some(TagRow::Tag(t)) => {
                 if !self.checked.remove(&t) {
-                    self.checked.insert(t);
+                    self.checked.insert(t.clone());
                 }
+                self.toggled.insert(t);
             }
             Some(TagRow::Create(name)) => {
+                self.created.insert(name.clone());
                 // Offer it like any other tag from now on, checked, and clear
                 // the filter so the full list comes back with it selected.
                 let pos = self.tags.binary_search(&name).unwrap_or_else(|p| p);
@@ -296,13 +313,17 @@ impl BrowserLayout {
             tracing::debug!(target: "codemark::ui", "tag picker closed without changes");
             return;
         }
+        let (create, apply): (Vec<String>, Vec<String>) =
+            added.iter().cloned().partition(|t| picker.is_created(t));
         let write = |db: &Database| -> codemark_core::error::Result<Option<StaleEmbeddings>> {
-            for tag in &added {
-                db.apply_collection_tag(&picker.collection_id, tag, Some("user"))?;
-            }
-            for tag in &removed {
-                db.unapply_collection_tag(&picker.collection_id, tag)?;
-            }
+            // One transaction: all of the edit is saved, or none of it.
+            db.edit_collection_tags(
+                &picker.collection_id,
+                &create,
+                &apply,
+                &removed,
+                Some("user"),
+            )?;
             // Tags are part of the embedded text.
             Ok(StaleEmbeddings::for_collection(db, &picker.collection_id))
         };
@@ -338,7 +359,7 @@ impl BrowserLayout {
             }
             Err(e) => {
                 tracing::warn!(target: "codemark::ui", error = %e, "saving collection tags failed");
-                // Earlier tags may have been written; show what's stored now.
+                // Nothing was saved; show what's stored now.
                 self.refresh_after_tag_edit();
                 self.notify(false, format!("Can't tag \"{}\": {e}", picker.collection_name));
             }
@@ -555,18 +576,27 @@ mod tests {
         type_str(&mut p, "wip");
         assert_eq!(p.handle_key(&key(KeyCode::Enter)), TagPickerOutcome::Save);
         assert_eq!(p.changes(), (vec!["wip".to_string()], vec![]));
+        assert!(p.is_created("wip"));
 
         // An existing tag: Enter checks it.
         let mut p = picker();
         type_str(&mut p, "aut");
         p.handle_key(&key(KeyCode::Enter));
         assert_eq!(p.changes(), (vec!["auth".to_string()], vec![]));
+        assert!(!p.is_created("auth"), "picked, not typed as new");
 
         // Enter never unchecks, even on a checked match.
         let mut p = picker();
         type_str(&mut p, "perf");
         p.handle_key(&key(KeyCode::Enter));
         assert_eq!(p.changes(), (vec![], vec![]));
+
+        // But an uncheck made with Space stands.
+        let mut p = picker();
+        type_str(&mut p, "perf");
+        p.handle_key(&key(KeyCode::Char(' ')));
+        p.handle_key(&key(KeyCode::Enter));
+        assert_eq!(p.changes(), (vec![], vec!["perf".to_string()]));
     }
 
     mod layout {
@@ -711,6 +741,31 @@ mod tests {
             let ids: Vec<_> =
                 panel.all_items().iter().filter_map(|i| i.user_data.clone()).collect();
             assert_eq!(ids, ["in-b"]);
+        }
+
+        #[test]
+        fn the_overview_follows_when_a_tag_filter_drops_the_collection() {
+            use crate::browser::FiltersTab;
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let _rt = rt.enter();
+            let dir = tempfile::tempdir().unwrap();
+            let (mut layout, _a, _b) = layout(dir.path());
+            // Filter on #drop, which only in-b has, and show its overview.
+            let tags = layout
+                .left_pane
+                .filters_panel
+                .get_list_panel_mut(FiltersTab::Tags.index())
+                .unwrap();
+            tags.activate_by_user_data("drop");
+            layout.update_tours_collections_inner(true);
+            layout.update_content_live_preview();
+            assert_eq!(layout.right_pane.active_collection_id.as_deref(), Some("in-b"));
+
+            // Remove #drop from in-b: the filtered list is now empty.
+            layout.handle_event(&Event::Key(key(KeyCode::Char('t'))));
+            press(&mut layout, KeyCode::Char(' '));
+            press(&mut layout, KeyCode::Enter);
+            assert_eq!(layout.right_pane.active_collection_id, None, "the overview is cleared");
         }
 
         #[test]

@@ -43,30 +43,28 @@ impl BrowserLayout {
     /// the focused button; Esc cancels outright. All other keys are swallowed so
     /// the dialog stays modal. Always returns `true`.
     pub(super) fn handle_dialog_key(&mut self, key: &ratatui::crossterm::event::KeyEvent) -> bool {
-        if self.branch_picker.is_some() {
-            return self.handle_branch_picker_key(key);
-        }
-        if self.agent_picker.is_some() {
-            return self.handle_agent_picker_key(key);
-        }
-        if self.tag_input.is_some() {
-            return self.handle_tag_input_key(key);
-        }
-        if self.tag_picker.is_some() {
-            return self.handle_tag_picker_key(key);
-        }
-        if self.comment_draft.is_some() {
+        let handled = if self.branch_picker.is_some() {
+            self.handle_branch_picker_key(key)
+        } else if self.agent_picker.is_some() {
+            self.handle_agent_picker_key(key)
+        } else if self.tag_input.is_some() {
+            self.handle_tag_input_key(key)
+        } else if self.tag_picker.is_some() {
+            self.handle_tag_picker_key(key)
+        } else if self.comment_draft.is_some() {
             self.handle_comment_draft_key(key);
-            return true;
-        }
-        self.handle_confirm_key(key);
-        // A dialog that arrived while this one was open takes its place.
-        if self.dialog.is_none()
+            true
+        } else {
+            self.handle_confirm_key(key);
+            true
+        };
+        // A dialog that arrived while a modal was open shows once none is.
+        if !self.has_active_dialog()
             && let Some(next) = self.queued_dialog.take()
         {
             self.request_confirmation(next);
         }
-        true
+        handled
     }
 
     /// Button navigation/activation for the active [`ConfirmDialog`].
@@ -253,6 +251,19 @@ mod tests {
         let handled = layout.handle_dialog_key(&KeyEvent::from(KeyCode::Enter));
         assert!(handled);
         assert!(!layout.has_active_dialog());
+    }
+
+    #[test]
+    fn a_dialog_queued_behind_another_modal_shows_when_it_closes() {
+        let (mut layout, _dir) = test_layout();
+        layout.tag_input = Some(crate::browser::tag_manager::TagInput::create(vec![]));
+        layout.queued_dialog = Some(sample_dialog());
+
+        layout.handle_dialog_key(&KeyEvent::from(KeyCode::Char('x')));
+        assert!(layout.dialog.is_none(), "still behind the open input");
+        layout.handle_dialog_key(&KeyEvent::from(KeyCode::Esc));
+        assert!(layout.tag_input.is_none());
+        assert!(layout.dialog.is_some(), "shown once the input closed");
     }
 
     #[test]
