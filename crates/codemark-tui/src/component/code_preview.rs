@@ -1839,6 +1839,9 @@ impl CodePreview {
         let max_offset = self.scroll_rows().saturating_sub(height) as i64;
         self.scroll_offset
             .set((self.row_of(anchor) as i64 - screen_row).clamp(0, max_offset) as u16);
+        // New bubble rows can put the cursor's line in a container's body as
+        // seen from the top row, pinning its header over the cursor.
+        self.keep_cursor_clear_of_sticky();
     }
 
     fn invalidate_layout(&self) {
@@ -4323,5 +4326,27 @@ mod tests {
         let offset = preview.visible_offset();
         let pinned = preview.sticky_lines(&preview.layout(), offset, 12).len();
         assert!(first >= offset + pinned, "bubble top {first} under {pinned} headers at {offset}");
+    }
+
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn unfolding_a_comment_does_not_pin_a_header_over_the_cursor() {
+        let code = "fn f() {\n}\n".to_string() + &"// pad\n".repeat(4);
+        let mut preview = CodePreview::new(code, "rs");
+        preview.set_focus(true);
+        render_to_buffer(&preview, 60, 3);
+        preview.set_threads(vec![thread("t", 1, 1, &["note"])]);
+        preview.inline.folded.insert("t".into());
+        preview.invalidate_layout();
+        preview.jump_to_range(4, None);
+        render_to_buffer(&preview, 60, 3);
+        for _ in 0..3 {
+            assert!(press(&mut preview, 'k'));
+            render_to_buffer(&preview, 60, 3);
+        }
+        assert_eq!(preview.cursor_position(), Some((1, None)));
+        assert!(press(&mut preview, 'z'));
+        render_to_buffer(&preview, 60, 3);
+        assert!(cursor_clear_of_sticky(&preview), "unfolding hid the cursor");
     }
 }
