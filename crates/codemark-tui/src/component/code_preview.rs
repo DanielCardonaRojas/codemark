@@ -1665,13 +1665,13 @@ impl CodePreview {
         }
     }
 
-    /// Draw the sticky headers over the top rows of `code_area`, on the
-    /// theme's raised surface so they read as pinned rather than as code.
+    /// Draw the sticky headers over the top rows of `code_area`, on a
+    /// darkened background so they read as pinned rather than as code.
     /// ANSI themes have no surface color; the last header is underlined
     /// instead to mark where the pinned band ends.
     fn render_sticky(&self, headers: Vec<Line<'static>>, code_area: Rect, buf: &mut Buffer) {
         let Some(last) = headers.len().checked_sub(1) else { return };
-        let surface = crate::theme::palette().surface();
+        let surface = crate::theme::palette().sunken();
         let width = code_area.width.saturating_sub(u16::from(self.scrollbar_in_pane()));
         for (k, line) in headers.into_iter().enumerate() {
             let row = Rect { y: code_area.y + k as u16, height: 1, width, ..code_area };
