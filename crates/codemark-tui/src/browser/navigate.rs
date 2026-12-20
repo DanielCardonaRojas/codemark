@@ -47,15 +47,31 @@ impl BrowserLayout {
     /// steps) a bookmark that is one of the collection's steps opens on that
     /// step; any other bookmark opens on its own, like `Enter` on the
     /// Bookmarks tab.
+    ///
+    /// The id is resolved against the whole database first, so a prefix that
+    /// is too short or matches several bookmarks is reported rather than
+    /// silently opening whichever step happens to match first.
     fn navigate_to_bookmark(&mut self, id: &str) -> Result<(), String> {
         let repo_root = self.right_pane.active_repo_root.clone();
         let db = self.workspace.db_for(repo_root.as_deref());
+        let bookmark = db
+            .get_bookmark_by_prefix(id)
+            .map_err(|e| format!("Could not open bookmark {id}: {e}"))?
+            .ok_or_else(|| format!("No bookmark {id}"))?;
 
-        if let Some(tour_name) = self.right_pane.active_tour_name.clone()
-            && let Some(collection) = db.get_collection_by_name(&tour_name).ok().flatten()
-        {
+        let step = self.right_pane.active_tour_name.clone().and_then(|tour_name| {
+            let collection = db.get_collection_by_name(&tour_name).ok().flatten()?;
             let bookmarks = db.list_bookmarks_in_collection(&collection.id).unwrap_or_default();
-            if let Some(step) = bookmarks.iter().position(|bm| bm.id.starts_with(id)) {
+            let step = bookmarks.iter().position(|bm| bm.id == bookmark.id)?;
+            Some((tour_name, step))
+        });
+
+        // A preview queued or still resolving for an earlier selection would
+        // otherwise land on top of the destination.
+        self.cancel_inflight_preview();
+        let db = self.workspace.db_for(repo_root.as_deref());
+        match step {
+            Some((tour_name, step)) => {
                 tracing::debug!(
                     target: "codemark::ui",
                     collection = %tour_name,
@@ -66,16 +82,12 @@ impl BrowserLayout {
                 // Only the opened step was resolved live; resolve the rest off
                 // the UI thread, as entering a collection does.
                 self.spawn_collection_live_resolve();
-                return Ok(());
+            }
+            None => {
+                tracing::debug!(target: "codemark::ui", id = %bookmark.id, "route opens a bookmark");
+                self.right_pane.load_bookmark_live(db, &bookmark.id, &mut self.session_cache);
             }
         }
-
-        let bookmark = db
-            .get_bookmark_by_prefix(id)
-            .map_err(|e| format!("Could not open bookmark {id}: {e}"))?
-            .ok_or_else(|| format!("No bookmark {id}"))?;
-        tracing::debug!(target: "codemark::ui", id = %bookmark.id, "route opens a bookmark");
-        self.right_pane.load_bookmark_live(db, &bookmark.id, &mut self.session_cache);
         Ok(())
     }
 
@@ -87,6 +99,8 @@ impl BrowserLayout {
             .get_collection_by_id_prefix(id)
             .map_err(|e| format!("Could not open collection {id}: {e}"))?
             .ok_or_else(|| format!("No collection {id}"))?;
+        self.cancel_inflight_preview();
+        let db = self.workspace.db_for(repo_root.as_deref());
         self.right_pane.load_collection_overview(db, &collection.id);
         Ok(())
     }

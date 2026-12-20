@@ -5414,6 +5414,30 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ambiguous_route_prefix_notifies_instead_of_opening_a_step() {
+        let mut layout = routing_layout();
+        // `bm-s` matches both steps, `bm-start` and `bm-second`.
+        layout.navigate(&crate::route::Route::Bookmark("bm-s".into()));
+
+        assert!(layout.right_pane.overview_active, "still on the overview");
+        let note = layout.pending_notification.as_ref().expect("a notification");
+        assert!(note.message.contains("ambiguous"), "{}", note.message);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn following_a_route_cancels_an_earlier_preview() {
+        let mut layout = routing_layout();
+        let stale_request = layout.active_preview_request;
+        layout.navigate(&crate::route::Route::Bookmark("bm-loner".into()));
+
+        assert_ne!(
+            layout.active_preview_request, stale_request,
+            "a preview started before the jump must not land on top of it"
+        );
+        assert!(layout.pending_preview.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_route_that_does_not_resolve_notifies_and_stays_put() {
         let mut layout = routing_layout();
         layout.navigate(&crate::route::Route::Bookmark("nope-nope".into()));
