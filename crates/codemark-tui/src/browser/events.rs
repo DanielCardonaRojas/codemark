@@ -525,7 +525,7 @@ impl BrowserLayout {
     /// repeats land every tick, so the synchronous render is deferred to
     /// [`maybe_update_pending_step_preview`] and runs once movement settles,
     /// rather than blocking the UI on every intermediate step.
-    fn debounce_step_preview(&mut self) {
+    pub(super) fn debounce_step_preview(&mut self) {
         if !self.right_pane.needs_preview_update {
             return;
         }

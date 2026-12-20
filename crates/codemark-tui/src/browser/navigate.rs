@@ -6,6 +6,7 @@
 //! on screen when it is followed.
 
 use super::BrowserLayout;
+use super::right_pane::StepTarget;
 use crate::route::Route;
 
 impl BrowserLayout {
@@ -39,6 +40,8 @@ impl BrowserLayout {
             self.notify(false, message);
             return;
         }
+        // An expanded Details pane hides the preview the route landed in.
+        self.details_pane_size = super::DetailsPaneSize::Regular;
         self.right_pane.focus_steps();
         self.set_focus(super::FocusArea::Main);
     }
@@ -50,43 +53,57 @@ impl BrowserLayout {
     ///
     /// The id is resolved against the whole database first, so a prefix that
     /// is too short or matches several bookmarks is reported rather than
-    /// silently opening whichever step happens to match first.
+    /// silently opening whichever step happens to match first. The step is
+    /// then found by full id in the collection on screen, identified by id
+    /// (collection names aren't unique).
     fn navigate_to_bookmark(&mut self, id: &str) -> Result<(), String> {
         let repo_root = self.right_pane.active_repo_root.clone();
-        let db = self.workspace.db_for(repo_root.as_deref());
-        let bookmark = db
+        let bookmark = self
+            .workspace
+            .db_for(repo_root.as_deref())
             .get_bookmark_by_prefix(id)
             .map_err(|e| format!("Could not open bookmark {id}: {e}"))?
             .ok_or_else(|| format!("No bookmark {id}"))?;
 
-        let step = self.right_pane.active_tour_name.clone().and_then(|tour_name| {
-            let collection = db.get_collection_by_name(&tour_name).ok().flatten()?;
-            let bookmarks = db.list_bookmarks_in_collection(&collection.id).unwrap_or_default();
-            let step = bookmarks.iter().position(|bm| bm.id == bookmark.id)?;
-            Some((tour_name, step))
-        });
-
         // A preview queued or still resolving for an earlier selection would
         // otherwise land on top of the destination.
         self.cancel_inflight_preview();
+
+        // An entered collection: page to the step already on screen.
+        if self.right_pane.show_step_of(&bookmark.id) {
+            self.debounce_step_preview();
+            return Ok(());
+        }
+
+        // A collection overview: enter that collection on the bookmark's step.
         let db = self.workspace.db_for(repo_root.as_deref());
-        match step {
-            Some((tour_name, step)) => {
-                tracing::debug!(
-                    target: "codemark::ui",
-                    collection = %tour_name,
-                    step,
-                    "route opens a collection step"
-                );
-                self.right_pane.load_tour_live_at(db, &tour_name, &mut self.session_cache, step);
-                // Only the opened step was resolved live; resolve the rest off
-                // the UI thread, as entering a collection does.
-                self.spawn_collection_live_resolve();
-            }
-            None => {
-                tracing::debug!(target: "codemark::ui", id = %bookmark.id, "route opens a bookmark");
-                self.right_pane.load_bookmark_live(db, &bookmark.id, &mut self.session_cache);
-            }
+        if self.right_pane.overview_active
+            && let Some(collection_id) = self.right_pane.active_collection_id.clone()
+            && let Some(collection) = db.get_collection_by_id(&collection_id).ok().flatten()
+            && self.right_pane.load_collection_live_at(
+                db,
+                &collection,
+                &mut self.session_cache,
+                StepTarget::Bookmark(&bookmark.id),
+            )
+        {
+            tracing::debug!(
+                target: "codemark::ui",
+                collection = %collection.name,
+                id = %bookmark.id,
+                "route opens a collection step"
+            );
+            // Only the opened step was resolved live; resolve the rest off
+            // the UI thread, as entering a collection does.
+            self.spawn_collection_live_resolve();
+            return Ok(());
+        }
+
+        tracing::debug!(target: "codemark::ui", id = %bookmark.id, "route opens a bookmark");
+        self.right_pane.load_bookmark_live(db, &bookmark.id, &mut self.session_cache);
+        // Deleted between the lookup and the load: the pane was cleared.
+        if self.right_pane.active_bookmark_id.as_deref() != Some(bookmark.id.as_str()) {
+            return Err(format!("Bookmark {id} no longer exists"));
         }
         Ok(())
     }
@@ -102,6 +119,10 @@ impl BrowserLayout {
         self.cancel_inflight_preview();
         let db = self.workspace.db_for(repo_root.as_deref());
         self.right_pane.load_collection_overview(db, &collection.id);
+        // Deleted between the lookup and the load: the pane was cleared.
+        if self.right_pane.active_collection_id.as_deref() != Some(collection.id.as_str()) {
+            return Err(format!("Collection {id} no longer exists"));
+        }
         Ok(())
     }
 }

@@ -5414,6 +5414,41 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_route_keeps_the_shown_collection_when_names_collide() {
+        let mut layout = routing_layout();
+        // Another collection by the same name, holding the linked bookmark
+        // too. The overview on screen is `col-start`'s.
+        layout.db().insert_collection(&e2e_collection("col-dup", "StartupTour")).expect("dup");
+        layout.db().add_to_collection("col-dup", &["bm-second".into()]).expect("dup step");
+        layout.navigate(&crate::route::Route::Bookmark("bm-second".into()));
+
+        assert!(!layout.right_pane.overview_active, "entered the collection");
+        assert_eq!(layout.right_pane.pager_total, 2, "col-start's two steps, not col-dup's one");
+        assert_eq!(layout.right_pane.pager_current, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_route_inside_an_entered_collection_pages_to_the_step() {
+        let mut layout = routing_layout();
+        layout.navigate(&crate::route::Route::Bookmark("bm-second".into()));
+        assert_eq!(layout.right_pane.pager_current, 1);
+
+        layout.navigate(&crate::route::Route::Bookmark("bm-start".into()));
+        assert!(!layout.right_pane.overview_active);
+        assert_eq!(layout.right_pane.active_tour_name.as_deref(), Some("StartupTour"));
+        assert_eq!(layout.right_pane.pager_current, 0, "paged back to step 1");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn following_a_route_collapses_expanded_details() {
+        let mut layout = routing_layout();
+        layout.details_pane_size = DetailsPaneSize::Full;
+        layout.navigate(&crate::route::Route::Bookmark("bm-loner".into()));
+
+        assert_eq!(layout.details_pane_size, DetailsPaneSize::Regular, "the preview is visible");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_ambiguous_route_prefix_notifies_instead_of_opening_a_step() {
         let mut layout = routing_layout();
         // `bm-s` matches both steps, `bm-start` and `bm-second`.
