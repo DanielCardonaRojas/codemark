@@ -252,6 +252,15 @@ pub(crate) fn render_bookmark_markdown_at(
     }
 }
 
+/// Which step [`RightPane::load_collection_live_at`] opens a collection on.
+#[derive(Debug, Clone, Copy)]
+pub enum StepTarget<'a> {
+    /// The step at this position (clamped to the last step).
+    Index(usize),
+    /// The step holding the bookmark with this full id.
+    Bookmark(&'a str),
+}
+
 impl RightPane {
     /// Create a new right pane.
     pub fn new(db: &Database) -> Self {
@@ -1207,13 +1216,35 @@ impl RightPane {
             self.clear_preview_state(db);
             return;
         };
+        self.load_collection_live_at(db, &collection, session_cache, StepTarget::Index(step));
+    }
 
+    /// [`Self::load_tour_live_at`] for a collection already looked up (names
+    /// aren't unique, so a caller holding the collection keeps its identity),
+    /// opening on `target`. With [`StepTarget::Bookmark`] the step is found
+    /// in the same list the steps are built from; a bookmark that isn't one
+    /// of them leaves the pane untouched and returns `false`.
+    pub fn load_collection_live_at(
+        &mut self,
+        db: &Database,
+        collection: &codemark_core::engine::bookmark::Collection,
+        session_cache: &mut HashMap<CodemarkLanguage, ParseCache>,
+        target: StepTarget<'_>,
+    ) -> bool {
         let Ok(bookmarks) = db.list_bookmarks_in_collection(&collection.id) else {
             self.clear_preview_state(db);
-            return;
+            return false;
         };
+        let step = match target {
+            StepTarget::Index(step) => step,
+            StepTarget::Bookmark(id) => match bookmarks.iter().position(|bm| bm.id == id) {
+                Some(step) => step,
+                None => return false,
+            },
+        };
+        let tour_name = collection.name.as_str();
 
-        let checkout = self.worktrees(db).checkout_for_collection(&collection);
+        let checkout = self.worktrees(db).checkout_for_collection(collection);
         tracing::debug!(
             target: "codemark::git",
             collection = %collection.name,
@@ -1229,7 +1260,7 @@ impl RightPane {
 
         if new_steps.is_empty() {
             self.clear_preview_state(db);
-            return;
+            return false;
         }
 
         // Resolve only the step being opened live so the initially-shown code +
@@ -1253,6 +1284,7 @@ impl RightPane {
         // open collection is dropped when it arrives.
         self.invalidate_pending_step_resolution();
         self.update_preview(db);
+        true
     }
 
     /// Build a step from persisted data only — the bookmark's stored resolutions
@@ -2355,6 +2387,24 @@ impl RightPane {
         !self.overview_active && self.pager_total > 1
     }
 
+    /// In an entered collection, page to the step holding bookmark `id` (a
+    /// full id). Returns `false`, changing nothing, when no step on screen
+    /// holds it.
+    pub fn show_step_of(&mut self, id: &str) -> bool {
+        if self.overview_active || self.active_tour_name.is_none() {
+            return false;
+        }
+        let Some(step) = self.steps_data.iter().position(|s| s.bookmark.id == id) else {
+            return false;
+        };
+        if step != self.pager_current {
+            self.pager_current = step;
+            self.needs_preview_update = true;
+        }
+        tracing::debug!(target: "codemark::ui", step, "paged to a linked step");
+        true
+    }
+
     /// Page one step forward or back, clamped to the collection's ends.
     pub fn page_step(&mut self, forward: bool) {
         if forward && self.pager_current + 1 < self.pager_total {
@@ -2606,6 +2656,19 @@ impl RightPane {
             (RightPaneFocus::Steps, _) => self.focus_details(),
             (RightPaneFocus::Details, _) => self.focus_steps(),
         }
+    }
+
+    /// Take the `codemark://` link last followed in any of this pane's
+    /// markdown panels (the overview, the Info tab, Details or Comments), for
+    /// the browser to navigate to. Only one panel has focus, so at most one
+    /// holds a route.
+    pub fn take_route(&mut self) -> Option<String> {
+        let tabs = self.steps.panels.iter_mut().chain(self.details.panels.iter_mut());
+        let mut markdown = tabs.filter_map(|panel| match panel {
+            crate::browser::TabContent::Markdown(md) => Some(md),
+            _ => None,
+        });
+        self.overview.take_route().or_else(|| markdown.find_map(MarkdownPanel::take_route))
     }
 
     /// Whether the currently visible main preview panel supports link

@@ -398,6 +398,9 @@ pub struct CollectionStepTemplateContext {
     pub index: usize,
     /// Short bookmark ID (first 8 chars) for drilling into the bookmark
     pub id: String,
+    /// Full bookmark ID, for links (`codemark://bookmark/{{full_id}}`): a
+    /// short id can be shared by another bookmark and make the link ambiguous.
+    pub full_id: String,
     /// File path
     pub file_path: String,
     /// Just the filename
@@ -488,6 +491,7 @@ impl CollectionStepTemplateContext {
         CollectionStepTemplateContext {
             index,
             id: short_id_value(&bm.id),
+            full_id: bm.id.clone(),
             file_path: bm.file_path.clone(),
             file_name,
             language: bm.language.clone(),
@@ -1226,7 +1230,10 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(output.contains("`login.rs`"), "the step is still listed:\n{output}");
+        assert!(
+            output.contains("[`login.rs`](codemark://bookmark/bm-1abcdef0)"),
+            "the step is listed, linking to its bookmark:\n{output}"
+        );
         assert!(
             !output.contains("First paragraph") && !output.contains("originally on"),
             "comments stay out of the default overview:\n{output}"

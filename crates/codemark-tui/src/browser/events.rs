@@ -525,7 +525,7 @@ impl BrowserLayout {
     /// repeats land every tick, so the synchronous render is deferred to
     /// [`maybe_update_pending_step_preview`] and runs once movement settles,
     /// rather than blocking the UI on every intermediate step.
-    fn debounce_step_preview(&mut self) {
+    pub(super) fn debounce_step_preview(&mut self) {
         if !self.right_pane.needs_preview_update {
             return;
         }
@@ -2426,7 +2426,8 @@ impl BrowserLayout {
                     FocusArea::Main => {
                         let handled = self.right_pane.handle_event(event);
                         self.debounce_step_preview();
-                        handled
+                        // `Enter` on a `codemark://` link navigates inside the TUI.
+                        self.follow_pending_route() || handled
                     }
                     // Unreachable: should_handle_keybindings() returns false in
                     // filter mode, so the early return on line 668 fires first.

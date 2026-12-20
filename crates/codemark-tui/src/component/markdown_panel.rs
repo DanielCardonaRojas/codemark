@@ -67,6 +67,10 @@ pub struct MarkdownPanel {
     /// Where the last search jump landed, `(line, char column)`: the next
     /// `n` / `N` (or a longer query) searches from there.
     search_anchor: Option<(usize, usize)>,
+    /// A `codemark://` link followed with `Enter`, waiting for the owner to
+    /// take it with [`Self::take_route`] and navigate. Internal links never
+    /// reach `open_link`.
+    pending_route: Option<String>,
 }
 
 impl Default for MarkdownPanel {
@@ -83,6 +87,7 @@ impl Default for MarkdownPanel {
             open_link: open_in_browser,
             search: std::cell::RefCell::default(),
             search_anchor: None,
+            pending_route: None,
         }
     }
 }
@@ -172,19 +177,32 @@ impl MarkdownPanel {
         self.focused_link_index
     }
 
-    /// Open the currently focused link in the system browser. Returns whether a
-    /// link was opened.
+    /// Follow the currently focused link. An internal `codemark://` link is
+    /// held for the owner to navigate to (see [`Self::take_route`]); any other
+    /// link opens in the system browser. Returns whether a link was followed.
     fn open_focused_link(&mut self) -> bool {
         let url = self
             .focused_link_index
             .and_then(|idx| self.links.borrow().get(idx).map(|l| l.url.clone()));
         match url {
+            Some(url) if crate::route::Route::is_internal(&url) => {
+                tracing::debug!(target: "codemark::ui", %url, "following internal link");
+                self.pending_route = Some(url);
+                true
+            }
             Some(url) => {
                 (self.open_link)(&url);
                 true
             }
             None => false,
         }
+    }
+
+    /// Take the `codemark://` URL of the internal link last followed with
+    /// `Enter`, if any. The raw URL (not a parsed route) so the navigator can
+    /// report a malformed link instead of it silently doing nothing.
+    pub fn take_route(&mut self) -> Option<String> {
+        self.pending_route.take()
     }
 
     /// Scroll so the focused link's line sits within the viewport. Uses the
@@ -1329,6 +1347,19 @@ mod tests {
         press(&mut panel, KeyCode::Char('n')); // focus the link
         assert!(press(&mut panel, KeyCode::Enter));
         OPENED.with(|o| assert_eq!(o.borrow().as_slice(), ["https://home.test".to_string()]));
+    }
+
+    #[test]
+    fn enter_holds_an_internal_link_as_a_route_instead_of_opening_it() {
+        let mut panel = link_panel("[web](https://web.test) [step](codemark://bookmark/1a2b3c4d)");
+        assert_eq!(panel.take_route(), None);
+
+        press(&mut panel, KeyCode::Char('N')); // focus the last link
+        assert!(press(&mut panel, KeyCode::Enter));
+        OPENED.with(|o| assert!(o.borrow().is_empty(), "internal link reached the browser"));
+        assert_eq!(panel.take_route().as_deref(), Some("codemark://bookmark/1a2b3c4d"));
+        // Taking it consumes it.
+        assert_eq!(panel.take_route(), None);
     }
 
     #[test]
