@@ -2608,6 +2608,19 @@ impl RightPane {
         }
     }
 
+    /// Take the `codemark://` link last followed in any of this pane's
+    /// markdown panels (the overview, the Info tab, Details or Comments), for
+    /// the browser to navigate to. Only one panel has focus, so at most one
+    /// holds a route.
+    pub fn take_route(&mut self) -> Option<String> {
+        let tabs = self.steps.panels.iter_mut().chain(self.details.panels.iter_mut());
+        let mut markdown = tabs.filter_map(|panel| match panel {
+            crate::browser::TabContent::Markdown(md) => Some(md),
+            _ => None,
+        });
+        self.overview.take_route().or_else(|| markdown.find_map(MarkdownPanel::take_route))
+    }
+
     /// Whether the currently visible main preview panel supports link
     /// navigation (`n`/`N`). Only markdown panels render links; the code preview
     /// (Steps) and query (Query) tabs do not, so the status bar and help popup

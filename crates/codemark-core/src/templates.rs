@@ -1226,7 +1226,10 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(output.contains("`login.rs`"), "the step is still listed:\n{output}");
+        assert!(
+            output.contains("[`login.rs`](codemark://bookmark/bm-1abcd)"),
+            "the step is listed, linking to its bookmark:\n{output}"
+        );
         assert!(
             !output.contains("First paragraph") && !output.contains("originally on"),
             "comments stay out of the default overview:\n{output}"

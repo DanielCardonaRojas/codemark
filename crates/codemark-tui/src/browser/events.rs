@@ -2426,7 +2426,8 @@ impl BrowserLayout {
                     FocusArea::Main => {
                         let handled = self.right_pane.handle_event(event);
                         self.debounce_step_preview();
-                        handled
+                        // `Enter` on a `codemark://` link navigates inside the TUI.
+                        self.follow_pending_route() || handled
                     }
                     // Unreachable: should_handle_keybindings() returns false in
                     // filter mode, so the early return on line 668 fires first.

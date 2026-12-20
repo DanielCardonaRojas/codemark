@@ -13,6 +13,7 @@ mod events;
 mod inline_threads;
 mod left_pane;
 mod mention_complete;
+mod navigate;
 mod right_pane;
 mod search;
 mod tabbed_panel;
@@ -5356,6 +5357,71 @@ mod tests {
         assert_eq!(layout.focus(), FocusArea::Main);
         assert_eq!(layout.right_pane.active_tour_name.as_deref(), Some("StartupTour"));
         assert!(!layout.right_pane.overview_active, "steps flow, not the overview");
+    }
+
+    /// [`startup_layout`] with a second step (`bm-second`) in `StartupTour`
+    /// and a bookmark in no collection (`bm-loner`), showing the overview
+    /// with focus on it.
+    fn routing_layout() -> BrowserLayout {
+        let mut layout = startup_layout();
+        for id in ["bm-second", "bm-loner"] {
+            layout
+                .db()
+                .insert_bookmark(&e2e_bookmark(id, &format!("fn {id}"), "src/start.rs"))
+                .expect("seed bookmark");
+        }
+        layout.db().add_to_collection("col-start", &["bm-second".into()]).expect("add step");
+        layout.set_focus(FocusArea::ContentPanel);
+        let area = Rect::new(0, 0, 160, 40);
+        layout.render(area, &mut Buffer::empty(area));
+        assert!(layout.right_pane.overview_active, "collection overview shown");
+        layout.set_focus(FocusArea::Main);
+        // The overview rendered before the extra step was seeded (and with
+        // whatever template is cached on disk), so give it the step links
+        // directly; the shipped template's links are covered in core.
+        layout.right_pane.overview.set_markdown(
+            "- [`start.rs`](codemark://bookmark/bm-start)\n- [`start.rs`](codemark://bookmark/bm-secon)\n",
+        );
+        layout
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enter_on_an_overview_step_link_opens_that_step() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut layout = routing_layout();
+        let press = |layout: &mut BrowserLayout, code| {
+            layout.handle_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+        };
+        // `N` focuses the last link: step 2.
+        press(&mut layout, KeyCode::Char('N'));
+        assert!(press(&mut layout, KeyCode::Enter));
+
+        assert!(!layout.right_pane.overview_active, "entered the collection");
+        assert_eq!(layout.right_pane.active_tour_name.as_deref(), Some("StartupTour"));
+        assert_eq!(layout.right_pane.pager_current, 1, "opened on the linked step");
+        assert_eq!(layout.focus(), FocusArea::Main);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_route_to_a_bookmark_outside_the_collection_opens_it_alone() {
+        let mut layout = routing_layout();
+        layout.navigate(&crate::route::Route::Bookmark("bm-loner".into()));
+
+        assert!(layout.pending_notification.is_none(), "{:?}", layout.pending_notification);
+        assert!(!layout.right_pane.overview_active);
+        assert_eq!(layout.right_pane.active_tour_name, None);
+        assert_eq!(layout.right_pane.active_bookmark_id.as_deref(), Some("bm-loner"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_route_that_does_not_resolve_notifies_and_stays_put() {
+        let mut layout = routing_layout();
+        layout.navigate(&crate::route::Route::Bookmark("nope-nope".into()));
+
+        assert!(layout.right_pane.overview_active, "still on the overview");
+        let note = layout.pending_notification.as_ref().expect("a notification");
+        assert!(!note.success);
+        assert!(note.message.contains("nope-nope"), "{}", note.message);
     }
 
     /// Clicking back into the terminal sends `FocusGained` before the click,

@@ -50,6 +50,6 @@
 ## Steps
 
 {{#each steps}}
-- **{{index}}.** `{{file_name}}`{{#if summary}} — {{summary}}{{/if}}
+- **{{index}}.** [`{{file_name}}`](codemark://bookmark/{{id}}){{#if summary}} — {{summary}}{{/if}}
 {{/each}}
 {{/if}}
