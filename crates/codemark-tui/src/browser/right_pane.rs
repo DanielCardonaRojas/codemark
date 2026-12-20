@@ -2099,6 +2099,23 @@ impl RightPane {
         matches!(panel, Some(crate::browser::TabContent::Preview(p)) if p.has_mode_to_escape())
     }
 
+    /// The code preview with focus (any tab showing one, in the steps or
+    /// details section): `Some(in_selection_mode)`, or `None` when keys go
+    /// elsewhere (the overview, a markdown tab, the comment list). Enter
+    /// toggles the preview's column cursor, so the help popup reads this.
+    pub fn focused_preview_selection_mode(&self) -> Option<bool> {
+        let panel = match self.focused {
+            _ if self.overview_active => return None,
+            RightPaneFocus::Steps => self.steps.panels.get(self.steps.tabs.selected_index()),
+            RightPaneFocus::Details => self.details.panels.get(self.details.tabs.selected_index()),
+            RightPaneFocus::Comments => return None,
+        };
+        match panel {
+            Some(crate::browser::TabContent::Preview(p)) => Some(p.in_selection_mode()),
+            _ => None,
+        }
+    }
+
     /// Whether the side panel's comment list has focus: keys pick threads
     /// there, and `r` / `d` act on the picked one.
     pub fn rail_has_focus(&self) -> bool {

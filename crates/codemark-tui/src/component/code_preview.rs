@@ -953,13 +953,19 @@ impl CodePreview {
         }
     }
 
-    /// Leave visual mode, keeping the column cursor where it is.
+    /// Whether the column cursor (selection mode) is on: Enter toggles it,
+    /// so the help popup describes Enter from this.
+    pub fn in_selection_mode(&self) -> bool {
+        self.selection_mode
+    }
+
     /// Whether Esc has a mode to leave here (visual selection or the column
     /// cursor), which it does before clearing a `/` search.
     pub fn has_mode_to_escape(&self) -> bool {
         self.visual_anchor.is_some() || self.selection_mode
     }
 
+    /// Leave visual mode, keeping the column cursor where it is.
     pub fn exit_visual(&mut self) {
         self.visual_anchor = None;
     }

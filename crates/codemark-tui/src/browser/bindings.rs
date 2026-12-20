@@ -123,12 +123,9 @@ impl BrowserLayout {
             }
             FocusArea::Main => {
                 // On a collection/tour overview Enter enters the bookmarks flow;
-                // otherwise it goes to the step or opens a focused link.
-                if self.right_pane.overview_active {
-                    bindings.push(("Enter", "Open collection / Open link"));
-                } else {
-                    bindings.push(("Enter", "Go to step / Open link"));
-                }
+                // in a code preview it toggles the column cursor; otherwise it
+                // goes to the step or opens a focused link.
+                bindings.push(("Enter", self.main_enter_description()));
                 bindings.push(("o", "Open in editor"));
                 if self.code_preview_focused() {
                     bindings.push(("c", "Comment on code / selection"));
@@ -207,6 +204,20 @@ impl BrowserLayout {
         }
 
         bindings
+    }
+
+    /// What Enter does with the right pane focused. Mirrors the key's routing:
+    /// the overview enters the collection (or opens a focused link), a code
+    /// preview toggles its column cursor, and a markdown tab opens a link.
+    fn main_enter_description(&self) -> &'static str {
+        if self.right_pane.overview_active {
+            return "Open collection / Open link";
+        }
+        match self.right_pane.focused_preview_selection_mode() {
+            Some(false) => "Column cursor (finer selection)",
+            Some(true) => "Back to line selection",
+            None => "Go to step / Open link",
+        }
     }
 
     /// Get context-aware bindings as KeyBinding structs.
@@ -355,7 +366,8 @@ impl BrowserLayout {
             }
             FocusArea::Main => {
                 bindings.push(
-                    KeyBinding::new("Enter", "Select Step").with_priority(HIDDEN_BINDING_PRIORITY),
+                    KeyBinding::new("Enter", self.main_enter_description())
+                        .with_priority(HIDDEN_BINDING_PRIORITY),
                 );
                 bindings.push(KeyBinding::new("o", "Open File").with_priority(85));
                 if self.code_preview_focused() {
