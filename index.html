@@ -177,7 +177,6 @@
         .install-note { font-size: 13px; color: var(--dim); padding: 10px 20px; border-top: 1px solid var(--line); }
         .install-foot { text-align: center; font-size: 13px; color: var(--dim); margin-top: 12px; }
 
-        .hero-media { margin: 64px auto 0; max-width: 1040px; }
 
         /* ---------- window frame for media & terminals ---------- */
         .window {
@@ -294,6 +293,8 @@
 
         /* agent video */
         .agent-video { margin: 0 0 56px; }
+        .hero-video { margin: 8px auto 56px; max-width: 1120px; }
+        .dash-demo { max-width: 1040px; margin: 0 auto 120px; }
         .agent-video .video-frame {
             border-radius: 12px; overflow: hidden; border: 1px solid var(--line-strong);
             box-shadow: 0 0 0 1px rgba(127,224,201,.10), 0 40px 120px -40px rgba(127,224,201,.28), 0 30px 80px -30px rgba(0,0,0,.9);
@@ -390,6 +391,14 @@
             <a href="/codemark/docs/" class="btn">Read the docs</a>
             <a href="https://github.com/DanielCardonaRojas/codemark" target="_blank" rel="noopener" class="btn">★ Star on GitHub</a>
         </div>
+            <figure class="agent-video hero-video">
+            <div class="video-frame">
+                <video data-inview autoplay muted loop playsinline preload="auto" poster="./agent-demo-poster.jpg" width="1600" height="992" aria-label="Claude Code maps a flow into a codemark collection that appears live in the dashboard, then answers a comment left on the code">
+                    <source src="./agent-demo.mp4" type="video/mp4">
+                </video>
+            </div>
+            <figcaption>A real session: Claude Code (left) maps <code>codemark tour push</code> into a collection that appears live in the dashboard (right). A comment on the upload call mentions <code>@push-flow</code>, and Claude's answer lands in the thread.</figcaption>
+        </figure>
 
         <div class="install" id="install" data-install>
             <div class="install-box">
@@ -424,12 +433,6 @@
             <p class="install-foot">One binary for macOS, Linux &amp; Windows: the CLI and the <code>codemark tui</code> dashboard. SQLite bundled.</p>
         </div>
 
-        <div class="hero-media">
-            <div class="window glow">
-                <div class="window-bar"><i></i><i></i><i></i><span>codemark tui</span></div>
-                <img src="./codemark_tui_demo.gif" alt="Browsing bookmarks in the Codemark dashboard: navigating panes, previewing resolved code, and switching collections" width="2100" height="1290">
-            </div>
-        </div>
     </div>
 </header>
 
@@ -475,6 +478,10 @@
             <div class="eyebrow">the dashboard</div>
             <h2>A command center for <span class="soft">your code's memory.</span></h2>
             <p><code>codemark tui</code> is a keyboard-driven dashboard in the spirit of lazygit. It refreshes live when your agent writes a bookmark.</p>
+        </div>
+        <div class="window glow dash-demo">
+            <div class="window-bar"><i></i><i></i><i></i><span>codemark tui</span></div>
+            <img src="./codemark_tui_demo.gif" alt="Browsing bookmarks in the Codemark dashboard: navigating panes, previewing resolved code, and switching collections" loading="lazy" width="2100" height="1290">
         </div>
 
         <div class="rows">
@@ -570,14 +577,6 @@
             <h2>Context your agent <span class="soft">doesn't have to rebuild.</span></h2>
             <p>Your agent bookmarks what it learns as it explores, groups it into a collection, and reloads it next session, even after the code has moved.</p>
         </div>
-        <figure class="agent-video">
-            <div class="video-frame">
-                <video data-inview muted loop playsinline preload="none" poster="./agent-demo-poster.jpg" width="1600" height="992" aria-label="Claude Code maps a flow into a codemark collection that appears live in the dashboard, then answers a comment left on the code">
-                    <source src="./agent-demo.mp4" type="video/mp4">
-                </video>
-            </div>
-            <figcaption>A real session: Claude Code (left) maps <code>codemark tour push</code> into a collection that appears live in the dashboard (right). A comment on the upload call mentions <code>@push-flow</code>, and Claude's answer lands in the thread.</figcaption>
-        </figure>
         <div class="grid" style="margin-bottom:16px">
             <div class="card"><div class="glyph">≈</div><h3>Fewer tokens on rediscovery</h3><p>Instead of grepping and re-reading files to rebuild its map of a flow, the agent loads a collection: exact locations, already resolved, with the notes it left last time. Its context goes to the task, not the search.</p></div>
             <div class="card"><div class="glyph">#</div><h3>The whole story of a flow</h3><p>A collection keeps the prompt that started it, plus links to the PRs, issues, docs, discussions, dashboards and artifacts around it, so the next session gets the why along with the where.</p></div>
