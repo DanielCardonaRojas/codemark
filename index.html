@@ -3,8 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Codemark | The navigation layer for your knowledge base</title>
-    <meta name="description" content="Codemark is the missing navigation layer for your knowledge base. Structural, self-healing bookmarks that survive refactors. Built on tree-sitter for AI agents, code audits, and developer knowledge management.">
+    <title>Codemark | Code bookmarks that survive the refactor</title>
+    <meta name="description" content="Codemark bookmarks code by structure, not line number. Tree-sitter bookmarks that survive refactors, with collections, anchored comment threads, a terminal dashboard, and live threads with your AI coding agents.">
 
     <!-- Fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -156,8 +156,20 @@
             right: 0.75rem;
             z-index: 10;
         }
+
+        /* Demo gallery: thumbnail until clicked, then the GIF */
+        .demo-media { position: relative; display: block; width: 100%; padding: 0; border: 0; background: none; cursor: pointer; }
+        .demo-play {
+            position: absolute; inset: 0; margin: auto; width: 3.25rem; height: 3.25rem;
+            display: flex; align-items: center; justify-content: center; padding-left: 0.2rem;
+            border-radius: 9999px; background: rgba(10,10,11,0.72); color: #fdba74;
+            border: 1px solid rgba(251,146,60,0.45); font-size: 1.1rem; transition: transform 0.15s, background 0.15s;
+        }
+        .demo-media:hover .demo-play { transform: scale(1.08); background: rgba(249,115,22,0.85); color: #0a0a0b; }
+        .demo.is-playing .demo-play { display: none; }
+        .demo.is-playing img { aspect-ratio: auto; object-fit: contain; }
     </style>
-</head>
+
 <body class="antialiased selection:bg-primary-500 selection:text-white">
 
     <!-- Navigation -->
@@ -172,10 +184,11 @@
                 </a>
                 <div class="hidden md:flex items-center space-x-8">
                     <a href="#dashboard" class="text-sm text-zinc-400 hover:text-white transition-colors">Dashboard</a>
+                    <a href="#comments" class="text-sm text-zinc-400 hover:text-white transition-colors">Comments</a>
+                    <a href="#agents" class="text-sm text-zinc-400 hover:text-white transition-colors">Agents</a>
                     <a href="#features" class="text-sm text-zinc-400 hover:text-white transition-colors">Features</a>
                     <a href="#sharing" class="text-sm text-zinc-400 hover:text-white transition-colors">Sharing</a>
                     <a href="/codemark/docs/" class="text-sm text-zinc-400 hover:text-white transition-colors">Docs</a>
-                    <a href="#install" class="text-sm text-zinc-400 hover:text-white transition-colors">Install</a>
                     <a href="https://github.com/DanielCardonaRojas/codemark" target="_blank" class="text-sm text-zinc-400 hover:text-white transition-colors flex items-center gap-2">
                         <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                             <path fill-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" clip-rule="evenodd" />
@@ -190,27 +203,29 @@
     <!-- Hero -->
     <header class="relative overflow-hidden grid-glow">
         <div class="max-w-8xl mx-auto px-5 sm:px-8 pt-36 pb-20 sm:pt-44 sm:pb-28 text-center relative z-10">
-            <a href="https://crates.io/crates/codemark" target="_blank" class="inline-flex items-center gap-2 panel rounded-full px-4 py-1.5 text-xs text-zinc-300 mb-8 hover:border-primary-400/40 transition-colors">
+            <a href="https://github.com/DanielCardonaRojas/codemark/releases/latest" target="_blank" class="inline-flex items-center gap-2 panel rounded-full px-4 py-1.5 text-xs text-zinc-300 mb-8 hover:border-primary-400/40 transition-colors">
                 <span class="w-1.5 h-1.5 rounded-full bg-primary-400"></span>
-                Built on tree-sitter · Written in Rust
+                New: anchored comments &amp; live agent threads
+                <span class="text-zinc-500">→</span>
             </a>
 
             <h1 class="text-5xl md:text-7xl font-extrabold tracking-tight leading-[1.05] mb-7">
-                The missing<br class="hidden md:block"/>
-                <span class="em text-gradient text-6xl md:text-8xl">navigation layer</span><br class="hidden md:block"/>
-                for your knowledge base.
+                Bookmarks that<br class="hidden md:block"/>
+                <span class="em text-gradient text-6xl md:text-8xl">survive the refactor.</span>
             </h1>
 
             <p class="max-w-2xl mx-auto text-lg md:text-xl text-zinc-400 leading-relaxed mb-10">
-                Codemark turns the critical parts of your codebase into a searchable, shareable
-                <span class="text-zinc-200">map</span> of structural bookmarks that
-                <span class="text-zinc-200">survive refactors</span>, so you (and your agents) always
-                know where the important code lives.
+                Codemark remembers <span class="text-zinc-200">what</span> you marked (a function, a type, a block), not the line it was on.
+                Group bookmarks into tours, discuss them in comment threads, and let your agents
+                pick up exactly where the last session left off.
             </p>
 
             <div class="flex flex-wrap justify-center gap-3 mb-6">
                 <a href="#install" class="bg-primary-500 hover:bg-primary-400 text-black font-semibold px-7 py-3 rounded-lg transition-colors">
-                    Get started
+                    Install
+                </a>
+                <a href="/codemark/docs/" class="panel panel-hover text-white font-medium px-7 py-3 rounded-lg transition-colors">
+                    Read the docs
                 </a>
                 <a href="https://github.com/DanielCardonaRojas/codemark" target="_blank" class="panel panel-hover text-white font-medium px-7 py-3 rounded-lg transition-colors flex items-center gap-2">
                     <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" clip-rule="evenodd" /></svg>
@@ -221,7 +236,6 @@
             <!-- Tabbed installer -->
             <div id="install" class="max-w-2xl mx-auto mb-14 scroll-mt-24">
                 <div class="panel rounded-xl overflow-hidden text-left" data-install>
-                    <!-- Tab bar -->
                     <div class="flex flex-wrap gap-1 p-1.5 bg-white/[0.03] border-b hairline" role="tablist" aria-label="Installation methods">
                         <button class="install-tab is-active" data-tab="brew" role="tab" aria-selected="true">Homebrew</button>
                         <button class="install-tab" data-tab="script" role="tab" aria-selected="false">curl · sh</button>
@@ -230,13 +244,12 @@
                         <button class="install-tab" data-tab="cargo" role="tab" aria-selected="false">Cargo</button>
                     </div>
 
-                    <!-- Panels -->
                     <div class="install-panel" data-panel="brew" role="tabpanel">
                         <div class="relative bg-[#0d0d10]">
                             <button class="copy-btn copy-btn-float" data-copy aria-label="Copy command">Copy</button>
                             <pre class="!bg-transparent !m-0"><code class="language-bash">brew install DanielCardonaRojas/codemark/codemark</code></pre>
                         </div>
-                        <p class="text-zinc-500 text-xs px-6 py-3.5 border-t hairline">macOS &amp; Linux. Installs the CLI <em>and</em> the <code class="text-zinc-400">codemark tui</code> dashboard.</p>
+                        <p class="text-zinc-500 text-xs px-6 py-3.5 border-t hairline">macOS &amp; Linux.</p>
                     </div>
 
                     <div class="install-panel hidden" data-panel="script" role="tabpanel">
@@ -245,7 +258,7 @@
                             <pre class="!bg-transparent !m-0"><code class="language-bash">curl --proto '=https' --tlsv1.2 -LsSf \
   https://github.com/DanielCardonaRojas/codemark/releases/latest/download/codemark-cli-installer.sh | sh</code></pre>
                         </div>
-                        <p class="text-zinc-500 text-xs px-6 py-3.5 border-t hairline">macOS &amp; Linux. Installs the <code class="text-zinc-400">codemark</code> CLI from the latest GitHub release.</p>
+                        <p class="text-zinc-500 text-xs px-6 py-3.5 border-t hairline">macOS &amp; Linux. Installs the latest GitHub release.</p>
                     </div>
 
                     <div class="install-panel hidden" data-panel="powershell" role="tabpanel">
@@ -253,7 +266,7 @@
                             <button class="copy-btn copy-btn-float" data-copy aria-label="Copy command">Copy</button>
                             <pre class="!bg-transparent !m-0"><code class="language-bash">powershell -ExecutionPolicy Bypass -c "irm https://github.com/DanielCardonaRojas/codemark/releases/latest/download/codemark-cli-installer.ps1 | iex"</code></pre>
                         </div>
-                        <p class="text-zinc-500 text-xs px-6 py-3.5 border-t hairline">Windows (x86_64). Installs the <code class="text-zinc-400">codemark</code> CLI.</p>
+                        <p class="text-zinc-500 text-xs px-6 py-3.5 border-t hairline">Windows (x86_64).</p>
                     </div>
 
                     <div class="install-panel hidden" data-panel="mise" role="tabpanel">
@@ -261,7 +274,7 @@
                             <button class="copy-btn copy-btn-float" data-copy aria-label="Copy command">Copy</button>
                             <pre class="!bg-transparent !m-0"><code class="language-bash">mise use -g github:DanielCardonaRojas/codemark</code></pre>
                         </div>
-                        <p class="text-zinc-500 text-xs px-6 py-3.5 border-t hairline">Cross-platform via <a href="https://mise.jdx.dev" target="_blank" class="text-zinc-400 hover:text-primary-300 underline decoration-dotted">mise</a>. Installs the <code class="text-zinc-400">codemark</code> CLI.</p>
+                        <p class="text-zinc-500 text-xs px-6 py-3.5 border-t hairline">Cross-platform via <a href="https://mise.jdx.dev" target="_blank" class="text-zinc-400 hover:text-primary-300 underline decoration-dotted">mise</a>.</p>
                     </div>
 
                     <div class="install-panel hidden" data-panel="cargo" role="tabpanel">
@@ -269,15 +282,15 @@
                             <button class="copy-btn copy-btn-float" data-copy aria-label="Copy command">Copy</button>
                             <pre class="!bg-transparent !m-0"><code class="language-bash">cargo install --git https://github.com/DanielCardonaRojas/codemark codemark-cli</code></pre>
                         </div>
-                        <p class="text-zinc-500 text-xs px-6 py-3.5 border-t hairline">Build from source. Requires Rust 1.85+ (edition 2024). Add the dashboard with <code class="text-zinc-400">codemark-tui</code>.</p>
+                        <p class="text-zinc-500 text-xs px-6 py-3.5 border-t hairline">Build from source. Requires Rust 1.85+ (edition 2024).</p>
                     </div>
                 </div>
                 <p class="text-zinc-500 text-xs mt-3">
-                    Prebuilt binaries for <span class="text-zinc-300">macOS</span>, <span class="text-zinc-300">Linux</span> &amp; <span class="text-zinc-300">Windows</span>. SQLite bundled.
+                    One binary for <span class="text-zinc-300">macOS</span>, <span class="text-zinc-300">Linux</span> &amp; <span class="text-zinc-300">Windows</span>: the CLI and the <code class="text-zinc-300">codemark tui</code> dashboard. SQLite bundled.
                 </p>
             </div>
 
-            <!-- Terminal Mockup -->
+            <!-- Terminal Mockup (output captured from a real run) -->
             <div class="max-w-3xl mx-auto text-left rounded-xl overflow-hidden shadow-2xl shadow-black/50 border hairline bg-[#0d0d10]">
                 <div class="terminal-header px-4 py-3 flex items-center gap-2">
                     <div class="w-3 h-3 rounded-full bg-[#ff5f57]"></div>
@@ -286,45 +299,44 @@
                     <div class="ml-3 text-xs font-mono text-zinc-500">~/project · codemark</div>
                 </div>
                 <div class="p-1 overflow-x-auto">
-<pre class="!bg-transparent !m-0"><code class="language-bash"># Bookmark a function: captures its AST, not a line number
-$ codemark add --file src/auth.rs --range 42 --tag auth --note "Token validation"
-<span class="text-green-400">✔ Added bookmark 'a1b2c3d' for validate_token in src/auth.rs</span>
+<pre class="!bg-transparent !m-0"><code class="language-bash"># Bookmark a function: Codemark stores a tree-sitter query, not a line number
+$ codemark add --file src/auth.rs --range 3 --note "Token validation" --format line
+<span class="text-green-400">Bookmark created: e61de05c
+  Node type: function_item
+  Target: validate_token
+  Lines: 3-8</span>
 
-# Refactor happens... lines shift... the function is renamed...
+# Lines get added above it, and validate_token is renamed to verify_token...
 
-# Resolve: finds where the code lives *now*
-$ codemark show a1b2 --location
-<span class="text-sky-400">src/auth.rs:89:15</span> (Match: Relaxed)
-
-# Search by meaning, with local embeddings. No API key
-$ codemark search --semantic "database connection initialization"
-<span class="text-zinc-300">b8x9z2 | src/db.rs:12 | init_pool | score: 0.89</span></code></pre>
+# ...and the bookmark still finds it
+$ codemark show e61d --location --format line
+<span class="text-sky-400">e61de05c  ~/project/src/auth.rs:7  relaxed  Token validation</span></code></pre>
                 </div>
             </div>
 
             <div class="flex justify-center gap-3 mt-8 opacity-80">
-                <a href="https://crates.io/crates/codemark" target="_blank"><img src="https://img.shields.io/crates/v/codemark?color=fb923c&style=for-the-badge&logo=rust" alt="crates.io"></a>
+                <a href="https://github.com/DanielCardonaRojas/codemark/releases/latest" target="_blank"><img src="https://img.shields.io/github/v/release/DanielCardonaRojas/codemark?label=release&color=fb923c&style=for-the-badge&sort=semver" alt="Latest release"></a>
                 <a href="https://github.com/DanielCardonaRojas/codemark/blob/main/LICENSE" target="_blank"><img src="https://img.shields.io/badge/license-MIT-3f3f46?style=for-the-badge" alt="license"></a>
             </div>
         </div>
     </header>
 
-    <!-- Native Dashboard / TUI Screenshots -->
+    <!-- Native Dashboard -->
     <section id="dashboard" class="py-24 sm:py-32 border-t hairline">
         <div class="max-w-8xl mx-auto px-5 sm:px-8">
             <div class="max-w-2xl mb-14">
-                <p class="eyebrow mb-3">Native Dashboard</p>
+                <p class="eyebrow mb-3">The dashboard</p>
                 <h2 class="text-3xl md:text-5xl font-bold tracking-tight mb-5">
                     A command center for <span class="em text-primary-400">your code's memory.</span>
                 </h2>
                 <p class="text-zinc-400 text-lg leading-relaxed">
-                    Codemark ships with a built-in, keyboard-driven TUI inspired by <code class="text-zinc-300">lazygit</code>.
-                    Browse bookmarks, preview resolved code, run queries, and switch collections, all without leaving the terminal.
+                    <code class="text-zinc-300">codemark tui</code> is a keyboard-driven dashboard in the spirit of <code class="text-zinc-300">lazygit</code>.
+                    Browse bookmarks and tours across repos, step through resolved code with syntax highlighting,
+                    and see each bookmark's health at a glance. It refreshes live when your agent writes a new bookmark.
                 </p>
             </div>
 
-            <!-- Main screenshot -->
-            <div class="panel rounded-xl overflow-hidden shadow-2xl shadow-black/50 mb-6 max-w-4xl mx-auto">
+            <div class="panel rounded-xl overflow-hidden shadow-2xl shadow-black/50 mb-10 max-w-5xl mx-auto">
                 <div class="terminal-header px-4 py-2.5 flex items-center gap-2">
                     <div class="w-2.5 h-2.5 rounded-full bg-[#ff5f57]"></div>
                     <div class="w-2.5 h-2.5 rounded-full bg-[#febc2e]"></div>
@@ -334,22 +346,137 @@ $ codemark search --semantic "database connection initialization"
                 <img src="./codemark_tui_demo.gif" alt="Browsing bookmarks in the Codemark TUI: navigating panes, previewing resolved code, and switching collections" class="w-full block">
             </div>
 
-            <!-- Two secondary screenshots: built-in themes -->
-            <div class="grid md:grid-cols-2 gap-6">
-                <figure class="panel rounded-xl overflow-hidden shadow-xl shadow-black/40">
-                    <img src="./codemark_tui_theme_catppuccin-mocha.png" alt="Codemark TUI with the Catppuccin Mocha theme" class="w-full block">
-                    <figcaption class="px-5 py-4 border-t hairline">
-                        <span class="font-semibold text-zinc-200">Catppuccin Mocha</span>
-                        <span class="text-zinc-500 text-sm block mt-1">Built-in color schemes re-theme the whole interface, code preview and UI chrome alike.</span>
-                    </figcaption>
+            <!-- Demo gallery: thumbnails swap to the GIF on click -->
+            <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-6">
+                <figure class="demo panel rounded-xl overflow-hidden" data-gif="./codemark_tui_search.gif">
+                    <button class="demo-media" aria-label="Play search demo"><img src="./codemark_tui_search_thumb.png" alt="Searching bookmarks in the TUI" loading="lazy" class="w-full block aspect-[16/10] object-cover object-top"><span class="demo-play">▶</span></button>
+                    <figcaption class="px-5 py-4 border-t hairline"><span class="font-semibold text-zinc-200">Search by text or meaning</span><span class="text-zinc-500 text-sm block mt-1">Full-text and semantic search over bookmarks and collections, across several repos at once.</span></figcaption>
                 </figure>
-                <figure class="panel rounded-xl overflow-hidden shadow-xl shadow-black/40">
-                    <img src="./codemark_tui_theme_everforest-dark.png" alt="Codemark TUI with the Everforest Dark theme" class="w-full block">
-                    <figcaption class="px-5 py-4 border-t hairline">
-                        <span class="font-semibold text-zinc-200">Everforest Dark</span>
-                        <span class="text-zinc-500 text-sm block mt-1">Set <code class="text-zinc-300">tui.theme</code> in your config or via <code class="text-zinc-300">CODEMARK_TUI_THEME</code> to switch.</span>
-                    </figcaption>
+                <figure class="demo panel rounded-xl overflow-hidden" data-gif="./codemark_tui_preview_find.gif">
+                    <button class="demo-media" aria-label="Play find-in-preview demo"><img src="./codemark_tui_preview_find_thumb.png" alt="Finding text inside the code preview" loading="lazy" class="w-full block aspect-[16/10] object-cover object-top"><span class="demo-play">▶</span></button>
+                    <figcaption class="px-5 py-4 border-t hairline"><span class="font-semibold text-zinc-200">Find in the preview</span><span class="text-zinc-500 text-sm block mt-1">Vim-style <code class="text-zinc-300">/</code> search, a column cursor, sticky scope headers, and mouse select-to-copy.</span></figcaption>
                 </figure>
+                <figure class="demo panel rounded-xl overflow-hidden" data-gif="./codemark_tui_filter.gif">
+                    <button class="demo-media" aria-label="Play filter demo"><img src="./codemark_tui_filter_thumb.png" alt="Filtering bookmarks by tag" loading="lazy" class="w-full block aspect-[16/10] object-cover object-top"><span class="demo-play">▶</span></button>
+                    <figcaption class="px-5 py-4 border-t hairline"><span class="font-semibold text-zinc-200">Filter &amp; tag</span><span class="text-zinc-500 text-sm block mt-1">Narrow by tag, sort lists, and create, rename or delete tags from the Tags tab.</span></figcaption>
+                </figure>
+                <figure class="demo panel rounded-xl overflow-hidden" data-gif="./codemark_tui_move_collection.gif">
+                    <button class="demo-media" aria-label="Play move collection demo"><img src="./codemark_tui_move_collection_thumb.png" alt="Moving a collection to another branch" loading="lazy" class="w-full block aspect-[16/10] object-cover object-top"><span class="demo-play">▶</span></button>
+                    <figcaption class="px-5 py-4 border-t hairline"><span class="font-semibold text-zinc-200">Follow your branches</span><span class="text-zinc-500 text-sm block mt-1">Copy or move a collection to another branch, or read it from the worktree that branch is checked out in.</span></figcaption>
+                </figure>
+                <figure class="demo panel rounded-xl overflow-hidden" data-gif="./codemark_tui_single_column.gif">
+                    <button class="demo-media" aria-label="Play single-column layout demo"><img src="./codemark_tui_single_column_thumb.png" alt="Single-column layout for narrow splits" loading="lazy" class="w-full block aspect-[16/10] object-cover object-top"><span class="demo-play">▶</span></button>
+                    <figcaption class="px-5 py-4 border-t hairline"><span class="font-semibold text-zinc-200">Layouts for any split</span><span class="text-zinc-500 text-sm block mt-1">Side-by-side, full-width list or preview, and a single-column layout for a narrow pane next to your agent.</span></figcaption>
+                </figure>
+                <figure class="demo panel rounded-xl overflow-hidden" data-gif="./codemark_tui_settings.gif">
+                    <button class="demo-media" aria-label="Play settings demo"><img src="./codemark_tui_settings_thumb.png" alt="Settings and theme picker" loading="lazy" class="w-full block aspect-[16/10] object-cover object-top"><span class="demo-play">▶</span></button>
+                    <figcaption class="px-5 py-4 border-t hairline"><span class="font-semibold text-zinc-200">26 built-in themes</span><span class="text-zinc-500 text-sm block mt-1">Catppuccin, Dracula, Nord, gruvbox and more re-theme the whole interface. Switch them from Settings.</span></figcaption>
+                </figure>
+            </div>
+            <p class="text-zinc-500 text-sm mt-6">Click a demo to play it. Needs a <a href="https://www.nerdfonts.com/" target="_blank" class="text-zinc-300 underline decoration-dotted hover:text-primary-300">Nerd Font</a> for the icons.</p>
+        </div>
+    </section>
+
+    <!-- Anchored comments -->
+    <section id="comments" class="py-24 sm:py-32 border-t hairline bg-white/[0.015]">
+        <div class="max-w-8xl mx-auto px-5 sm:px-8">
+            <div class="lg:flex items-center gap-16">
+                <div class="lg:w-5/12 mb-12 lg:mb-0">
+                    <p class="eyebrow mb-3">Anchored comments</p>
+                    <h2 class="text-3xl md:text-5xl font-bold tracking-tight mb-6">Code review that <span class="em text-primary-400">stays put.</span></h2>
+                    <p class="text-zinc-400 text-lg mb-8 leading-relaxed">
+                        Leave a comment thread on a bookmark, or on one line inside it. Each comment is anchored to the code it's about,
+                        so it follows that code when the lines around it change.
+                    </p>
+                    <ul class="space-y-5">
+                        <li class="flex items-start gap-3">
+                            <svg class="w-5 h-5 mt-0.5 text-primary-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
+                            <div><span class="font-semibold text-zinc-100">Beside the code.</span> <span class="text-zinc-400">Threads sit next to the lines they point at in the dashboard, with markdown rendering.</span></div>
+                        </li>
+                        <li class="flex items-start gap-3">
+                            <svg class="w-5 h-5 mt-0.5 text-primary-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
+                            <div><span class="font-semibold text-zinc-100">Humans and agents.</span> <span class="text-zinc-400">Select a range with <code class="text-zinc-300">v</code> and press <code class="text-zinc-300">c</code>, or let your agent comment from the CLI.</span></div>
+                        </li>
+                        <li class="flex items-start gap-3">
+                            <svg class="w-5 h-5 mt-0.5 text-primary-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
+                            <div><span class="font-semibold text-zinc-100">Reply, edit, re-anchor.</span> <span class="text-zinc-400">Threads are first-class: reply, edit, delete, or point a comment at new code.</span></div>
+                        </li>
+                    </ul>
+                    <div class="panel rounded-lg overflow-hidden bg-[#0d0d10] mt-8">
+<pre class="!bg-transparent !m-0"><code class="language-bash">$ codemark comment add e61d --range 9 --body "Trim it first?"
+<span class="text-green-400">Added comment aef05721 on lines 9-9</span></code></pre>
+                    </div>
+                </div>
+                <div class="lg:w-7/12 w-full">
+                    <figure class="demo panel rounded-xl overflow-hidden shadow-2xl shadow-black/40" data-gif="./codemark_tui_side_comments.gif">
+                        <button class="demo-media" aria-label="Play side comments demo"><img src="./codemark_tui_side_comments_thumb.png" alt="Comment threads shown beside the code in the TUI" loading="lazy" class="w-full block"><span class="demo-play">▶</span></button>
+                    </figure>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Agents -->
+    <section id="agents" class="py-24 sm:py-32 border-t hairline">
+        <div class="max-w-8xl mx-auto px-5 sm:px-8">
+            <div class="max-w-2xl mb-14">
+                <p class="eyebrow mb-3">Built for agents</p>
+                <h2 class="text-3xl md:text-5xl font-bold tracking-tight mb-5">
+                    Context your agent <span class="em text-primary-400">doesn't have to rebuild.</span>
+                </h2>
+                <p class="text-zinc-400 text-lg leading-relaxed">
+                    Install the skill and your agent bookmarks what it learns as it explores, groups it into a collection,
+                    and reloads it in the next session. Even after the code has moved.
+                </p>
+            </div>
+
+            <div class="grid lg:grid-cols-2 gap-6">
+                <!-- Skill -->
+                <div class="panel rounded-2xl p-8">
+                    <h3 class="text-xl font-bold mb-2">1 · Teach it with the skill</h3>
+                    <p class="text-zinc-400 mb-5 leading-relaxed">One command installs the Codemark skill for <span class="text-zinc-200">Claude Code</span>, <span class="text-zinc-200">GitHub Copilot</span>, <span class="text-zinc-200">Gemini CLI</span>, or any agent that reads <code class="text-zinc-300">.agents/skills</code>.</p>
+                    <div class="panel rounded-lg overflow-hidden bg-[#0d0d10] mb-5">
+                        <pre class="!bg-transparent !m-0"><code class="language-bash">codemark install-skill --agent claude --scope user</code></pre>
+                    </div>
+                    <p class="text-zinc-400 mb-3">Then just ask:</p>
+                    <div class="panel rounded-lg p-5 bg-[#0d0d10] mb-3">
+                        <p class="text-zinc-300 italic">"Trace how a request flows from the router to the database. Create a collection called <span class="text-primary-300 not-italic">request-lifecycle</span> and bookmark each hop with a short note."</p>
+                    </div>
+                    <div class="panel rounded-lg p-5 bg-[#0d0d10]">
+                        <p class="text-zinc-300 italic">"Load the <span class="text-primary-300 not-italic">request-lifecycle</span> collection and walk me through it."</p>
+                    </div>
+                </div>
+
+                <!-- Live agent threads -->
+                <div class="panel rounded-2xl p-8">
+                    <div class="flex items-center gap-3 mb-2">
+                        <h3 class="text-xl font-bold">2 · Talk to it in the code</h3>
+                        <span class="text-[0.7rem] font-semibold uppercase tracking-wider text-primary-300 border border-primary-400/30 rounded-full px-2 py-0.5">Experimental</span>
+                    </div>
+                    <p class="text-zinc-400 mb-5 leading-relaxed">
+                        Mention a running agent in a comment (<code class="text-zinc-300">@claude is this safe?</code>) and the comment goes straight into
+                        that session. The agent reads the code and answers in the thread, and the dashboard shows the reply as it lands.
+                    </p>
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left text-sm">
+                            <thead>
+                                <tr class="border-b hairline text-zinc-500">
+                                    <th class="py-2.5 pr-4 font-medium">Agent</th>
+                                    <th class="py-2.5 pr-4 font-medium">Setup</th>
+                                    <th class="py-2.5 font-medium">Delivery</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-white/[0.06]">
+                                <tr><td class="py-2.5 pr-4 text-zinc-200">Claude Code</td><td class="py-2.5 pr-4 text-zinc-400">none</td><td class="py-2.5 text-zinc-400">pushed to the session</td></tr>
+                                <tr><td class="py-2.5 pr-4 text-zinc-200">pi</td><td class="py-2.5 pr-4"><code class="text-zinc-400">agent setup pi</code></td><td class="py-2.5 text-zinc-400">pushed via extension</td></tr>
+                                <tr><td class="py-2.5 pr-4 text-zinc-200">opencode</td><td class="py-2.5 pr-4"><code class="text-zinc-400">agent setup opencode</code></td><td class="py-2.5 text-zinc-400">pushed via plugin</td></tr>
+                                <tr><td class="py-2.5 pr-4 text-zinc-200">Codex</td><td class="py-2.5 pr-4"><code class="text-zinc-400">agent setup codex</code></td><td class="py-2.5 text-zinc-400">fetched over MCP</td></tr>
+                                <tr><td class="py-2.5 pr-4 text-zinc-200">Gemini CLI</td><td class="py-2.5 pr-4"><code class="text-zinc-400">agent setup gemini</code></td><td class="py-2.5 text-zinc-400">fetched over MCP</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <a href="/codemark/docs/guide/live-agent-threads" class="inline-flex items-center gap-2 text-primary-400 hover:text-primary-300 font-medium mt-5 text-sm">Live agent threads guide →</a>
+                </div>
             </div>
         </div>
     </section>
@@ -363,99 +490,82 @@ $ codemark search --semantic "database connection initialization"
                     Line numbers break. <span class="em text-primary-400">Structure doesn't.</span>
                 </h2>
                 <p class="text-zinc-400 text-lg leading-relaxed">
-                    Traditional bookmarks point at a coordinate. Codemark understands your code the way a
-                    compiler does, so a reference knows <em>what</em> it points to, not just <em>where</em>.
+                    A <code class="text-zinc-300">file:line</code> reference breaks the moment someone adds a line above it. Codemark parses your code with
+                    tree-sitter, so a bookmark knows <em>what</em> it points to, not just <em>where</em>.
                 </p>
             </div>
 
             <div class="grid md:grid-cols-2 lg:grid-cols-3 gap-px panel rounded-2xl overflow-hidden">
-                <!-- Feature 1 -->
                 <div class="bg-ink p-8 panel-hover transition-colors">
-                    <div class="w-10 h-10 bg-primary-500/15 text-primary-400 rounded-lg flex items-center justify-center mb-5">
-                        <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19.428 15.428a2 2 0 00-1.022-.547l-2.387-.477a6 6 0 00-3.86.517l-.318.158a6 6 0 01-3.86.517L6.05 15.21a2 2 0 00-1.806.547M8 4h8l-1 1v5.172a2 2 0 00.586 1.414l5 5c1.26 1.26.367 3.414-1.415 3.414H4.828c-1.782 0-2.674-2.154-1.414-3.414l5-5A2 2 0 009 10.172V5L8 4z" /></svg>
-                    </div>
                     <h3 class="text-lg font-bold mb-2">Durable references</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Bookmarks identify code structurally. A renamed function is still found, even if it moved across the file.</p>
+                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Each bookmark is a tree-sitter query anchored to a named structure. It keeps pointing at the right code through edits, reformatting and moves within the file.</p>
                 </div>
-                <!-- Feature 2 -->
                 <div class="bg-ink p-8 panel-hover transition-colors">
-                    <div class="w-10 h-10 bg-primary-500/15 text-primary-400 rounded-lg flex items-center justify-center mb-5">
-                        <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" /></svg>
-                    </div>
-                    <h3 class="text-lg font-bold mb-2">Self-healing</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Tiered resolution (exact match, then relaxed query, then content-hash fallback) degrades gracefully instead of breaking silently.</p>
+                    <h3 class="text-lg font-bold mb-2">Self-healing, honestly</h3>
+                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Resolution falls back from an exact match to a relaxed query to a content hash, and every bookmark reports its health (active, drifted, stale or broken) instead of silently pointing somewhere wrong.</p>
                 </div>
-                <!-- Feature 3 -->
                 <div class="bg-ink p-8 panel-hover transition-colors">
-                    <div class="w-10 h-10 bg-primary-500/15 text-primary-400 rounded-lg flex items-center justify-center mb-5">
-                        <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" /></svg>
-                    </div>
-                    <h3 class="text-lg font-bold mb-2">Semantic search</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Ask "where's the auth logic?" using local vector embeddings (sqlite-vec). No external API calls, no keys.</p>
+                    <h3 class="text-lg font-bold mb-2">Local semantic search</h3>
+                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Ask "where is authentication handled?" and get ranked bookmarks back. Embeddings run on your machine, with no API key and nothing leaving it.</p>
                 </div>
-                <!-- Feature 4 -->
                 <div class="bg-ink p-8 panel-hover transition-colors">
-                    <div class="w-10 h-10 bg-primary-500/15 text-primary-400 rounded-lg flex items-center justify-center mb-5">
-                        <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
-                    </div>
-                    <h3 class="text-lg font-bold mb-2">Unix-friendly</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Line-oriented, pipe-friendly JSON output that composes naturally with <code class="text-zinc-300">fzf</code>, <code class="text-zinc-300">bat</code>, <code class="text-zinc-300">jq</code>, and shell scripts.</p>
+                    <h3 class="text-lg font-bold mb-2">Collections &amp; tags</h3>
+                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Group bookmarks into ordered collections for a feature, audit or bug hunt. Record the prompt that started them, attach links to issues and PRs, and tag everything.</p>
                 </div>
-                <!-- Feature 5 -->
                 <div class="bg-ink p-8 panel-hover transition-colors">
-                    <div class="w-10 h-10 bg-primary-500/15 text-primary-400 rounded-lg flex items-center justify-center mb-5">
-                        <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" /></svg>
-                    </div>
-                    <h3 class="text-lg font-bold mb-2">Rich metadata</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Attach notes, tags, authors, and git context to any bookmark. Group them into collections you can reload across sessions.</p>
+                    <h3 class="text-lg font-bold mb-2">Scriptable by default</h3>
+                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">JSON, table, line and markdown output, plus your own Handlebars templates. Pipes cleanly into <code class="text-zinc-300">jq</code>, <code class="text-zinc-300">fzf</code> and <code class="text-zinc-300">bat</code>.</p>
                 </div>
-                <!-- Feature 6 -->
                 <div class="bg-ink p-8 panel-hover transition-colors">
-                    <div class="w-10 h-10 bg-primary-500/15 text-primary-400 rounded-lg flex items-center justify-center mb-5">
-                        <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4" /></svg>
-                    </div>
-                    <h3 class="text-lg font-bold mb-2">Speaks 8 languages</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Auto-detects and parses Rust, Swift, TypeScript/TSX, Python, Go, Java, C#, and Dart.</p>
+                    <h3 class="text-lg font-bold mb-2">Any language, on demand</h3>
+                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Grammars load at runtime as WASM. <code class="text-zinc-300">codemark languages install rust</code> fetches a verified grammar and a curated profile, so the binary stays small.</p>
+                </div>
+            </div>
+
+            <!-- Languages -->
+            <div id="languages" class="mt-16 panel rounded-2xl p-8">
+                <div class="md:flex md:items-baseline md:justify-between mb-5">
+                    <h3 class="text-lg font-bold">Languages in the grammar registry</h3>
+                    <p class="text-zinc-500 text-sm">Install from the CLI or the dashboard's Languages tab. Bring your own with <code class="text-zinc-300">languages add</code>.</p>
+                </div>
+                <div class="flex flex-wrap gap-2 font-mono text-sm">
+                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Bash</span>
+                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">C#</span>
+                    <span class="panel rounded-md px-3 py-1.5 text-primary-300 border-primary-400/30" title="Built into the binary">Dart · built-in</span>
+                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Go</span>
+                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Java</span>
+                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">JavaScript</span>
+                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">JSON</span>
+                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Lua</span>
+                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">PHP</span>
+                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Python</span>
+                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Ruby</span>
+                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Rust</span>
+                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Scala</span>
+                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Swift</span>
+                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">TypeScript</span>
+                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">TSX</span>
+                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Zig</span>
                 </div>
             </div>
 
             <!-- Comparison table -->
-            <div class="mt-20">
+            <div class="mt-16">
                 <div class="panel rounded-2xl overflow-hidden overflow-x-auto">
                     <table class="w-full text-left border-collapse min-w-[640px]">
                         <thead>
                             <tr class="bg-white/[0.03] border-b hairline">
-                                <th class="p-5 md:p-6 font-semibold text-zinc-300 text-sm">Capability</th>
-                                <th class="p-5 md:p-6 font-medium text-zinc-500 text-sm">Standard IDE bookmarks</th>
+                                <th class="p-5 md:p-6 font-semibold text-zinc-300 text-sm"></th>
+                                <th class="p-5 md:p-6 font-medium text-zinc-500 text-sm">IDE bookmarks &amp; <code>file:line</code> notes</th>
                                 <th class="p-5 md:p-6 font-semibold text-primary-400 text-sm">Codemark</th>
                             </tr>
                         </thead>
                         <tbody class="divide-y divide-white/[0.06] text-[0.95rem]">
-                            <tr>
-                                <td class="p-5 md:p-6 font-medium text-zinc-200">Refactor resilience</td>
-                                <td class="p-5 md:p-6 text-zinc-500">Breaks on line shifts</td>
-                                <td class="p-5 md:p-6 text-zinc-200">Survives renames &amp; moves</td>
-                            </tr>
-                            <tr>
-                                <td class="p-5 md:p-6 font-medium text-zinc-200">Search</td>
-                                <td class="p-5 md:p-6 text-zinc-500">Literal text only</td>
-                                <td class="p-5 md:p-6 text-zinc-200">Local vector embeddings</td>
-                            </tr>
-                            <tr>
-                                <td class="p-5 md:p-6 font-medium text-zinc-200">Metadata</td>
-                                <td class="p-5 md:p-6 text-zinc-500">Minimal</td>
-                                <td class="p-5 md:p-6 text-zinc-200">Notes, tags &amp; authors</td>
-                            </tr>
-                            <tr>
-                                <td class="p-5 md:p-6 font-medium text-zinc-200">Agent integration</td>
-                                <td class="p-5 md:p-6 text-zinc-500">UI-only</td>
-                                <td class="p-5 md:p-6 text-zinc-200">LLM-native skills</td>
-                            </tr>
-                            <tr>
-                                <td class="p-5 md:p-6 font-medium text-zinc-200">Sharing</td>
-                                <td class="p-5 md:p-6 text-zinc-500">Local &amp; private</td>
-                                <td class="p-5 md:p-6 text-zinc-200">Publish &amp; pull via Codetours</td>
-                            </tr>
+                            <tr><td class="p-5 md:p-6 font-medium text-zinc-200">After a refactor</td><td class="p-5 md:p-6 text-zinc-500">Points at the wrong line</td><td class="p-5 md:p-6 text-zinc-200">Re-resolves, and tells you if it couldn't</td></tr>
+                            <tr><td class="p-5 md:p-6 font-medium text-zinc-200">Search</td><td class="p-5 md:p-6 text-zinc-500">By name, if at all</td><td class="p-5 md:p-6 text-zinc-200">Full-text and local semantic search</td></tr>
+                            <tr><td class="p-5 md:p-6 font-medium text-zinc-200">Context</td><td class="p-5 md:p-6 text-zinc-500">A label</td><td class="p-5 md:p-6 text-zinc-200">Notes, tags, collections, links and comment threads</td></tr>
+                            <tr><td class="p-5 md:p-6 font-medium text-zinc-200">Agents</td><td class="p-5 md:p-6 text-zinc-500">Can't use them</td><td class="p-5 md:p-6 text-zinc-200">Skill, CLI and MCP; reply in comment threads</td></tr>
+                            <tr><td class="p-5 md:p-6 font-medium text-zinc-200">Sharing</td><td class="p-5 md:p-6 text-zinc-500">Stuck in one editor</td><td class="p-5 md:p-6 text-zinc-200">Push and pull tours; editor and terminal integrations</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -463,58 +573,8 @@ $ codemark search --semantic "database connection initialization"
         </div>
     </section>
 
-    <!-- Metadata & Context -->
-    <section class="py-24 sm:py-32 border-t hairline">
-        <div class="max-w-8xl mx-auto px-5 sm:px-8">
-            <div class="lg:flex items-center gap-16">
-                <div class="lg:w-1/2 mb-12 lg:mb-0">
-                    <p class="eyebrow mb-3">Contextual Memory</p>
-                    <h2 class="text-3xl md:text-5xl font-bold tracking-tight mb-6">More than a <span class="em text-primary-400">pointer.</span></h2>
-                    <p class="text-zinc-400 text-lg mb-8 leading-relaxed">
-                        A bookmark is a container for knowledge. Attach rich metadata to any piece of code and build a
-                        searchable map of your project's architecture.
-                    </p>
-                    <ul class="space-y-5">
-                        <li class="flex items-start gap-3">
-                            <svg class="w-5 h-5 mt-0.5 text-primary-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
-                            <div><span class="font-semibold text-zinc-100">Notes &amp; rationale.</span> <span class="text-zinc-400">Explain why a piece of code exists, its side effects, or known debt.</span></div>
-                        </li>
-                        <li class="flex items-start gap-3">
-                            <svg class="w-5 h-5 mt-0.5 text-primary-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
-                            <div><span class="font-semibold text-zinc-100">Tags.</span> <span class="text-zinc-400">Categorize with labels like <code class="text-zinc-300">#auth</code>, <code class="text-zinc-300">#vulnerability</code>, or <code class="text-zinc-300">#entrypoint</code>.</span></div>
-                        </li>
-                        <li class="flex items-start gap-3">
-                            <svg class="w-5 h-5 mt-0.5 text-primary-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
-                            <div><span class="font-semibold text-zinc-100">Collections.</span> <span class="text-zinc-400">Group bookmarks into named sets for a feature, audit, or bug investigation.</span></div>
-                        </li>
-                    </ul>
-                </div>
-                <div class="lg:w-1/2 w-full">
-                    <div class="panel rounded-xl overflow-hidden shadow-2xl shadow-black/40">
-                        <div class="terminal-header px-4 py-2.5 flex items-center gap-2">
-                            <div class="text-xs font-mono text-zinc-500">codemark show a1b2 --format json</div>
-                        </div>
-                        <div class="bg-[#0d0d10] overflow-x-auto">
-<pre class="!bg-transparent !m-0"><code class="language-json">{
-  "id": "a1b2c3d",
-  "data": {
-    "file_path": "src/auth.rs",
-    "line_range": "42:67",
-    "note": "Critical JWT validation. Contact security before modifying.",
-    "tags": ["auth", "security", "entrypoint"],
-    "created_by": "daniel",
-    "collection": "security-audit-2026"
-  }
-}</code></pre>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </div>
-    </section>
-
     <!-- Works Everywhere -->
-    <section class="py-24 sm:py-32 border-t hairline bg-white/[0.015]">
+    <section class="py-24 sm:py-32 border-t hairline">
         <div class="max-w-8xl mx-auto px-5 sm:px-8">
             <div class="max-w-2xl mb-16">
                 <p class="eyebrow mb-3">Fits your setup</p>
@@ -522,31 +582,26 @@ $ codemark search --semantic "database connection initialization"
                     Works everywhere <span class="em text-primary-400">you do.</span>
                 </h2>
                 <p class="text-zinc-400 text-lg leading-relaxed">
-                    Codemark is built for real-world git workflows across worktrees, forges, and accounts.
+                    Built for real git workflows: worktrees, branches, many repositories, and more than one forge.
                 </p>
             </div>
 
-            <div class="grid md:grid-cols-3 gap-6">
-                <div class="panel panel-hover rounded-2xl p-8 transition-colors">
-                    <div class="w-10 h-10 bg-primary-500/15 text-primary-400 rounded-lg flex items-center justify-center mb-5">
-                        <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 8h10M7 8a3 3 0 11-6 0 3 3 0 016 0zm0 0v8a3 3 0 003 3h4m0 0a3 3 0 106 0 3 3 0 00-6 0z" /></svg>
-                    </div>
-                    <h3 class="text-lg font-bold mb-2">Git worktrees</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Worktrees share one <code class="text-zinc-300">.git</code> directory, and Codemark knows it. Bookmarks resolve correctly whichever worktree you're in.</p>
+            <div class="grid md:grid-cols-2 lg:grid-cols-4 gap-6">
+                <div class="panel panel-hover rounded-2xl p-7 transition-colors">
+                    <h3 class="text-lg font-bold mb-2">Worktrees &amp; branches</h3>
+                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Bookmarks store repo-relative paths, so they resolve in every worktree. Move a collection to the branch the work landed on.</p>
                 </div>
-                <div class="panel panel-hover rounded-2xl p-8 transition-colors">
-                    <div class="w-10 h-10 bg-primary-500/15 text-primary-400 rounded-lg flex items-center justify-center mb-5">
-                        <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h7" /></svg>
-                    </div>
-                    <h3 class="text-lg font-bold mb-2">Multiple forges</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">GitHub, GitLab, Bitbucket, or a generic host: authenticate against whichever forge each repository lives on.</p>
+                <div class="panel panel-hover rounded-2xl p-7 transition-colors">
+                    <h3 class="text-lg font-bold mb-2">Many repositories</h3>
+                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">A global registry knows your repos. Query several at once with <code class="text-zinc-300">--repo</code>, or select them in the dashboard.</p>
                 </div>
-                <div class="panel panel-hover rounded-2xl p-8 transition-colors">
-                    <div class="w-10 h-10 bg-primary-500/15 text-primary-400 rounded-lg flex items-center justify-center mb-5">
-                        <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 20h5v-2a4 4 0 00-3-3.87M9 20H4v-2a4 4 0 013-3.87m6-1.13a4 4 0 10-4-4 4 4 0 004 4zm6 0a4 4 0 10-3-6.65" /></svg>
-                    </div>
-                    <h3 class="text-lg font-bold mb-2">Multiple accounts</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Keep your work and personal identities side by side. Log in per account and switch without re-authenticating.</p>
+                <div class="panel panel-hover rounded-2xl p-7 transition-colors">
+                    <h3 class="text-lg font-bold mb-2">Forges &amp; accounts</h3>
+                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Authenticate against GitHub, GitLab, Bitbucket or a generic host, with work and personal accounts side by side.</p>
+                </div>
+                <div class="panel panel-hover rounded-2xl p-7 transition-colors">
+                    <h3 class="text-lg font-bold mb-2">Your editor</h3>
+                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]"><code class="text-zinc-300">codemark open</code> jumps to the code in your editor. Neovim plugin and a <a href="https://github.com/alexpasmantier/television" target="_blank" class="text-zinc-300 underline decoration-dotted hover:text-primary-300">television</a> channel included.</p>
                 </div>
             </div>
 
@@ -555,18 +610,18 @@ $ codemark search --semantic "database connection initialization"
                     <div class="text-xs font-mono text-zinc-500">~/work · codemark</div>
                 </div>
                 <div class="bg-[#0d0d10] overflow-x-auto">
-<pre class="!bg-transparent !m-0"><code class="language-bash"># Authenticate a second account on a different forge
-$ codemark auth login --forge gitlab --username work
+<pre class="!bg-transparent !m-0"><code class="language-bash"># Query bookmarks across repositories by identity
+$ codemark list --repo acme/api --repo acme/web --tag entrypoint --format table
 
-# Query bookmarks across repositories by identity
-$ codemark list --repo acme/api --repo personal/sketch --tag entrypoint</code></pre>
+# Carry a collection over to the branch the work moved to
+$ codemark tour move auth-flow --to feature/new-auth --dry-run</code></pre>
                 </div>
             </div>
         </div>
     </section>
 
     <!-- Sharing / Codetours -->
-    <section id="sharing" class="py-24 sm:py-32 border-t hairline">
+    <section id="sharing" class="py-24 sm:py-32 border-t hairline bg-white/[0.015]">
         <div class="max-w-8xl mx-auto px-5 sm:px-8">
             <div class="lg:flex items-center gap-16">
                 <div class="lg:w-1/2 w-full mb-12 lg:mb-0 order-2 lg:order-1">
@@ -578,41 +633,37 @@ $ codemark list --repo acme/api --repo personal/sketch --tag entrypoint</code></
                             <div class="ml-3 text-xs font-mono text-zinc-500">share a tour</div>
                         </div>
                         <div class="bg-[#0d0d10] overflow-x-auto">
-<pre class="!bg-transparent !m-0"><code class="language-bash"># Point this repo at a Codetours server
-$ codemark repo set-server https://codetours.fly.dev
+<pre class="!bg-transparent !m-0"><code class="language-bash"># Sign in to a Codetours server (the public one by default)
+$ codemark auth login
 
-# Publish a collection as a shareable tour
+# Publish a collection as a tour
 $ codemark tour push security-audit
-<span class="text-green-400">✔ Published 'security-audit' (12 bookmarks) → codetours</span>
 
-# A teammate pulls it into their own checkout
+# A teammate pulls it; each step re-resolves against their checkout
 $ codemark tour pull security-audit
-<span class="text-sky-400">↳ 12 bookmarks resolved against local HEAD</span></code></pre>
+
+# See what changed since you last published
+$ codemark tour diff security-audit</code></pre>
                         </div>
                     </div>
                 </div>
                 <div class="lg:w-1/2 order-1 lg:order-2 mb-12 lg:mb-0">
                     <p class="eyebrow mb-3">Sharing · Codetours</p>
                     <h2 class="text-3xl md:text-5xl font-bold tracking-tight mb-6">
-                        Sync &amp; share your <span class="em text-primary-400">code map.</span>
+                        Share your <span class="em text-primary-400">code map.</span>
                     </h2>
                     <p class="text-zinc-400 text-lg mb-8 leading-relaxed">
-                        Bookmarks shouldn't be stuck on one machine. Push a collection to a
-                        <span class="text-zinc-200">Codetours server</span> as a tour, and your team pulls it into
-                        their own checkout, where each bookmark re-resolves against their local code.
+                        Push a collection to a <span class="text-zinc-200">Codetours</span> server as a tour. Teammates pull it into
+                        their own checkout, where every bookmark re-resolves against their local code.
                     </p>
                     <ul class="space-y-5">
-                        <li class="flex items-start gap-3">
-                            <svg class="w-5 h-5 mt-0.5 text-primary-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
-                            <div><span class="font-semibold text-zinc-100">Collections become tours.</span> <span class="text-zinc-400">Publish a curated set of bookmarks with a single push.</span></div>
-                        </li>
                         <li class="flex items-start gap-3">
                             <svg class="w-5 h-5 mt-0.5 text-primary-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
                             <div><span class="font-semibold text-zinc-100">Structural, not literal.</span> <span class="text-zinc-400">Tours travel as queries, so they survive the differences between checkouts.</span></div>
                         </li>
                         <li class="flex items-start gap-3">
                             <svg class="w-5 h-5 mt-0.5 text-primary-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
-                            <div><span class="font-semibold text-zinc-100">Self-hosted.</span> <span class="text-zinc-400">Run your own Codetours server, or point at a shared one. Your code stays where you put it.</span></div>
+                            <div><span class="font-semibold text-zinc-100">Self-host it.</span> <span class="text-zinc-400">Run your own Codetours server and point a repo at it with <code class="text-zinc-300">codemark repo set-server</code>.</span></div>
                         </li>
                     </ul>
                 </div>
@@ -620,46 +671,8 @@ $ codemark tour pull security-audit
         </div>
     </section>
 
-    <!-- Agent Skills -->
-    <section class="py-24 sm:py-32 border-t hairline bg-white/[0.015]">
-        <div class="max-w-8xl mx-auto px-5 sm:px-8">
-            <div class="lg:flex items-center gap-16">
-                <div class="lg:w-1/2 mb-12 lg:mb-0">
-                    <p class="eyebrow mb-3">Agent-ready</p>
-                    <h2 class="text-3xl md:text-5xl font-bold tracking-tight mb-6">
-                        Structured memory for <span class="em text-primary-400">your AI agent.</span>
-                    </h2>
-                    <p class="text-zinc-400 text-lg mb-6 leading-relaxed">
-                        Codemark isn't only for humans. Install the skill and agents like Claude Code can bookmark
-                        critical discoveries as they explore, keeping context alive across long-running sessions.
-                    </p>
-                    <p class="text-zinc-400 leading-relaxed">
-                        Instead of re-deriving the same map every session, your agent records what it learned and
-                        reloads it next time.
-                    </p>
-                </div>
-                <div class="lg:w-1/2 w-full">
-                    <div class="panel rounded-xl overflow-hidden shadow-2xl shadow-black/40">
-                        <div class="terminal-header px-4 py-2.5 flex items-center gap-2">
-                            <div class="text-xs font-mono text-zinc-500">install &amp; use the agent skill</div>
-                        </div>
-                        <div class="bg-[#0d0d10] overflow-x-auto">
-<pre class="!bg-transparent !m-0"><code class="language-bash"># Teach your agent how to use Codemark
-$ codemark install-skill --agent claude --scope user
-<span class="text-green-400">✔ Installed Codemark skill for claude</span>
-
-# The agent discovers and records auth logic on its own
-$ codemark add --file src/auth.rs --range 42 --created-by agent --note "Observed entrypoint"
-<span class="text-green-400">✔ Bookmarked 'a1b2' for later reference</span></code></pre>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </div>
-    </section>
-
     <!-- Quick Start -->
-    <section id="quickstart" class="py-24 sm:py-32 border-t hairline bg-white/[0.015]">
+    <section id="quickstart" class="py-24 sm:py-32 border-t hairline">
         <div class="max-w-4xl mx-auto px-5 sm:px-8">
             <div class="text-center mb-16">
                 <p class="eyebrow mb-3">Quick Start</p>
@@ -667,34 +680,31 @@ $ codemark add --file src/auth.rs --range 42 --created-by agent --note "Observed
             </div>
 
             <div class="space-y-10">
-                <!-- Step 1 -->
                 <div class="flex gap-5">
                     <div class="shrink-0 w-9 h-9 rounded-full border border-primary-400/40 text-primary-400 font-mono font-semibold flex items-center justify-center">1</div>
                     <div class="flex-1">
-                        <h3 class="text-lg font-bold mb-1">Install the agent skill</h3>
-                        <p class="text-zinc-400 mb-4">Teach your AI agent how to use Codemark.</p>
+                        <h3 class="text-lg font-bold mb-1">Install Codemark and a grammar</h3>
+                        <p class="text-zinc-400 mb-4">Use any method <a href="#install" class="text-primary-400 hover:text-primary-300">above</a>, then add the languages you work in.</p>
+                        <div class="panel rounded-lg overflow-hidden bg-[#0d0d10]">
+                            <pre class="!bg-transparent !m-0"><code class="language-bash">codemark languages install rust</code></pre>
+                        </div>
+                    </div>
+                </div>
+                <div class="flex gap-5">
+                    <div class="shrink-0 w-9 h-9 rounded-full border border-primary-400/40 text-primary-400 font-mono font-semibold flex items-center justify-center">2</div>
+                    <div class="flex-1">
+                        <h3 class="text-lg font-bold mb-1">Teach your agent</h3>
+                        <p class="text-zinc-400 mb-4">Install the skill, then ask it to bookmark what it finds into a collection.</p>
                         <div class="panel rounded-lg overflow-hidden bg-[#0d0d10]">
                             <pre class="!bg-transparent !m-0"><code class="language-bash">codemark install-skill --agent claude --scope user</code></pre>
                         </div>
                     </div>
                 </div>
-                <!-- Step 2 -->
-                <div class="flex gap-5">
-                    <div class="shrink-0 w-9 h-9 rounded-full border border-primary-400/40 text-primary-400 font-mono font-semibold flex items-center justify-center">2</div>
-                    <div class="flex-1">
-                        <h3 class="text-lg font-bold mb-1">Let your agent bookmark for you</h3>
-                        <p class="text-zinc-400 mb-4">Ask it to capture the structure of your codebase as it explores.</p>
-                        <div class="panel rounded-lg p-5 bg-[#0d0d10]">
-                            <p class="text-zinc-300 italic">"Create a collection called <span class="text-primary-300 not-italic">auth-audit</span> and bookmark the key functions involved in authentication."</p>
-                        </div>
-                    </div>
-                </div>
-                <!-- Step 3 -->
                 <div class="flex gap-5">
                     <div class="shrink-0 w-9 h-9 rounded-full border border-primary-400/40 text-primary-400 font-mono font-semibold flex items-center justify-center">3</div>
                     <div class="flex-1">
-                        <h3 class="text-lg font-bold mb-1">Browse with the dashboard</h3>
-                        <p class="text-zinc-400 mb-4">Launch the keyboard-driven TUI to review what's been captured.</p>
+                        <h3 class="text-lg font-bold mb-1">Open the dashboard</h3>
+                        <p class="text-zinc-400 mb-4">Review what's been captured, comment on it, and hand it back to your agent.</p>
                         <div class="panel rounded-lg overflow-hidden bg-[#0d0d10]">
                             <pre class="!bg-transparent !m-0"><code class="language-bash">codemark tui</code></pre>
                         </div>
@@ -702,8 +712,9 @@ $ codemark add --file src/auth.rs --range 42 --created-by agent --note "Observed
                 </div>
             </div>
 
+            <div class="mt-12 text-center">
                 <a href="/codemark/docs/" class="inline-flex items-center gap-2 text-primary-400 hover:text-primary-300 font-medium transition-colors">
-                    Read the full command reference
+                    Read the documentation
                     <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 5l7 7m0 0l-7 7m7-7H3" /></svg>
                 </a>
             </div>
@@ -722,8 +733,9 @@ $ codemark add --file src/auth.rs --range 42 --created-by agent --note "Observed
                     Released under the <a href="https://github.com/DanielCardonaRojas/codemark/blob/main/LICENSE" class="text-zinc-300 hover:text-white transition-colors">MIT License</a>.
                     Built with Rust &amp; tree-sitter. © 2026
                 </p>
-                <div class="flex justify-center md:justify-end space-x-5 mt-6 md:mt-0">
+                <div class="flex justify-center md:justify-end items-center space-x-5 mt-6 md:mt-0">
                     <a href="/codemark/docs/" class="text-sm text-zinc-500 hover:text-zinc-200 transition-colors">Docs</a>
+                    <a href="https://github.com/DanielCardonaRojas/codemark/releases" target="_blank" class="text-sm text-zinc-500 hover:text-zinc-200 transition-colors">Releases</a>
                     <a href="https://github.com/DanielCardonaRojas/codemark" target="_blank" class="text-zinc-500 hover:text-zinc-200 transition-colors">
                         <span class="sr-only">GitHub</span>
                         <svg class="h-5 w-5" fill="currentColor" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" clip-rule="evenodd" /></svg>
@@ -772,6 +784,16 @@ $ codemark add --file src/auth.rs --range 42 --created-by agent --note "Observed
                         btn.classList.remove('copied');
                     }, 1600);
                 });
+            });
+        });
+
+        document.querySelectorAll('.demo[data-gif]').forEach(function (fig) {
+            var btn = fig.querySelector('.demo-media');
+            var img = fig.querySelector('img');
+            var thumb = img.getAttribute('src');
+            btn.addEventListener('click', function () {
+                var playing = fig.classList.toggle('is-playing');
+                img.src = playing ? fig.dataset.gif : thumb;
             });
         });
     </script>
