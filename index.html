@@ -3,12 +3,12 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Codemark: code bookmarks that survive the refactor</title>
+    <title>Codemark: your code moves, your bookmarks follow</title>
     <meta name="description" content="Codemark bookmarks code by structure, not line number. Tree-sitter bookmarks that survive refactors, with collections, anchored comment threads, a terminal dashboard, and live threads with your AI coding agents.">
     <meta name="theme-color" content="#0f1117">
     <link rel="icon" type="image/png" href="./favicon.png">
     <meta property="og:type" content="website">
-    <meta property="og:title" content="Codemark: code bookmarks that survive the refactor">
+    <meta property="og:title" content="Codemark: your code moves, your bookmarks follow">
     <meta property="og:description" content="Structural code bookmarks, anchored comments and a terminal dashboard, for you and your AI agents.">
     <meta property="og:url" content="https://danielcardonarojas.github.io/codemark/">
     <meta property="og:image" content="https://danielcardonarojas.github.io/codemark/og.png">
@@ -131,7 +131,7 @@
         h1 {
             font-size: clamp(2.5rem, 6.4vw, 5rem);
             line-height: 1.02; letter-spacing: -0.045em; font-weight: 800;
-            margin: 0 auto 22px; max-width: 14ch;
+            margin: 0 auto 22px; max-width: 16ch;
         }
         h1 .accent { white-space: nowrap;
         }
@@ -206,6 +206,8 @@
             transition: opacity .2s;
         }
         .media.is-playing .play { opacity: 0; }
+        .window.portrait { max-width: 420px; width: 100%; justify-self: center; }
+        .window.portrait .media img { aspect-ratio: 720 / 982; }
 
         /* terminal text */
         .term { margin: 0; padding: 20px 22px; overflow-x: auto; font-size: 13.5px; line-height: 1.7; color: #cdd6f4; white-space: pre; }
@@ -371,7 +373,7 @@
         <a class="pill" href="https://github.com/DanielCardonaRojas/codemark/releases/latest" target="_blank" rel="noopener">
             <b>NEW</b> anchored comments · agent threads →
         </a>
-        <h1>Bookmarks that survive <span class="accent">the refactor<span class="cursor" aria-hidden="true"></span></span></h1>
+        <h1>Your code moves.<br>Your bookmarks <span class="accent">follow.<span class="cursor" aria-hidden="true"></span></span></h1>
         <p class="lede">
             Codemark remembers <strong>what</strong> you marked (a function, a type, a block), not the line it was on.
             Group bookmarks into tours, discuss them in comment threads, and let your agents
@@ -546,8 +548,8 @@
                         <li><strong>26 built-in themes</strong>, including Catppuccin, Dracula, Nord, gruvbox and Solarized, switchable from Settings.</li>
                     </ul>
                 </div>
-                <div class="window">
-                    <button class="media" data-gif="./codemark_tui_single_column.gif" aria-label="Play the single column layout demo"><img src="./codemark_tui_single_column_thumb.png" alt="The single-column layout for narrow splits" loading="lazy" width="2100" height="1290"><span class="play">▶ play</span></button>
+                <div class="window portrait">
+                    <button class="media" data-gif="./codemark_tui_single_column.gif" aria-label="Play the single column layout demo"><img src="./codemark_tui_single_column_thumb.png" alt="The single-column layout for narrow splits" loading="lazy" width="720" height="982"><span class="play">▶ play</span></button>
                 </div>
             </div>
         </div>
@@ -561,6 +563,17 @@
             <div class="eyebrow">built for agents</div>
             <h2>Context your agent <span class="soft">doesn't have to rebuild.</span></h2>
             <p>Your agent bookmarks what it learns as it explores, groups it into a collection, and reloads it next session, even after the code has moved.</p>
+        </div>
+        <div class="grid" style="margin-bottom:16px">
+            <div class="card"><div class="glyph">≈</div><h3>Fewer tokens on rediscovery</h3><p>Instead of grepping and re-reading files to rebuild its map of a flow, the agent loads a collection: exact locations, already resolved, with the notes it left last time. Its context goes to the task, not the search.</p></div>
+            <div class="card"><div class="glyph">#</div><h3>The whole story of a flow</h3><p>A collection keeps the prompt that started it, plus links to the PRs, issues, docs, discussions, dashboards and artifacts around it, so the next session gets the why along with the where.</p></div>
+            <div class="card"><div class="glyph">⚓</div><h3>Survives the code moving</h3><p>Bookmarks re-resolve after refactors and report their health, so an agent knows when a note is stale instead of acting on a wrong line number.</p></div>
+        </div>
+        <div class="window flat" style="margin-bottom:16px">
+            <div class="window-bar"><i></i><i></i><i></i><span>attach context to a flow</span></div>
+<pre class="term"><span class="p">$ </span>codemark tour create request-lifecycle <span class="f">--prompt</span> <span class="s">"How a request reaches the database"</span>
+<span class="p">$ </span>codemark tour link add request-lifecycle <span class="f">--url</span> https://github.com/acme/api/pull/412 <span class="f">--label</span> <span class="s">"#412"</span> <span class="f">--kind</span> pr
+<span class="p">$ </span>codemark tour link add request-lifecycle <span class="f">--url</span> https://docs.acme.dev/routing <span class="f">--label</span> <span class="s">"Routing docs"</span> <span class="f">--kind</span> doc</pre>
         </div>
         <div class="agents">
             <div class="card">
@@ -602,7 +615,7 @@
             <h2>Small tool. <span class="soft">Sharp edges.</span></h2>
         </div>
         <div class="grid">
-            <div class="card"><div class="glyph">{}</div><h3>Collections &amp; tags</h3><p>Ordered collections for a feature, audit or bug hunt. Record the prompt that started one, link issues and PRs, and tag everything.</p></div>
+            <div class="card"><div class="glyph">{}</div><h3>Collections &amp; tags</h3><p>Ordered collections for a feature, audit or bug hunt, with the prompt that started them, linked PRs, issues, docs and artifacts, and tags.</p></div>
             <div class="card"><div class="glyph">|</div><h3>Scriptable by default</h3><p>JSON, table, line and markdown output, plus your own Handlebars templates. Pipes cleanly into <code>jq</code>, <code>fzf</code> and <code>bat</code>.</p></div>
             <div class="card"><div class="glyph">λ</div><h3>Any language, on demand</h3><p>Grammars load at runtime as WASM. One command fetches a verified grammar and a curated profile, so the binary stays small.</p></div>
             <div class="card"><div class="glyph">⇄</div><h3>Many repositories</h3><p>A global registry knows your repos. Query several at once with <code>--repo</code>, or select them in the dashboard.</p></div>
@@ -627,7 +640,7 @@
                     <tr><td>After a refactor</td><td>Points at the wrong line</td><td>Re-resolves, and tells you if it couldn't</td></tr>
                     <tr><td>Search</td><td>By name, if at all</td><td>Full-text and local semantic search</td></tr>
                     <tr><td>Context</td><td>A label</td><td>Notes, tags, collections, links and comment threads</td></tr>
-                    <tr><td>Agents</td><td>Can't use them</td><td>Skill, CLI and MCP; reply in comment threads</td></tr>
+                    <tr><td>Agents</td><td>Can't use them</td><td>Reload a flow instead of re-exploring it; reply in comment threads</td></tr>
                     <tr><td>Sharing</td><td>Stuck in one editor</td><td>Push and pull tours</td></tr>
                 </tbody>
             </table>
