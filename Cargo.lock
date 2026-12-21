@@ -528,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "codemark-agents"
-version = "0.8.0"
+version = "0.10.0"
 dependencies = [
  "codemark-core",
  "libc",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "codemark-cli"
-version = "0.9.5"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "codemark-core"
-version = "0.9.5"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "candle-core",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "codemark-tui"
-version = "0.9.5"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -658,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "codetours-server"
-version = "0.9.5"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "axum",
