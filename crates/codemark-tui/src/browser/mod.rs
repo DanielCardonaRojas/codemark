@@ -4623,6 +4623,11 @@ mod tests {
         assert!(x > area.width / 2, "the bubble is on the right, at column {x}");
         assert_eq!(y, code_y + 1, "the bubble's header is level with line2");
         assert!(layout.right_pane.rail_has_focus());
+        // The list ignores Enter, so the help doesn't advertise it there.
+        assert!(
+            !layout.get_help_bindings().iter().any(|&(key, _)| key == "Enter"),
+            "no Enter entry while the comment list has focus"
+        );
 
         let row = |buf: &Buffer, y: u16| -> String {
             (0..area.width).map(|x| buf[(x, y)].symbol()).collect()
