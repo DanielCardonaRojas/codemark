@@ -123,11 +123,10 @@ impl BrowserLayout {
             }
             FocusArea::Main => {
                 // On a collection/tour overview Enter enters the bookmarks flow;
-                // otherwise it goes to the step or opens a focused link.
-                if self.right_pane.overview_active {
-                    bindings.push(("Enter", "Open collection / Open link"));
-                } else {
-                    bindings.push(("Enter", "Go to step / Open link"));
+                // in a code preview it toggles the column cursor; otherwise it
+                // goes to the step or opens a focused link.
+                if let Some(enter) = self.main_enter_description() {
+                    bindings.push(("Enter", enter));
                 }
                 bindings.push(("o", "Open in editor"));
                 if self.code_preview_focused() {
@@ -207,6 +206,24 @@ impl BrowserLayout {
         }
 
         bindings
+    }
+
+    /// What Enter does with the right pane focused. Mirrors the key's routing:
+    /// the overview enters the collection (or opens a focused link), a code
+    /// preview toggles its column cursor, and a markdown tab opens a link.
+    /// `None` while the side comment list has focus, which ignores Enter.
+    fn main_enter_description(&self) -> Option<&'static str> {
+        if self.right_pane.overview_active {
+            return Some("Open collection / Open link");
+        }
+        if self.right_pane.rail_has_focus() {
+            return None;
+        }
+        Some(match self.right_pane.focused_preview_selection_mode() {
+            Some(false) => "Column cursor (finer selection)",
+            Some(true) => "Back to line selection",
+            None => "Go to step / Open link",
+        })
     }
 
     /// Get context-aware bindings as KeyBinding structs.
@@ -354,9 +371,11 @@ impl BrowserLayout {
                 }
             }
             FocusArea::Main => {
-                bindings.push(
-                    KeyBinding::new("Enter", "Select Step").with_priority(HIDDEN_BINDING_PRIORITY),
-                );
+                if let Some(enter) = self.main_enter_description() {
+                    bindings.push(
+                        KeyBinding::new("Enter", enter).with_priority(HIDDEN_BINDING_PRIORITY),
+                    );
+                }
                 bindings.push(KeyBinding::new("o", "Open File").with_priority(85));
                 if self.code_preview_focused() {
                     bindings.push(KeyBinding::new("c", "Comment").with_priority(60));

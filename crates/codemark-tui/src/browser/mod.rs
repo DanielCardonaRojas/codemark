@@ -4162,6 +4162,32 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn help_describes_enter_by_the_code_previews_cursor_mode() {
+        use ratatui::crossterm::event::KeyCode;
+        let mut layout = collection_layout(LayoutMode::Landscape);
+        layout.set_focus(FocusArea::ContentPanel);
+        render_at(&layout, 140, 40);
+        let enter = |layout: &BrowserLayout| {
+            layout.get_help_bindings().into_iter().find(|&(key, _)| key == "Enter").map(|b| b.1)
+        };
+
+        press(&mut layout, KeyCode::Right);
+        assert_eq!(layout.focus, FocusArea::Main);
+        assert_eq!(enter(&layout), Some("Open collection / Open link"), "on the overview");
+
+        press(&mut layout, KeyCode::Enter);
+        render_at(&layout, 140, 40);
+        assert!(layout.code_preview_focused(), "entered: the code preview has focus");
+        assert_eq!(enter(&layout), Some("Column cursor (finer selection)"));
+
+        press(&mut layout, KeyCode::Enter);
+        assert_eq!(enter(&layout), Some("Back to line selection"), "in the column cursor");
+
+        press(&mut layout, KeyCode::Enter);
+        assert_eq!(enter(&layout), Some("Column cursor (finer selection)"), "toggled back");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn arrows_page_an_entered_collections_steps() {
         use ratatui::crossterm::event::KeyCode;
         let mut layout = collection_layout(LayoutMode::Landscape);
@@ -4598,6 +4624,11 @@ mod tests {
         assert!(x > area.width / 2, "the bubble is on the right, at column {x}");
         assert_eq!(y, code_y + 1, "the bubble's header is level with line2");
         assert!(layout.right_pane.rail_has_focus());
+        // The list ignores Enter, so the help doesn't advertise it there.
+        assert!(
+            !layout.get_help_bindings().iter().any(|&(key, _)| key == "Enter"),
+            "no Enter entry while the comment list has focus"
+        );
 
         let row = |buf: &Buffer, y: u16| -> String {
             (0..area.width).map(|x| buf[(x, y)].symbol()).collect()
