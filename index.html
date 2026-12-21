@@ -6,7 +6,7 @@
     <title>Codemark: your code moves, your bookmarks follow</title>
     <meta name="description" content="Codemark bookmarks code by structure, not line number. Tree-sitter bookmarks that survive refactors, with collections, anchored comment threads, a terminal dashboard, and live threads with your AI coding agents.">
     <meta name="theme-color" content="#0f1117">
-    <link rel="icon" type="image/png" href="./favicon.png">
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg">
     <meta property="og:type" content="website">
     <meta property="og:title" content="Codemark: your code moves, your bookmarks follow">
     <meta property="og:description" content="Structural code bookmarks, anchored comments and a terminal dashboard, for you and your AI agents.">
@@ -90,7 +90,7 @@
         }
         .nav .wrap { display: flex; align-items: center; justify-content: space-between; height: 60px; }
         .brand { display: flex; align-items: center; gap: 10px; font-family: var(--mono); font-weight: 700; letter-spacing: -0.01em; }
-        .brand img { width: 30px; height: 30px; border-radius: 50%; }
+        .brand-mark { width: 10px; height: 18px; background: var(--accent); border-radius: 2px; }
         .nav-links { display: flex; align-items: center; gap: 26px; font-family: var(--mono); font-size: 13.5px; }
         .nav-links a { color: var(--muted); transition: color .15s; }
         .nav-links a:hover { color: var(--text); }
@@ -105,7 +105,7 @@
         }
 
         /* ---------- hero ---------- */
-        .hero { position: relative; isolation: isolate; overflow: hidden; padding: 72px 0 40px; text-align: center; }
+        .hero { position: relative; isolation: isolate; overflow: hidden; padding: 96px 0 40px; text-align: center; }
         .hero::before {
             content: ""; position: absolute; left: 0; right: 0; top: -160px; height: 760px; z-index: -1;
             background:
@@ -119,7 +119,6 @@
             mask-image: linear-gradient(to bottom, #000 0%, transparent 55%);
             -webkit-mask-image: linear-gradient(to bottom, #000 0%, transparent 55%);
         }
-        .hero-logo { width: 104px; height: 104px; margin: 0 auto 26px; border-radius: 50%; box-shadow: 0 0 0 1px var(--line-strong), 0 18px 50px -12px rgba(0,0,0,.8); }
         .pill {
             display: inline-flex; align-items: center; gap: 8px;
             font-family: var(--mono); font-size: 12.5px; color: var(--muted);
@@ -323,7 +322,6 @@
 
         /* final CTA + footer */
         .final { text-align: center; padding: 120px 0; background: radial-gradient(50% 60% at 50% 100%, rgba(255,138,61,.10), transparent 70%); border-top: 1px solid var(--line); }
-        .final img { width: 88px; height: 88px; border-radius: 50%; margin: 0 auto 26px; box-shadow: 0 0 0 1px var(--line-strong); }
         footer { border-top: 1px solid var(--line); padding: 30px 0; font-size: 14px; color: var(--dim); }
         footer .wrap { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; justify-content: space-between; }
         footer .brand { color: var(--text); }
@@ -351,7 +349,7 @@
 
 <nav class="nav">
     <div class="wrap">
-        <a href="#" class="brand"><img src="./logo.png" alt="" width="30" height="30">codemark</a>
+        <a href="#" class="brand"><span class="brand-mark" aria-hidden="true"></span>codemark</a>
         <div class="nav-links">
             <a href="#dashboard">dashboard</a>
             <a href="#agents">agents</a>
@@ -369,7 +367,6 @@
 <!-- ============ HERO ============ -->
 <header class="hero">
     <div class="wrap">
-        <img class="hero-logo" src="./logo.png" alt="Codemark logo: an anchor wrapped in rope" width="104" height="104">
         <a class="pill" href="https://github.com/DanielCardonaRojas/codemark/releases/latest" target="_blank" rel="noopener">
             <b>NEW</b> anchored comments · agent threads →
         </a>
@@ -468,7 +465,7 @@
         <div class="section-head">
             <div class="eyebrow">the dashboard</div>
             <h2>A command center for <span class="soft">your code's memory.</span></h2>
-            <p><code>codemark tui</code> is a keyboard-driven dashboard in the spirit of lazygit. It refreshes live when your agent writes a bookmark, and needs a <a href="https://www.nerdfonts.com/" target="_blank" rel="noopener" class="accent">Nerd Font</a> for its icons.</p>
+            <p><code>codemark tui</code> is a keyboard-driven dashboard in the spirit of lazygit. It refreshes live when your agent writes a bookmark.</p>
         </div>
 
         <div class="rows">
@@ -567,7 +564,7 @@
         <div class="grid" style="margin-bottom:16px">
             <div class="card"><div class="glyph">≈</div><h3>Fewer tokens on rediscovery</h3><p>Instead of grepping and re-reading files to rebuild its map of a flow, the agent loads a collection: exact locations, already resolved, with the notes it left last time. Its context goes to the task, not the search.</p></div>
             <div class="card"><div class="glyph">#</div><h3>The whole story of a flow</h3><p>A collection keeps the prompt that started it, plus links to the PRs, issues, docs, discussions, dashboards and artifacts around it, so the next session gets the why along with the where.</p></div>
-            <div class="card"><div class="glyph">⚓</div><h3>Survives the code moving</h3><p>Bookmarks re-resolve after refactors and report their health, so an agent knows when a note is stale instead of acting on a wrong line number.</p></div>
+            <div class="card"><div class="glyph">✓</div><h3>Survives the code moving</h3><p>Bookmarks re-resolve after refactors and report their health, so an agent knows when a note is stale instead of acting on a wrong line number.</p></div>
         </div>
         <div class="window flat" style="margin-bottom:16px">
             <div class="window-bar"><i></i><i></i><i></i><span>attach context to a flow</span></div>
@@ -620,7 +617,7 @@
             <div class="card"><div class="glyph">λ</div><h3>Any language, on demand</h3><p>Grammars load at runtime as WASM. One command fetches a verified grammar and a curated profile, so the binary stays small.</p></div>
             <div class="card"><div class="glyph">⇄</div><h3>Many repositories</h3><p>A global registry knows your repos. Query several at once with <code>--repo</code>, or select them in the dashboard.</p></div>
             <div class="card"><div class="glyph">@</div><h3>Forges &amp; accounts</h3><p>Authenticate against GitHub, GitLab, Bitbucket or a generic host, with work and personal accounts side by side.</p></div>
-            <div class="card"><div class="glyph">↗</div><h3>Editor &amp; terminal</h3><p><code>codemark open</code> jumps to the code in your editor. Neovim plugin and a <a href="https://github.com/alexpasmantier/television" target="_blank" rel="noopener" class="accent">television</a> channel included.</p></div>
+            <div class="card"><div class="glyph">↗</div><h3>Editor handoff</h3><p>Press <kbd>o</kbd> in the dashboard, or run <code>codemark open</code>, to land on the bookmarked lines in your editor. Quit a terminal editor and you're back in the dashboard.</p></div>
         </div>
 
         <div class="lang-box" id="languages">
@@ -696,7 +693,6 @@
 
 <div class="final">
     <div class="wrap">
-        <img src="./logo.png" alt="" width="88" height="88">
         <h2>Drop anchor in your codebase.</h2>
         <p class="muted" style="margin:0 auto 30px;max-width:520px">Open source, MIT licensed, and local-first: your bookmarks live in a SQLite database inside your repo.</p>
         <div class="cta" style="margin:0">
@@ -708,7 +704,7 @@
 
 <footer>
     <div class="wrap">
-        <a href="#" class="brand"><img src="./logo.png" alt="" width="30" height="30">codemark</a>
+        <a href="#" class="brand"><span class="brand-mark" aria-hidden="true"></span>codemark</a>
         <span>MIT License · Built with Rust &amp; tree-sitter · © 2026</span>
         <nav>
             <a href="/codemark/docs/">docs</a>
