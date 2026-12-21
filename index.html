@@ -292,6 +292,15 @@
         .link-arrow { display: inline-flex; gap: 6px; margin-top: 18px; font-family: var(--mono); font-size: 13.5px; color: var(--accent); }
         .link-arrow:hover { text-decoration: underline; text-underline-offset: 3px; }
 
+        /* agent video */
+        .agent-video { margin: 0 0 56px; }
+        .agent-video .video-frame {
+            border-radius: 12px; overflow: hidden; border: 1px solid var(--line-strong);
+            box-shadow: 0 0 0 1px rgba(127,224,201,.10), 0 40px 120px -40px rgba(127,224,201,.28), 0 30px 80px -30px rgba(0,0,0,.9);
+        }
+        .agent-video video { display: block; width: 100%; height: auto; background: var(--term); }
+        .agent-video figcaption { margin: 14px auto 0; max-width: 760px; text-align: center; font-size: 14.5px; color: var(--dim); }
+
         /* languages */
         .langs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
         .lang { font-family: var(--mono); font-size: 13.5px; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text); }
@@ -561,6 +570,14 @@
             <h2>Context your agent <span class="soft">doesn't have to rebuild.</span></h2>
             <p>Your agent bookmarks what it learns as it explores, groups it into a collection, and reloads it next session, even after the code has moved.</p>
         </div>
+        <figure class="agent-video">
+            <div class="video-frame">
+                <video data-inview muted loop playsinline preload="none" poster="./agent-demo-poster.jpg" width="1600" height="992" aria-label="Claude Code maps a flow into a codemark collection that appears live in the dashboard, then answers a comment left on the code">
+                    <source src="./agent-demo.mp4" type="video/mp4">
+                </video>
+            </div>
+            <figcaption>A real session: Claude Code (left) maps <code>codemark tour push</code> into a collection that appears live in the dashboard (right). A comment on the upload call mentions <code>@push-flow</code>, and Claude's answer lands in the thread.</figcaption>
+        </figure>
         <div class="grid" style="margin-bottom:16px">
             <div class="card"><div class="glyph">≈</div><h3>Fewer tokens on rediscovery</h3><p>Instead of grepping and re-reading files to rebuild its map of a flow, the agent loads a collection: exact locations, already resolved, with the notes it left last time. Its context goes to the task, not the search.</p></div>
             <div class="card"><div class="glyph">#</div><h3>The whole story of a flow</h3><p>A collection keeps the prompt that started it, plus links to the PRs, issues, docs, discussions, dashboards and artifacts around it, so the next session gets the why along with the where.</p></div>
@@ -742,6 +759,21 @@
             });
         });
     });
+
+    // Videos: load and play only while in view (unless reduced motion)
+    (function () {
+        var vids = document.querySelectorAll('video[data-inview]');
+        var reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        vids.forEach(function (v) { if (reduce) v.setAttribute('controls', ''); });
+        if (reduce || !('IntersectionObserver' in window)) return;
+        var io = new IntersectionObserver(function (entries) {
+            entries.forEach(function (e) {
+                if (e.isIntersecting) { var p = e.target.play(); if (p && p.catch) p.catch(function () {}); }
+                else e.target.pause();
+            });
+        }, { threshold: 0.35 });
+        vids.forEach(function (v) { io.observe(v); });
+    })();
 
     // Demos: play while in view (unless reduced motion), click to toggle
     (function () {
