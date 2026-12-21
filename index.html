@@ -1,801 +1,764 @@
 <!DOCTYPE html>
-<html lang="en" class="scroll-smooth">
+<html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Codemark | Code bookmarks that survive the refactor</title>
+    <title>Codemark: code bookmarks that survive the refactor</title>
     <meta name="description" content="Codemark bookmarks code by structure, not line number. Tree-sitter bookmarks that survive refactors, with collections, anchored comment threads, a terminal dashboard, and live threads with your AI coding agents.">
+    <meta name="theme-color" content="#0f1117">
+    <link rel="icon" type="image/png" href="./favicon.png">
+    <meta property="og:type" content="website">
+    <meta property="og:title" content="Codemark: code bookmarks that survive the refactor">
+    <meta property="og:description" content="Structural code bookmarks, anchored comments and a terminal dashboard, for you and your AI agents.">
+    <meta property="og:url" content="https://danielcardonarojas.github.io/codemark/">
+    <meta property="og:image" content="https://danielcardonarojas.github.io/codemark/og.png">
+    <meta name="twitter:card" content="summary_large_image">
 
-    <!-- Fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-
-    <!-- Tailwind CSS -->
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script>
-        tailwind.config = {
-            theme: {
-                extend: {
-                    fontFamily: {
-                        sans: ['Inter', 'sans-serif'],
-                        serif: ['Instrument Serif', 'serif'],
-                        mono: ['JetBrains Mono', 'monospace'],
-                    },
-                    colors: {
-                        ink: '#0a0a0b',
-                        primary: {
-                            300: '#fdba74',
-                            400: '#fb923c',
-                            500: '#f97316',
-                            600: '#ea580c',
-                        }
-                    },
-                    maxWidth: {
-                        '8xl': '88rem',
-                    }
-                }
-            }
-        }
-    </script>
-
-    <!-- Prism CSS for syntax highlighting -->
-    <link href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/themes/prism-tomorrow.min.css" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
 
     <style>
+        :root {
+            --bg: #0f1117;
+            --bg-raised: #131620;
+            --panel: #161a25;
+            --term: #1e1e2e;          /* matches the TUI recordings */
+            --line: #242938;
+            --line-strong: #323a4e;
+            --text: #e6e8ef;
+            --muted: #9aa1b4;
+            --dim: #6b7287;
+            --accent: #ff8a3d;
+            --accent-soft: rgba(255, 138, 61, 0.12);
+            --mint: #7fe0c9;          /* the TUI's border colour */
+            --sky: #89b4fa;
+            --green: #a6e3a1;
+            --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+            --sans: 'Inter', system-ui, -apple-system, sans-serif;
+            --radius: 14px;
+            --wrap: 1180px;
+        }
+
+        *, *::before, *::after { box-sizing: border-box; }
+        html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
         body {
-            background-color: #0a0a0b;
-            color: #ededee;
-            font-feature-settings: "cv11", "ss01";
-        }
-
-        /* Serif-italic emphasis for headlines */
-        .em {
-            font-family: 'Instrument Serif', serif;
-            font-style: italic;
-            font-weight: 400;
-            letter-spacing: 0.01em;
-        }
-
-        .text-gradient {
-            background: linear-gradient(110deg, #fb923c 10%, #f43f5e 90%);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-            background-clip: text;
-        }
-
-        /* Uppercase section eyebrow */
-        .eyebrow {
-            font-size: 0.75rem;
-            font-weight: 600;
-            letter-spacing: 0.18em;
-            text-transform: uppercase;
-            color: #fb923c;
-        }
-
-        .panel {
-            background: rgba(255, 255, 255, 0.02);
-            border: 1px solid rgba(255, 255, 255, 0.07);
-        }
-        .panel-hover:hover {
-            border-color: rgba(251, 146, 60, 0.35);
-            background: rgba(255, 255, 255, 0.035);
-        }
-
-        .nav-glass {
-            background: rgba(10, 10, 11, 0.6);
-            backdrop-filter: blur(14px);
-            border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-        }
-
-        .terminal-header {
-            background: #131316;
-            border-bottom: 1px solid #232327;
-        }
-
-        .hairline { border-color: rgba(255, 255, 255, 0.07); }
-
-        pre[class*="language-"] {
             margin: 0;
-            background: transparent;
-            border-radius: 0;
-            padding: 1.5rem;
-            font-size: 0.875rem;
+            background: var(--bg);
+            color: var(--text);
+            font-family: var(--sans);
+            font-size: 17px;
             line-height: 1.6;
+            -webkit-font-smoothing: antialiased;
+            font-feature-settings: "cv11", "ss01";
+            overflow-x: hidden;
         }
-        code[class*="language-"] { font-family: 'JetBrains Mono', monospace; }
-
-        /* Custom scrollbar */
-        ::-webkit-scrollbar { width: 9px; height: 9px; }
-        ::-webkit-scrollbar-track { background: #0a0a0b; }
-        ::-webkit-scrollbar-thumb { background: #2a2a2e; border-radius: 5px; }
-        ::-webkit-scrollbar-thumb:hover { background: #3a3a40; }
-
-        .grid-glow {
-            background: radial-gradient(60% 50% at 50% 0%, rgba(249,115,22,0.12) 0%, transparent 70%);
+        ::selection { background: var(--accent); color: #111; }
+        img { max-width: 100%; height: auto; display: block; }
+        a { color: inherit; text-decoration: none; }
+        code, pre, kbd { font-family: var(--mono); }
+        p code, li code, td code {
+            font-size: 0.86em;
+            color: var(--text);
+            background: rgba(255, 255, 255, 0.05);
+            border: 1px solid var(--line);
+            padding: 0.08em 0.4em;
+            border-radius: 5px;
+            white-space: nowrap;
         }
-
-        /* Tabbed installer */
-        .install-tab {
-            flex: 1 1 auto;
-            min-width: 6.5rem;
-            font-size: 0.875rem;
-            font-weight: 500;
-            padding: 0.5rem 1rem;
-            border-radius: 0.5rem;
-            border: 1px solid transparent;
-            color: #a1a1aa;
-            cursor: pointer;
-            transition: color 0.15s, background 0.15s, border-color 0.15s;
-        }
-        .install-tab:hover { color: #fff; }
-        .install-tab.is-active {
-            background: rgba(249, 115, 22, 0.14);
-            color: #fdba74;
-            border-color: rgba(251, 146, 60, 0.32);
+        kbd {
+            font-size: 0.8em;
+            padding: 0.1em 0.45em;
+            border-radius: 5px;
+            border: 1px solid var(--line-strong);
+            border-bottom-width: 2px;
+            background: var(--panel);
+            color: var(--text);
         }
 
-        .copy-btn {
-            font-family: 'Inter', sans-serif;
-            font-size: 0.7rem;
-            font-weight: 600;
-            letter-spacing: 0.02em;
-            padding: 0.3rem 0.7rem;
-            border-radius: 0.4rem;
-            border: 1px solid rgba(255, 255, 255, 0.1);
-            background: rgba(255, 255, 255, 0.04);
-            color: #a1a1aa;
-            cursor: pointer;
-            transition: color 0.15s, border-color 0.15s, background 0.15s;
+        .wrap { max-width: var(--wrap); margin: 0 auto; padding: 0 24px; }
+        .muted { color: var(--muted); }
+        .accent { color: var(--accent); }
+
+        /* ---------- nav ---------- */
+        .nav {
+            position: sticky; top: 0; z-index: 50;
+            background: rgba(15, 17, 23, 0.72);
+            backdrop-filter: saturate(140%) blur(14px);
+            -webkit-backdrop-filter: saturate(140%) blur(14px);
+            border-bottom: 1px solid var(--line);
         }
-        .copy-btn:hover { color: #fff; border-color: rgba(251, 146, 60, 0.4); }
-        .copy-btn.copied { color: #4ade80; border-color: rgba(74, 222, 128, 0.4); }
-        .copy-btn-float {
-            position: absolute;
-            top: 0.75rem;
-            right: 0.75rem;
-            z-index: 10;
+        .nav .wrap { display: flex; align-items: center; justify-content: space-between; height: 60px; }
+        .brand { display: flex; align-items: center; gap: 10px; font-family: var(--mono); font-weight: 700; letter-spacing: -0.01em; }
+        .brand img { width: 30px; height: 30px; border-radius: 50%; }
+        .nav-links { display: flex; align-items: center; gap: 26px; font-family: var(--mono); font-size: 13.5px; }
+        .nav-links a { color: var(--muted); transition: color .15s; }
+        .nav-links a:hover { color: var(--text); }
+        .nav-gh {
+            display: inline-flex; align-items: center; gap: 7px;
+            padding: 6px 12px; border: 1px solid var(--line-strong); border-radius: 8px; color: var(--text) !important;
+        }
+        .nav-gh:hover { border-color: var(--accent); }
+        @media (max-width: 860px) {
+            .nav-links { gap: 18px; }
+            .nav-links a:not(.nav-gh):not(.keep) { display: none; }
         }
 
-        /* Demo gallery: thumbnail until clicked, then the GIF */
-        .demo-media { position: relative; display: block; width: 100%; padding: 0; border: 0; background: none; cursor: pointer; }
-        .demo-play {
-            position: absolute; inset: 0; margin: auto; width: 3.25rem; height: 3.25rem;
-            display: flex; align-items: center; justify-content: center; padding-left: 0.2rem;
-            border-radius: 9999px; background: rgba(10,10,11,0.72); color: #fdba74;
-            border: 1px solid rgba(251,146,60,0.45); font-size: 1.1rem; transition: transform 0.15s, background 0.15s;
+        /* ---------- hero ---------- */
+        .hero { position: relative; isolation: isolate; overflow: hidden; padding: 72px 0 40px; text-align: center; }
+        .hero::before {
+            content: ""; position: absolute; left: 0; right: 0; top: -160px; height: 760px; z-index: -1;
+            background:
+                radial-gradient(40% 50% at 30% 20%, rgba(127, 224, 201, 0.10), transparent 70%),
+                radial-gradient(40% 50% at 70% 10%, rgba(255, 138, 61, 0.13), transparent 70%);
         }
-        .demo-media:hover .demo-play { transform: scale(1.08); background: rgba(249,115,22,0.85); color: #0a0a0b; }
-        .demo.is-playing .demo-play { display: none; }
-        .demo.is-playing img { aspect-ratio: auto; object-fit: contain; }
+        .hero::after {
+            content: ""; position: absolute; inset: 0; z-index: -1; opacity: .4;
+            background-image: radial-gradient(rgba(255,255,255,0.07) 1px, transparent 1px);
+            background-size: 22px 22px;
+            mask-image: linear-gradient(to bottom, #000 0%, transparent 55%);
+            -webkit-mask-image: linear-gradient(to bottom, #000 0%, transparent 55%);
+        }
+        .hero-logo { width: 104px; height: 104px; margin: 0 auto 26px; border-radius: 50%; box-shadow: 0 0 0 1px var(--line-strong), 0 18px 50px -12px rgba(0,0,0,.8); }
+        .pill {
+            display: inline-flex; align-items: center; gap: 8px;
+            font-family: var(--mono); font-size: 12.5px; color: var(--muted);
+            padding: 5px 12px 5px 6px; border: 1px solid var(--line-strong); border-radius: 999px;
+            background: rgba(255,255,255,0.02); margin-bottom: 26px; transition: border-color .15s, color .15s;
+        }
+        .pill:hover { border-color: var(--mint); color: var(--text); }
+        .pill b { font-weight: 700; color: #0f1117; background: var(--mint); border-radius: 999px; padding: 1px 8px; font-size: 11px; letter-spacing: .04em; }
+        h1 {
+            font-size: clamp(2.5rem, 6.4vw, 5rem);
+            line-height: 1.02; letter-spacing: -0.045em; font-weight: 800;
+            margin: 0 auto 22px; max-width: 14ch;
+        }
+        h1 .accent { white-space: nowrap;
+        }
+        .cursor {
+            display: inline-block; width: 0.45em; height: 0.8em; margin-left: 0.08em;
+            background: var(--accent); vertical-align: -0.04em; animation: blink 1.1s steps(1) infinite;
+        }
+        @keyframes blink { 50% { opacity: 0; } }
+        .lede { max-width: 640px; margin: 0 auto 34px; font-size: 1.14rem; color: var(--muted); }
+        .lede strong { color: var(--text); font-weight: 600; }
+
+        .cta { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-bottom: 34px; }
+        .btn {
+            display: inline-flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 14px; font-weight: 500;
+            padding: 11px 20px; border-radius: 10px; border: 1px solid var(--line-strong); color: var(--text);
+            background: var(--panel); transition: border-color .15s, background .15s, transform .15s;
+        }
+        .btn:hover { border-color: var(--muted); transform: translateY(-1px); }
+        .btn-primary { background: var(--accent); border-color: var(--accent); color: #16110c; font-weight: 700; }
+        .btn-primary:hover { background: #ff9d5c; border-color: #ff9d5c; }
+
+        /* installer */
+        .install { max-width: 720px; margin: 0 auto; text-align: left; scroll-margin-top: 90px; }
+        .install-box { border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--bg-raised); overflow: hidden; }
+        .tabs { display: flex; gap: 2px; padding: 6px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
+        .tabs::-webkit-scrollbar { display: none; }
+        .tab {
+            font-family: var(--mono); font-size: 13px; color: var(--dim); background: none; border: 1px solid transparent;
+            padding: 6px 12px; border-radius: 8px; cursor: pointer; white-space: nowrap; transition: color .15s, background .15s;
+        }
+        .tab:hover { color: var(--text); }
+        .tab.is-active { color: var(--text); background: rgba(255,255,255,0.05); border-color: var(--line-strong); }
+        .panel-cmd { display: none; }
+        .panel-cmd.is-active { display: block; }
+        .cmd { display: flex; align-items: center; gap: 12px; padding: 16px 16px 16px 20px; }
+        .cmd pre { margin: 0; flex: 1; min-width: 0; overflow-x: auto; font-size: 14px; line-height: 1.6; color: var(--text); white-space: pre; scrollbar-width: thin; }
+        .cmd pre::before { content: "$ "; color: var(--accent); }
+        .copy {
+            flex: none; font-family: var(--mono); font-size: 12px; color: var(--muted); background: transparent;
+            border: 1px solid var(--line-strong); border-radius: 7px; padding: 4px 10px; cursor: pointer; transition: color .15s, border-color .15s;
+        }
+        .copy:hover { color: var(--text); border-color: var(--muted); }
+        .copy.copied { color: var(--green); border-color: var(--green); }
+        .install-note { font-size: 13px; color: var(--dim); padding: 10px 20px; border-top: 1px solid var(--line); }
+        .install-foot { text-align: center; font-size: 13px; color: var(--dim); margin-top: 12px; }
+
+        .hero-media { margin: 64px auto 0; max-width: 1040px; }
+
+        /* ---------- window frame for media & terminals ---------- */
+        .window {
+            position: relative; border-radius: var(--radius); overflow: hidden; background: var(--term);
+            border: 1px solid var(--line-strong); min-width: 0;
+            box-shadow: 0 30px 80px -30px rgba(0,0,0,.9);
+        }
+        .window.flat { box-shadow: none; }
+        .window.glow { box-shadow: 0 0 0 1px rgba(127,224,201,.10), 0 40px 120px -40px rgba(127,224,201,.28), 0 30px 80px -30px rgba(0,0,0,.9); }
+        .window-bar {
+            display: flex; align-items: center; gap: 7px; height: 36px; padding: 0 14px;
+            background: #181825; border-bottom: 1px solid var(--line); font-family: var(--mono); font-size: 12px; color: var(--dim);
+        }
+        .window-bar i { width: 11px; height: 11px; border-radius: 50%; display: block; }
+        .window-bar i:nth-child(1) { background: #f38ba8; }
+        .window-bar i:nth-child(2) { background: #f9e2af; }
+        .window-bar i:nth-child(3) { background: #a6e3a1; }
+        .window-bar span { margin-left: 8px; }
+
+        .media { position: relative; display: block; width: 100%; padding: 0; border: 0; background: var(--term); cursor: pointer; }
+        .media img { width: 100%; height: auto; aspect-ratio: 2100 / 1290; object-fit: cover; object-position: top; }
+        .media .play {
+            position: absolute; right: 14px; bottom: 14px; font-family: var(--mono); font-size: 12px; color: var(--text);
+            background: rgba(15,17,23,.8); border: 1px solid var(--line-strong); border-radius: 999px; padding: 4px 11px;
+            transition: opacity .2s;
+        }
+        .media.is-playing .play { opacity: 0; }
+
+        /* terminal text */
+        .term { margin: 0; padding: 20px 22px; overflow-x: auto; font-size: 13.5px; line-height: 1.7; color: #cdd6f4; white-space: pre; }
+        .term .c { color: #6c7086; }
+        .term .p { color: var(--accent); user-select: none; }
+        .term .f { color: var(--sky); }
+        .term .s { color: var(--green); }
+        .term .o { color: var(--mint); }
+
+        /* ---------- sections ---------- */
+        section { padding: 112px 0; position: relative; }
+        section.alt { background: linear-gradient(180deg, var(--bg-raised), var(--bg)); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+        .eyebrow {
+            display: inline-flex; align-items: center; gap: 10px; font-family: var(--mono); font-size: 13px;
+            color: var(--accent); margin-bottom: 16px; letter-spacing: .02em;
+        }
+        .eyebrow::before { content: ""; width: 18px; height: 1px; background: currentColor; opacity: .6; }
+        h2 { font-size: clamp(1.9rem, 4.2vw, 3.1rem); line-height: 1.08; letter-spacing: -0.035em; font-weight: 800; margin: 0 0 18px; }
+        h2 .soft { color: var(--dim); }
+        h3 { font-size: 1.15rem; letter-spacing: -0.015em; margin: 0 0 8px; font-weight: 700; }
+        .section-head { max-width: 700px; margin-bottom: 64px; }
+        .section-head p { color: var(--muted); font-size: 1.1rem; margin: 0; }
+        .section-head.center { text-align: center; margin-left: auto; margin-right: auto; }
+
+        /* feature rows */
+        .rows { display: grid; gap: 128px; }
+        .row { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 64px; align-items: center; }
+        .row.flip { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); }
+        .row.flip .row-text { order: 2; }
+        .row-text p { color: var(--muted); margin: 0 0 18px; }
+        .row-text h2 { font-size: clamp(1.7rem, 3.2vw, 2.4rem); }
+        .ticks { list-style: none; padding: 0; margin: 22px 0 0; display: grid; gap: 12px; }
+        .ticks li { position: relative; padding-left: 24px; color: var(--muted); }
+        .ticks li::before { content: "›"; position: absolute; left: 4px; top: -1px; color: var(--mint); font-family: var(--mono); font-weight: 700; }
+        .ticks li strong { color: var(--text); font-weight: 600; }
+        .row-text .window { margin-top: 26px; }
+
+        @media (max-width: 920px) {
+            section { padding: 80px 0; }
+            .rows { gap: 88px; }
+            .row, .row.flip { grid-template-columns: minmax(0, 1fr); gap: 32px; }
+            .row.flip .row-text { order: 0; }
+        }
+
+        /* proof: the refactor story */
+        .proof { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 56px; align-items: center; }
+        @media (max-width: 920px) { .proof { grid-template-columns: minmax(0, 1fr); } }
+        .ladder { display: grid; gap: 10px; margin-top: 26px; }
+        .rung { display: flex; align-items: baseline; gap: 14px; padding: 11px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+        .rung code { flex: none; width: 74px; font-size: 13px; color: var(--mint); }
+        .rung span { color: var(--muted); font-size: 15px; }
+
+        /* cards */
+        .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+        @media (max-width: 920px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+        @media (max-width: 620px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+        .card {
+            padding: 26px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel);
+            transition: border-color .2s, transform .2s; min-width: 0;
+        }
+        .grid .card:hover { border-color: var(--line-strong); transform: translateY(-2px); }
+        .card .glyph {
+            display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; margin-bottom: 16px;
+            font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--accent);
+            background: var(--accent-soft); border: 1px solid rgba(255,138,61,.25); border-radius: 9px;
+        }
+        .card p { margin: 0; color: var(--muted); font-size: 15.5px; }
+
+        /* agents */
+        .agents { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+        @media (max-width: 920px) { .agents { grid-template-columns: minmax(0, 1fr); } }
+        .agents .card { padding: 30px; }
+        .agents .card p + p { margin-top: 0; }
+        .badge { font-family: var(--mono); font-size: 11px; font-weight: 500; color: var(--mint); border: 1px solid rgba(127,224,201,.35); border-radius: 999px; padding: 2px 9px; margin-left: 6px; vertical-align: 3px; letter-spacing: 0; }
+        .prompt { border-left: 2px solid var(--accent); padding: 4px 0 4px 16px; margin: 14px 0 0; color: var(--text); font-style: italic; font-size: 15.5px; }
+        .prompt code { font-style: normal; }
+        .tbl { width: 100%; border-collapse: collapse; font-size: 14.5px; }
+        .tbl th { text-align: left; font-family: var(--mono); font-size: 12px; font-weight: 500; color: var(--dim); padding: 0 12px 10px 0; border-bottom: 1px solid var(--line); }
+        .tbl td { padding: 11px 12px 11px 0; border-bottom: 1px solid var(--line); color: var(--muted); vertical-align: top; }
+        .tbl td:first-child { color: var(--text); white-space: nowrap; }
+        .tbl tr:last-child td { border-bottom: 0; }
+        .tbl-wrap { overflow-x: auto; }
+        .link-arrow { display: inline-flex; gap: 6px; margin-top: 18px; font-family: var(--mono); font-size: 13.5px; color: var(--accent); }
+        .link-arrow:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+        /* languages */
+        .langs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+        .lang { font-family: var(--mono); font-size: 13.5px; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text); }
+        .lang.builtin { border-color: rgba(127,224,201,.4); color: var(--mint); }
+        .lang-box { margin-top: 16px; padding: 30px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-raised); }
+        .lang-box .head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px 24px; }
+        .lang-box .head h3 { margin: 0; }
+        .lang-box .head p { margin: 0; font-size: 14.5px; color: var(--dim); }
+
+        /* comparison */
+        .compare { margin-top: 16px; border: 1px solid var(--line); border-radius: var(--radius); }
+        .compare .tbl { font-size: 15px; min-width: 620px; }
+        .compare .tbl th, .compare .tbl td { padding: 16px 22px; }
+        .compare .tbl th { background: var(--bg-raised); padding-top: 14px; padding-bottom: 14px; }
+        .compare .tbl th:last-child { color: var(--accent); }
+        .compare .tbl td:nth-child(2) { color: var(--dim); }
+        .compare .tbl td:last-child { color: var(--text); }
+
+        /* quickstart */
+        .steps { max-width: 760px; margin: 0 auto; display: grid; gap: 14px; counter-reset: step; }
+        .step { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 16px; align-items: start; }
+        .step::before {
+            counter-increment: step; content: counter(step, decimal-leading-zero);
+            font-family: var(--mono); font-size: 14px; color: var(--accent); padding-top: 15px; text-align: right;
+        }
+        .step h3 { margin: 0; padding: 14px 20px 0; font-size: 0.98rem; font-weight: 600; color: var(--muted); }
+        .step .term { padding: 6px 20px 16px; }
+
+        /* final CTA + footer */
+        .final { text-align: center; padding: 120px 0; background: radial-gradient(50% 60% at 50% 100%, rgba(255,138,61,.10), transparent 70%); border-top: 1px solid var(--line); }
+        .final img { width: 88px; height: 88px; border-radius: 50%; margin: 0 auto 26px; box-shadow: 0 0 0 1px var(--line-strong); }
+        footer { border-top: 1px solid var(--line); padding: 30px 0; font-size: 14px; color: var(--dim); }
+        footer .wrap { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; justify-content: space-between; }
+        footer .brand { color: var(--text); }
+        footer nav { display: flex; gap: 22px; font-family: var(--mono); font-size: 13px; }
+        footer a:hover { color: var(--text); }
+
+        @media (max-width: 620px) {
+            body { font-size: 16px; }
+            .wrap { padding: 0 18px; }
+            .hero { padding-top: 48px; }
+            .term { font-size: 12.5px; padding: 16px; }
+            .agents .card { padding: 22px; }
+            .agents .tbl th:nth-child(3), .agents .tbl td:nth-child(3) { display: none; }
+            .compare .tbl th, .compare .tbl td { padding: 14px 16px; }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            html { scroll-behavior: auto; }
+            .cursor { animation: none; }
+            .card, .btn { transition: none; }
+        }
     </style>
+</head>
+<body>
 
-<body class="antialiased selection:bg-primary-500 selection:text-white">
+<nav class="nav">
+    <div class="wrap">
+        <a href="#" class="brand"><img src="./logo.png" alt="" width="30" height="30">codemark</a>
+        <div class="nav-links">
+            <a href="#dashboard">dashboard</a>
+            <a href="#agents">agents</a>
+            <a href="#features">features</a>
+            <a href="#sharing">sharing</a>
+            <a href="/codemark/docs/" class="keep">docs</a>
+            <a href="https://github.com/DanielCardonaRojas/codemark" target="_blank" rel="noopener" class="nav-gh">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" clip-rule="evenodd"/></svg>
+                GitHub
+            </a>
+        </div>
+    </div>
+</nav>
 
-    <!-- Navigation -->
-    <nav class="fixed w-full z-50 nav-glass">
-        <div class="max-w-8xl mx-auto px-5 sm:px-8">
-            <div class="flex items-center justify-between h-16">
-                <a href="#" class="flex items-center space-x-2.5">
-                    <svg class="w-6 h-6 text-primary-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 5a2 2 0 012-2h10a2 2 0 012 2v16l-7-3.5L5 21V5z" />
-                    </svg>
-                    <span class="font-bold text-lg tracking-tight">Codemark</span>
-                </a>
-                <div class="hidden md:flex items-center space-x-8">
-                    <a href="#dashboard" class="text-sm text-zinc-400 hover:text-white transition-colors">Dashboard</a>
-                    <a href="#comments" class="text-sm text-zinc-400 hover:text-white transition-colors">Comments</a>
-                    <a href="#agents" class="text-sm text-zinc-400 hover:text-white transition-colors">Agents</a>
-                    <a href="#features" class="text-sm text-zinc-400 hover:text-white transition-colors">Features</a>
-                    <a href="#sharing" class="text-sm text-zinc-400 hover:text-white transition-colors">Sharing</a>
-                    <a href="/codemark/docs/" class="text-sm text-zinc-400 hover:text-white transition-colors">Docs</a>
-                    <a href="https://github.com/DanielCardonaRojas/codemark" target="_blank" class="text-sm text-zinc-400 hover:text-white transition-colors flex items-center gap-2">
-                        <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-                            <path fill-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" clip-rule="evenodd" />
-                        </svg>
-                        GitHub
-                    </a>
+<!-- ============ HERO ============ -->
+<header class="hero">
+    <div class="wrap">
+        <img class="hero-logo" src="./logo.png" alt="Codemark logo: an anchor wrapped in rope" width="104" height="104">
+        <a class="pill" href="https://github.com/DanielCardonaRojas/codemark/releases/latest" target="_blank" rel="noopener">
+            <b>NEW</b> anchored comments · agent threads →
+        </a>
+        <h1>Bookmarks that survive <span class="accent">the refactor<span class="cursor" aria-hidden="true"></span></span></h1>
+        <p class="lede">
+            Codemark remembers <strong>what</strong> you marked (a function, a type, a block), not the line it was on.
+            Group bookmarks into tours, discuss them in comment threads, and let your agents
+            pick up exactly where the last session left off.
+        </p>
+        <div class="cta">
+            <a href="#install" class="btn btn-primary">Install</a>
+            <a href="/codemark/docs/" class="btn">Read the docs</a>
+            <a href="https://github.com/DanielCardonaRojas/codemark" target="_blank" rel="noopener" class="btn">★ Star on GitHub</a>
+        </div>
+
+        <div class="install" id="install" data-install>
+            <div class="install-box">
+                <div class="tabs" role="tablist" aria-label="Installation methods">
+                    <button class="tab is-active" data-tab="brew" role="tab" aria-selected="true">homebrew</button>
+                    <button class="tab" data-tab="script" role="tab" aria-selected="false">curl | sh</button>
+                    <button class="tab" data-tab="powershell" role="tab" aria-selected="false">powershell</button>
+                    <button class="tab" data-tab="mise" role="tab" aria-selected="false">mise</button>
+                    <button class="tab" data-tab="cargo" role="tab" aria-selected="false">cargo</button>
                 </div>
+                <div class="panel-cmd is-active" data-panel="brew" role="tabpanel">
+                    <div class="cmd"><pre>brew install DanielCardonaRojas/codemark/codemark</pre><button class="copy" data-copy>copy</button></div>
+                    <div class="install-note">macOS &amp; Linux.</div>
+                </div>
+                <div class="panel-cmd" data-panel="script" role="tabpanel">
+                    <div class="cmd"><pre>curl --proto '=https' --tlsv1.2 -LsSf https://github.com/DanielCardonaRojas/codemark/releases/latest/download/codemark-cli-installer.sh | sh</pre><button class="copy" data-copy>copy</button></div>
+                    <div class="install-note">macOS &amp; Linux. Installs the latest GitHub release.</div>
+                </div>
+                <div class="panel-cmd" data-panel="powershell" role="tabpanel">
+                    <div class="cmd"><pre>powershell -ExecutionPolicy Bypass -c "irm https://github.com/DanielCardonaRojas/codemark/releases/latest/download/codemark-cli-installer.ps1 | iex"</pre><button class="copy" data-copy>copy</button></div>
+                    <div class="install-note">Windows (x86_64).</div>
+                </div>
+                <div class="panel-cmd" data-panel="mise" role="tabpanel">
+                    <div class="cmd"><pre>mise use -g github:DanielCardonaRojas/codemark</pre><button class="copy" data-copy>copy</button></div>
+                    <div class="install-note">Cross-platform via <a href="https://mise.jdx.dev" target="_blank" rel="noopener" class="accent">mise</a>.</div>
+                </div>
+                <div class="panel-cmd" data-panel="cargo" role="tabpanel">
+                    <div class="cmd"><pre>cargo install --git https://github.com/DanielCardonaRojas/codemark codemark-cli</pre><button class="copy" data-copy>copy</button></div>
+                    <div class="install-note">Build from source. Requires Rust 1.85+ (edition 2024).</div>
+                </div>
+            </div>
+            <p class="install-foot">One binary for macOS, Linux &amp; Windows: the CLI and the <code>codemark tui</code> dashboard. SQLite bundled.</p>
+        </div>
+
+        <div class="hero-media">
+            <div class="window glow">
+                <div class="window-bar"><i></i><i></i><i></i><span>codemark tui</span></div>
+                <img src="./codemark_tui_demo.gif" alt="Browsing bookmarks in the Codemark dashboard: navigating panes, previewing resolved code, and switching collections" width="2100" height="1290">
             </div>
         </div>
-    </nav>
+    </div>
+</header>
 
-    <!-- Hero -->
-    <header class="relative overflow-hidden grid-glow">
-        <div class="max-w-8xl mx-auto px-5 sm:px-8 pt-36 pb-20 sm:pt-44 sm:pb-28 text-center relative z-10">
-            <a href="https://github.com/DanielCardonaRojas/codemark/releases/latest" target="_blank" class="inline-flex items-center gap-2 panel rounded-full px-4 py-1.5 text-xs text-zinc-300 mb-8 hover:border-primary-400/40 transition-colors">
-                <span class="w-1.5 h-1.5 rounded-full bg-primary-400"></span>
-                New: anchored comments &amp; live agent threads
-                <span class="text-zinc-500">→</span>
-            </a>
-
-            <h1 class="text-5xl md:text-7xl font-extrabold tracking-tight leading-[1.05] mb-7">
-                Bookmarks that<br class="hidden md:block"/>
-                <span class="em text-gradient text-6xl md:text-8xl">survive the refactor.</span>
-            </h1>
-
-            <p class="max-w-2xl mx-auto text-lg md:text-xl text-zinc-400 leading-relaxed mb-10">
-                Codemark remembers <span class="text-zinc-200">what</span> you marked (a function, a type, a block), not the line it was on.
-                Group bookmarks into tours, discuss them in comment threads, and let your agents
-                pick up exactly where the last session left off.
+<!-- ============ PROOF ============ -->
+<section class="alt" id="why">
+    <div class="wrap proof">
+        <div>
+            <div class="eyebrow">why codemark</div>
+            <h2>Line numbers break. <span class="soft">Structure doesn't.</span></h2>
+            <p class="muted">
+                A <code>file:line</code> reference breaks the moment someone adds a line above it. Codemark parses your code with
+                tree-sitter and stores a query for the thing you marked, so a bookmark knows <em>what</em> it points to, not just <em>where</em>.
             </p>
-
-            <div class="flex flex-wrap justify-center gap-3 mb-6">
-                <a href="#install" class="bg-primary-500 hover:bg-primary-400 text-black font-semibold px-7 py-3 rounded-lg transition-colors">
-                    Install
-                </a>
-                <a href="/codemark/docs/" class="panel panel-hover text-white font-medium px-7 py-3 rounded-lg transition-colors">
-                    Read the docs
-                </a>
-                <a href="https://github.com/DanielCardonaRojas/codemark" target="_blank" class="panel panel-hover text-white font-medium px-7 py-3 rounded-lg transition-colors flex items-center gap-2">
-                    <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" clip-rule="evenodd" /></svg>
-                    Star on GitHub
-                </a>
+            <div class="ladder">
+                <div class="rung"><code>exact</code><span>The original query still matches.</span></div>
+                <div class="rung"><code>relaxed</code><span>Renamed or reshaped; a looser query finds it.</span></div>
+                <div class="rung"><code>hash</code><span>Last resort: match on the content itself.</span></div>
             </div>
-
-            <!-- Tabbed installer -->
-            <div id="install" class="max-w-2xl mx-auto mb-14 scroll-mt-24">
-                <div class="panel rounded-xl overflow-hidden text-left" data-install>
-                    <div class="flex flex-wrap gap-1 p-1.5 bg-white/[0.03] border-b hairline" role="tablist" aria-label="Installation methods">
-                        <button class="install-tab is-active" data-tab="brew" role="tab" aria-selected="true">Homebrew</button>
-                        <button class="install-tab" data-tab="script" role="tab" aria-selected="false">curl · sh</button>
-                        <button class="install-tab" data-tab="powershell" role="tab" aria-selected="false">PowerShell</button>
-                        <button class="install-tab" data-tab="mise" role="tab" aria-selected="false">mise</button>
-                        <button class="install-tab" data-tab="cargo" role="tab" aria-selected="false">Cargo</button>
-                    </div>
-
-                    <div class="install-panel" data-panel="brew" role="tabpanel">
-                        <div class="relative bg-[#0d0d10]">
-                            <button class="copy-btn copy-btn-float" data-copy aria-label="Copy command">Copy</button>
-                            <pre class="!bg-transparent !m-0"><code class="language-bash">brew install DanielCardonaRojas/codemark/codemark</code></pre>
-                        </div>
-                        <p class="text-zinc-500 text-xs px-6 py-3.5 border-t hairline">macOS &amp; Linux.</p>
-                    </div>
-
-                    <div class="install-panel hidden" data-panel="script" role="tabpanel">
-                        <div class="relative bg-[#0d0d10]">
-                            <button class="copy-btn copy-btn-float" data-copy aria-label="Copy command">Copy</button>
-                            <pre class="!bg-transparent !m-0"><code class="language-bash">curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/DanielCardonaRojas/codemark/releases/latest/download/codemark-cli-installer.sh | sh</code></pre>
-                        </div>
-                        <p class="text-zinc-500 text-xs px-6 py-3.5 border-t hairline">macOS &amp; Linux. Installs the latest GitHub release.</p>
-                    </div>
-
-                    <div class="install-panel hidden" data-panel="powershell" role="tabpanel">
-                        <div class="relative bg-[#0d0d10]">
-                            <button class="copy-btn copy-btn-float" data-copy aria-label="Copy command">Copy</button>
-                            <pre class="!bg-transparent !m-0"><code class="language-bash">powershell -ExecutionPolicy Bypass -c "irm https://github.com/DanielCardonaRojas/codemark/releases/latest/download/codemark-cli-installer.ps1 | iex"</code></pre>
-                        </div>
-                        <p class="text-zinc-500 text-xs px-6 py-3.5 border-t hairline">Windows (x86_64).</p>
-                    </div>
-
-                    <div class="install-panel hidden" data-panel="mise" role="tabpanel">
-                        <div class="relative bg-[#0d0d10]">
-                            <button class="copy-btn copy-btn-float" data-copy aria-label="Copy command">Copy</button>
-                            <pre class="!bg-transparent !m-0"><code class="language-bash">mise use -g github:DanielCardonaRojas/codemark</code></pre>
-                        </div>
-                        <p class="text-zinc-500 text-xs px-6 py-3.5 border-t hairline">Cross-platform via <a href="https://mise.jdx.dev" target="_blank" class="text-zinc-400 hover:text-primary-300 underline decoration-dotted">mise</a>.</p>
-                    </div>
-
-                    <div class="install-panel hidden" data-panel="cargo" role="tabpanel">
-                        <div class="relative bg-[#0d0d10]">
-                            <button class="copy-btn copy-btn-float" data-copy aria-label="Copy command">Copy</button>
-                            <pre class="!bg-transparent !m-0"><code class="language-bash">cargo install --git https://github.com/DanielCardonaRojas/codemark codemark-cli</code></pre>
-                        </div>
-                        <p class="text-zinc-500 text-xs px-6 py-3.5 border-t hairline">Build from source. Requires Rust 1.85+ (edition 2024).</p>
-                    </div>
-                </div>
-                <p class="text-zinc-500 text-xs mt-3">
-                    One binary for <span class="text-zinc-300">macOS</span>, <span class="text-zinc-300">Linux</span> &amp; <span class="text-zinc-300">Windows</span>: the CLI and the <code class="text-zinc-300">codemark tui</code> dashboard. SQLite bundled.
-                </p>
-            </div>
-
-            <!-- Terminal Mockup (output captured from a real run) -->
-            <div class="max-w-3xl mx-auto text-left rounded-xl overflow-hidden shadow-2xl shadow-black/50 border hairline bg-[#0d0d10]">
-                <div class="terminal-header px-4 py-3 flex items-center gap-2">
-                    <div class="w-3 h-3 rounded-full bg-[#ff5f57]"></div>
-                    <div class="w-3 h-3 rounded-full bg-[#febc2e]"></div>
-                    <div class="w-3 h-3 rounded-full bg-[#28c840]"></div>
-                    <div class="ml-3 text-xs font-mono text-zinc-500">~/project · codemark</div>
-                </div>
-                <div class="p-1 overflow-x-auto">
-<pre class="!bg-transparent !m-0"><code class="language-bash"># Bookmark a function: Codemark stores a tree-sitter query, not a line number
-$ codemark add --file src/auth.rs --range 3 --note "Token validation" --format line
-<span class="text-green-400">Bookmark created: e61de05c
+            <p class="muted" style="margin:18px 0 0;font-size:15px">Every bookmark reports its health (active, drifted, stale or broken) instead of silently pointing somewhere wrong.</p>
+        </div>
+        <div class="window">
+            <div class="window-bar"><i></i><i></i><i></i><span>~/project</span></div>
+<pre class="term"><span class="c"># Bookmark a function</span>
+<span class="p">$ </span>codemark add <span class="f">--file</span> src/auth.rs <span class="f">--range</span> 3 \
+    <span class="f">--note</span> <span class="s">"Token validation"</span> <span class="f">--format</span> line
+<span class="o">Bookmark created: e61de05c
   Node type: function_item
   Target: validate_token
   Lines: 3-8</span>
 
-# Lines get added above it, and validate_token is renamed to verify_token...
+<span class="c"># Add lines above it, rename it to verify_token...</span>
 
-# ...and the bookmark still finds it
-$ codemark show e61d --location --format line
-<span class="text-sky-400">e61de05c  ~/project/src/auth.rs:7  relaxed  Token validation</span></code></pre>
-                </div>
-            </div>
-
-            <div class="flex justify-center gap-3 mt-8 opacity-80">
-                <a href="https://github.com/DanielCardonaRojas/codemark/releases/latest" target="_blank"><img src="https://img.shields.io/github/v/release/DanielCardonaRojas/codemark?label=release&color=fb923c&style=for-the-badge&sort=semver" alt="Latest release"></a>
-                <a href="https://github.com/DanielCardonaRojas/codemark/blob/main/LICENSE" target="_blank"><img src="https://img.shields.io/badge/license-MIT-3f3f46?style=for-the-badge" alt="license"></a>
-            </div>
+<span class="p">$ </span>codemark show e61d <span class="f">--location</span> <span class="f">--format</span> line
+<span class="o">e61de05c  ~/project/src/auth.rs:7  relaxed  Token validation</span></pre>
         </div>
-    </header>
+    </div>
+</section>
 
-    <!-- Native Dashboard -->
-    <section id="dashboard" class="py-24 sm:py-32 border-t hairline">
-        <div class="max-w-8xl mx-auto px-5 sm:px-8">
-            <div class="max-w-2xl mb-14">
-                <p class="eyebrow mb-3">The dashboard</p>
-                <h2 class="text-3xl md:text-5xl font-bold tracking-tight mb-5">
-                    A command center for <span class="em text-primary-400">your code's memory.</span>
-                </h2>
-                <p class="text-zinc-400 text-lg leading-relaxed">
-                    <code class="text-zinc-300">codemark tui</code> is a keyboard-driven dashboard in the spirit of <code class="text-zinc-300">lazygit</code>.
-                    Browse bookmarks and tours across repos, step through resolved code with syntax highlighting,
-                    and see each bookmark's health at a glance. It refreshes live when your agent writes a new bookmark.
-                </p>
-            </div>
-
-            <div class="panel rounded-xl overflow-hidden shadow-2xl shadow-black/50 mb-10 max-w-5xl mx-auto">
-                <div class="terminal-header px-4 py-2.5 flex items-center gap-2">
-                    <div class="w-2.5 h-2.5 rounded-full bg-[#ff5f57]"></div>
-                    <div class="w-2.5 h-2.5 rounded-full bg-[#febc2e]"></div>
-                    <div class="w-2.5 h-2.5 rounded-full bg-[#28c840]"></div>
-                    <div class="ml-3 text-xs font-mono text-zinc-500">codemark tui</div>
-                </div>
-                <img src="./codemark_tui_demo.gif" alt="Browsing bookmarks in the Codemark TUI: navigating panes, previewing resolved code, and switching collections" class="w-full block">
-            </div>
-
-            <!-- Demo gallery: thumbnails swap to the GIF on click -->
-            <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-6">
-                <figure class="demo panel rounded-xl overflow-hidden" data-gif="./codemark_tui_search.gif">
-                    <button class="demo-media" aria-label="Play search demo"><img src="./codemark_tui_search_thumb.png" alt="Searching bookmarks in the TUI" loading="lazy" class="w-full block aspect-[16/10] object-cover object-top"><span class="demo-play">▶</span></button>
-                    <figcaption class="px-5 py-4 border-t hairline"><span class="font-semibold text-zinc-200">Search by text or meaning</span><span class="text-zinc-500 text-sm block mt-1">Full-text and semantic search over bookmarks and collections, across several repos at once.</span></figcaption>
-                </figure>
-                <figure class="demo panel rounded-xl overflow-hidden" data-gif="./codemark_tui_preview_find.gif">
-                    <button class="demo-media" aria-label="Play find-in-preview demo"><img src="./codemark_tui_preview_find_thumb.png" alt="Finding text inside the code preview" loading="lazy" class="w-full block aspect-[16/10] object-cover object-top"><span class="demo-play">▶</span></button>
-                    <figcaption class="px-5 py-4 border-t hairline"><span class="font-semibold text-zinc-200">Find in the preview</span><span class="text-zinc-500 text-sm block mt-1">Vim-style <code class="text-zinc-300">/</code> search, a column cursor, sticky scope headers, and mouse select-to-copy.</span></figcaption>
-                </figure>
-                <figure class="demo panel rounded-xl overflow-hidden" data-gif="./codemark_tui_filter.gif">
-                    <button class="demo-media" aria-label="Play filter demo"><img src="./codemark_tui_filter_thumb.png" alt="Filtering bookmarks by tag" loading="lazy" class="w-full block aspect-[16/10] object-cover object-top"><span class="demo-play">▶</span></button>
-                    <figcaption class="px-5 py-4 border-t hairline"><span class="font-semibold text-zinc-200">Filter &amp; tag</span><span class="text-zinc-500 text-sm block mt-1">Narrow by tag, sort lists, and create, rename or delete tags from the Tags tab.</span></figcaption>
-                </figure>
-                <figure class="demo panel rounded-xl overflow-hidden" data-gif="./codemark_tui_move_collection.gif">
-                    <button class="demo-media" aria-label="Play move collection demo"><img src="./codemark_tui_move_collection_thumb.png" alt="Moving a collection to another branch" loading="lazy" class="w-full block aspect-[16/10] object-cover object-top"><span class="demo-play">▶</span></button>
-                    <figcaption class="px-5 py-4 border-t hairline"><span class="font-semibold text-zinc-200">Follow your branches</span><span class="text-zinc-500 text-sm block mt-1">Copy or move a collection to another branch, or read it from the worktree that branch is checked out in.</span></figcaption>
-                </figure>
-                <figure class="demo panel rounded-xl overflow-hidden" data-gif="./codemark_tui_single_column.gif">
-                    <button class="demo-media" aria-label="Play single-column layout demo"><img src="./codemark_tui_single_column_thumb.png" alt="Single-column layout for narrow splits" loading="lazy" class="w-full block aspect-[16/10] object-cover object-top"><span class="demo-play">▶</span></button>
-                    <figcaption class="px-5 py-4 border-t hairline"><span class="font-semibold text-zinc-200">Layouts for any split</span><span class="text-zinc-500 text-sm block mt-1">Side-by-side, full-width list or preview, and a single-column layout for a narrow pane next to your agent.</span></figcaption>
-                </figure>
-                <figure class="demo panel rounded-xl overflow-hidden" data-gif="./codemark_tui_settings.gif">
-                    <button class="demo-media" aria-label="Play settings demo"><img src="./codemark_tui_settings_thumb.png" alt="Settings and theme picker" loading="lazy" class="w-full block aspect-[16/10] object-cover object-top"><span class="demo-play">▶</span></button>
-                    <figcaption class="px-5 py-4 border-t hairline"><span class="font-semibold text-zinc-200">26 built-in themes</span><span class="text-zinc-500 text-sm block mt-1">Catppuccin, Dracula, Nord, gruvbox and more re-theme the whole interface. Switch them from Settings.</span></figcaption>
-                </figure>
-            </div>
-            <p class="text-zinc-500 text-sm mt-6">Click a demo to play it. Needs a <a href="https://www.nerdfonts.com/" target="_blank" class="text-zinc-300 underline decoration-dotted hover:text-primary-300">Nerd Font</a> for the icons.</p>
+<!-- ============ DASHBOARD FEATURE ROWS ============ -->
+<section id="dashboard">
+    <div class="wrap">
+        <div class="section-head">
+            <div class="eyebrow">the dashboard</div>
+            <h2>A command center for <span class="soft">your code's memory.</span></h2>
+            <p><code>codemark tui</code> is a keyboard-driven dashboard in the spirit of lazygit. It refreshes live when your agent writes a bookmark, and needs a <a href="https://www.nerdfonts.com/" target="_blank" rel="noopener" class="accent">Nerd Font</a> for its icons.</p>
         </div>
-    </section>
 
-    <!-- Anchored comments -->
-    <section id="comments" class="py-24 sm:py-32 border-t hairline bg-white/[0.015]">
-        <div class="max-w-8xl mx-auto px-5 sm:px-8">
-            <div class="lg:flex items-center gap-16">
-                <div class="lg:w-5/12 mb-12 lg:mb-0">
-                    <p class="eyebrow mb-3">Anchored comments</p>
-                    <h2 class="text-3xl md:text-5xl font-bold tracking-tight mb-6">Code review that <span class="em text-primary-400">stays put.</span></h2>
-                    <p class="text-zinc-400 text-lg mb-8 leading-relaxed">
-                        Leave a comment thread on a bookmark, or on one line inside it. Each comment is anchored to the code it's about,
-                        so it follows that code when the lines around it change.
-                    </p>
-                    <ul class="space-y-5">
-                        <li class="flex items-start gap-3">
-                            <svg class="w-5 h-5 mt-0.5 text-primary-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
-                            <div><span class="font-semibold text-zinc-100">Beside the code.</span> <span class="text-zinc-400">Threads sit next to the lines they point at in the dashboard, with markdown rendering.</span></div>
-                        </li>
-                        <li class="flex items-start gap-3">
-                            <svg class="w-5 h-5 mt-0.5 text-primary-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
-                            <div><span class="font-semibold text-zinc-100">Humans and agents.</span> <span class="text-zinc-400">Select a range with <code class="text-zinc-300">v</code> and press <code class="text-zinc-300">c</code>, or let your agent comment from the CLI.</span></div>
-                        </li>
-                        <li class="flex items-start gap-3">
-                            <svg class="w-5 h-5 mt-0.5 text-primary-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
-                            <div><span class="font-semibold text-zinc-100">Reply, edit, re-anchor.</span> <span class="text-zinc-400">Threads are first-class: reply, edit, delete, or point a comment at new code.</span></div>
-                        </li>
+        <div class="rows">
+            <div class="row" id="comments">
+                <div class="row-text">
+                    <div class="eyebrow">anchored comments</div>
+                    <h2>Code review that stays put.</h2>
+                    <p>Leave a thread on a bookmark, or on one line inside it. Each comment is anchored to the code it's about, so it follows that code when the lines around it change.</p>
+                    <ul class="ticks">
+                        <li><strong>Beside the code.</strong> Threads sit next to the lines they point at, with markdown rendering.</li>
+                        <li><strong>Humans and agents.</strong> Select a range with <kbd>v</kbd>, press <kbd>c</kbd>, or comment from the CLI.</li>
+                        <li><strong>First-class threads.</strong> Reply, edit, delete, or re-anchor a comment to new code.</li>
                     </ul>
-                    <div class="panel rounded-lg overflow-hidden bg-[#0d0d10] mt-8">
-<pre class="!bg-transparent !m-0"><code class="language-bash">$ codemark comment add e61d --range 9 --body "Trim it first?"
-<span class="text-green-400">Added comment aef05721 on lines 9-9</span></code></pre>
+                    <div class="window flat">
+<pre class="term"><span class="p">$ </span>codemark comment add e61d <span class="f">--range</span> 9 \
+    <span class="f">--body</span> <span class="s">"Trim it first?"</span>
+<span class="o">Added comment aef05721 on lines 9-9</span></pre>
                     </div>
                 </div>
-                <div class="lg:w-7/12 w-full">
-                    <figure class="demo panel rounded-xl overflow-hidden shadow-2xl shadow-black/40" data-gif="./codemark_tui_side_comments.gif">
-                        <button class="demo-media" aria-label="Play side comments demo"><img src="./codemark_tui_side_comments_thumb.png" alt="Comment threads shown beside the code in the TUI" loading="lazy" class="w-full block"><span class="demo-play">▶</span></button>
-                    </figure>
+                <div class="window">
+                    <button class="media" data-gif="./codemark_tui_side_comments.gif" aria-label="Play the side comments demo"><img src="./codemark_tui_side_comments_thumb.png" alt="Comment threads shown beside the code in the dashboard" loading="lazy" width="2100" height="1290"><span class="play">▶ play</span></button>
+                </div>
+            </div>
+
+            <div class="row flip">
+                <div class="row-text">
+                    <div class="eyebrow">search</div>
+                    <h2>Find it by text or by meaning.</h2>
+                    <p>Full-text search over notes and context, or semantic search ("where is authentication handled?") with embeddings that run on your machine. No API key, nothing leaves it.</p>
+                    <ul class="ticks">
+                        <li><strong>Bookmarks and collections</strong>, searched together.</li>
+                        <li><strong>Several repos at once</strong>: select them in the Repos tab and search across all of them.</li>
+                    </ul>
+                </div>
+                <div class="window">
+                    <button class="media" data-gif="./codemark_tui_search.gif" aria-label="Play the search demo"><img src="./codemark_tui_search_thumb.png" alt="Searching bookmarks in the dashboard" loading="lazy" width="2100" height="1290"><span class="play">▶ play</span></button>
+                </div>
+            </div>
+
+            <div class="row">
+                <div class="row-text">
+                    <div class="eyebrow">code preview</div>
+                    <h2>Read code like you're in your editor.</h2>
+                    <p>Step through a collection's resolved code with tree-sitter highlighting.</p>
+                    <ul class="ticks">
+                        <li><strong>Vim-style find</strong> with <kbd>/</kbd>, <kbd>n</kbd> and <kbd>N</kbd>, and a column cursor.</li>
+                        <li><strong>Sticky headers</strong> pin the enclosing function or class as you scroll.</li>
+                        <li><strong>Mouse select-to-copy</strong>, with an OSC 52 fallback over SSH.</li>
+                        <li><strong>Open in your editor</strong> with <kbd>o</kbd>, then land back in the dashboard.</li>
+                    </ul>
+                </div>
+                <div class="window">
+                    <button class="media" data-gif="./codemark_tui_preview_find.gif" aria-label="Play the find in preview demo"><img src="./codemark_tui_preview_find_thumb.png" alt="Finding text inside the code preview" loading="lazy" width="2100" height="1290"><span class="play">▶ play</span></button>
+                </div>
+            </div>
+
+            <div class="row flip">
+                <div class="row-text">
+                    <div class="eyebrow">branches &amp; worktrees</div>
+                    <h2>Your notes follow the work.</h2>
+                    <p>Copy or move a collection to another branch. Codemark re-resolves every step there (read straight from git, no checkout needed) and tells you which ones didn't match.</p>
+                    <ul class="ticks">
+                        <li><strong>Worktree-aware.</strong> Paths are repo-relative, and a collection can be read from the worktree its branch is checked out in.</li>
+                    </ul>
+                </div>
+                <div class="window">
+                    <button class="media" data-gif="./codemark_tui_move_collection.gif" aria-label="Play the move collection demo"><img src="./codemark_tui_move_collection_thumb.png" alt="Moving a collection to another branch" loading="lazy" width="2100" height="1290"><span class="play">▶ play</span></button>
+                </div>
+            </div>
+
+            <div class="row">
+                <div class="row-text">
+                    <div class="eyebrow">layouts &amp; themes</div>
+                    <h2>Fits a narrow split next to your agent.</h2>
+                    <p>Side-by-side, full-width list, full-width preview, or a single-column layout for a narrow pane. Start straight in one with <code>codemark tui --layout</code>.</p>
+                    <ul class="ticks">
+                        <li><strong>26 built-in themes</strong>, including Catppuccin, Dracula, Nord, gruvbox and Solarized, switchable from Settings.</li>
+                    </ul>
+                </div>
+                <div class="window">
+                    <button class="media" data-gif="./codemark_tui_single_column.gif" aria-label="Play the single column layout demo"><img src="./codemark_tui_single_column_thumb.png" alt="The single-column layout for narrow splits" loading="lazy" width="2100" height="1290"><span class="play">▶ play</span></button>
                 </div>
             </div>
         </div>
-    </section>
+    </div>
+</section>
 
-    <!-- Agents -->
-    <section id="agents" class="py-24 sm:py-32 border-t hairline">
-        <div class="max-w-8xl mx-auto px-5 sm:px-8">
-            <div class="max-w-2xl mb-14">
-                <p class="eyebrow mb-3">Built for agents</p>
-                <h2 class="text-3xl md:text-5xl font-bold tracking-tight mb-5">
-                    Context your agent <span class="em text-primary-400">doesn't have to rebuild.</span>
-                </h2>
-                <p class="text-zinc-400 text-lg leading-relaxed">
-                    Install the skill and your agent bookmarks what it learns as it explores, groups it into a collection,
-                    and reloads it in the next session. Even after the code has moved.
-                </p>
-            </div>
-
-            <div class="grid lg:grid-cols-2 gap-6">
-                <!-- Skill -->
-                <div class="panel rounded-2xl p-8">
-                    <h3 class="text-xl font-bold mb-2">1 · Teach it with the skill</h3>
-                    <p class="text-zinc-400 mb-5 leading-relaxed">One command installs the Codemark skill for <span class="text-zinc-200">Claude Code</span>, <span class="text-zinc-200">GitHub Copilot</span>, <span class="text-zinc-200">Gemini CLI</span>, or any agent that reads <code class="text-zinc-300">.agents/skills</code>.</p>
-                    <div class="panel rounded-lg overflow-hidden bg-[#0d0d10] mb-5">
-                        <pre class="!bg-transparent !m-0"><code class="language-bash">codemark install-skill --agent claude --scope user</code></pre>
-                    </div>
-                    <p class="text-zinc-400 mb-3">Then just ask:</p>
-                    <div class="panel rounded-lg p-5 bg-[#0d0d10] mb-3">
-                        <p class="text-zinc-300 italic">"Trace how a request flows from the router to the database. Create a collection called <span class="text-primary-300 not-italic">request-lifecycle</span> and bookmark each hop with a short note."</p>
-                    </div>
-                    <div class="panel rounded-lg p-5 bg-[#0d0d10]">
-                        <p class="text-zinc-300 italic">"Load the <span class="text-primary-300 not-italic">request-lifecycle</span> collection and walk me through it."</p>
-                    </div>
-                </div>
-
-                <!-- Live agent threads -->
-                <div class="panel rounded-2xl p-8">
-                    <div class="flex items-center gap-3 mb-2">
-                        <h3 class="text-xl font-bold">2 · Talk to it in the code</h3>
-                        <span class="text-[0.7rem] font-semibold uppercase tracking-wider text-primary-300 border border-primary-400/30 rounded-full px-2 py-0.5">Experimental</span>
-                    </div>
-                    <p class="text-zinc-400 mb-5 leading-relaxed">
-                        Mention a running agent in a comment (<code class="text-zinc-300">@claude is this safe?</code>) and the comment goes straight into
-                        that session. The agent reads the code and answers in the thread, and the dashboard shows the reply as it lands.
-                    </p>
-                    <div class="overflow-x-auto">
-                        <table class="w-full text-left text-sm">
-                            <thead>
-                                <tr class="border-b hairline text-zinc-500">
-                                    <th class="py-2.5 pr-4 font-medium">Agent</th>
-                                    <th class="py-2.5 pr-4 font-medium">Setup</th>
-                                    <th class="py-2.5 font-medium">Delivery</th>
-                                </tr>
-                            </thead>
-                            <tbody class="divide-y divide-white/[0.06]">
-                                <tr><td class="py-2.5 pr-4 text-zinc-200">Claude Code</td><td class="py-2.5 pr-4 text-zinc-400">none</td><td class="py-2.5 text-zinc-400">pushed to the session</td></tr>
-                                <tr><td class="py-2.5 pr-4 text-zinc-200">pi</td><td class="py-2.5 pr-4"><code class="text-zinc-400">agent setup pi</code></td><td class="py-2.5 text-zinc-400">pushed via extension</td></tr>
-                                <tr><td class="py-2.5 pr-4 text-zinc-200">opencode</td><td class="py-2.5 pr-4"><code class="text-zinc-400">agent setup opencode</code></td><td class="py-2.5 text-zinc-400">pushed via plugin</td></tr>
-                                <tr><td class="py-2.5 pr-4 text-zinc-200">Codex</td><td class="py-2.5 pr-4"><code class="text-zinc-400">agent setup codex</code></td><td class="py-2.5 text-zinc-400">fetched over MCP</td></tr>
-                                <tr><td class="py-2.5 pr-4 text-zinc-200">Gemini CLI</td><td class="py-2.5 pr-4"><code class="text-zinc-400">agent setup gemini</code></td><td class="py-2.5 text-zinc-400">fetched over MCP</td></tr>
-                            </tbody>
-                        </table>
-                    </div>
-                    <a href="/codemark/docs/guide/live-agent-threads" class="inline-flex items-center gap-2 text-primary-400 hover:text-primary-300 font-medium mt-5 text-sm">Live agent threads guide →</a>
-                </div>
-            </div>
+<!-- ============ AGENTS ============ -->
+<section class="alt" id="agents">
+    <div class="wrap">
+        <div class="section-head">
+            <div class="eyebrow">built for agents</div>
+            <h2>Context your agent <span class="soft">doesn't have to rebuild.</span></h2>
+            <p>Your agent bookmarks what it learns as it explores, groups it into a collection, and reloads it next session, even after the code has moved.</p>
         </div>
-    </section>
-
-    <!-- Features -->
-    <section id="features" class="py-24 sm:py-32 border-t hairline bg-white/[0.015]">
-        <div class="max-w-8xl mx-auto px-5 sm:px-8">
-            <div class="max-w-2xl mb-16">
-                <p class="eyebrow mb-3">Why Codemark</p>
-                <h2 class="text-3xl md:text-5xl font-bold tracking-tight mb-5">
-                    Line numbers break. <span class="em text-primary-400">Structure doesn't.</span>
-                </h2>
-                <p class="text-zinc-400 text-lg leading-relaxed">
-                    A <code class="text-zinc-300">file:line</code> reference breaks the moment someone adds a line above it. Codemark parses your code with
-                    tree-sitter, so a bookmark knows <em>what</em> it points to, not just <em>where</em>.
-                </p>
+        <div class="agents">
+            <div class="card">
+                <h3>Teach it with the skill</h3>
+                <p>One command installs the Codemark skill for Claude Code, GitHub Copilot, Gemini CLI, or any agent that reads <code>.agents/skills</code>.</p>
+                <div class="window flat" style="margin:18px 0 20px">
+<pre class="term"><span class="p">$ </span>codemark install-skill <span class="f">--agent</span> claude <span class="f">--scope</span> user</pre>
+                </div>
+                <p>Then just ask:</p>
+                <div class="prompt">"Trace how a request flows from the router to the database. Create a collection called <code>request-lifecycle</code> and bookmark each hop with a short note."</div>
+                <div class="prompt">"Load the <code>request-lifecycle</code> collection and walk me through it."</div>
             </div>
-
-            <div class="grid md:grid-cols-2 lg:grid-cols-3 gap-px panel rounded-2xl overflow-hidden">
-                <div class="bg-ink p-8 panel-hover transition-colors">
-                    <h3 class="text-lg font-bold mb-2">Durable references</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Each bookmark is a tree-sitter query anchored to a named structure. It keeps pointing at the right code through edits, reformatting and moves within the file.</p>
-                </div>
-                <div class="bg-ink p-8 panel-hover transition-colors">
-                    <h3 class="text-lg font-bold mb-2">Self-healing, honestly</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Resolution falls back from an exact match to a relaxed query to a content hash, and every bookmark reports its health (active, drifted, stale or broken) instead of silently pointing somewhere wrong.</p>
-                </div>
-                <div class="bg-ink p-8 panel-hover transition-colors">
-                    <h3 class="text-lg font-bold mb-2">Local semantic search</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Ask "where is authentication handled?" and get ranked bookmarks back. Embeddings run on your machine, with no API key and nothing leaving it.</p>
-                </div>
-                <div class="bg-ink p-8 panel-hover transition-colors">
-                    <h3 class="text-lg font-bold mb-2">Collections &amp; tags</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Group bookmarks into ordered collections for a feature, audit or bug hunt. Record the prompt that started them, attach links to issues and PRs, and tag everything.</p>
-                </div>
-                <div class="bg-ink p-8 panel-hover transition-colors">
-                    <h3 class="text-lg font-bold mb-2">Scriptable by default</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">JSON, table, line and markdown output, plus your own Handlebars templates. Pipes cleanly into <code class="text-zinc-300">jq</code>, <code class="text-zinc-300">fzf</code> and <code class="text-zinc-300">bat</code>.</p>
-                </div>
-                <div class="bg-ink p-8 panel-hover transition-colors">
-                    <h3 class="text-lg font-bold mb-2">Any language, on demand</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Grammars load at runtime as WASM. <code class="text-zinc-300">codemark languages install rust</code> fetches a verified grammar and a curated profile, so the binary stays small.</p>
-                </div>
-            </div>
-
-            <!-- Languages -->
-            <div id="languages" class="mt-16 panel rounded-2xl p-8">
-                <div class="md:flex md:items-baseline md:justify-between mb-5">
-                    <h3 class="text-lg font-bold">Languages in the grammar registry</h3>
-                    <p class="text-zinc-500 text-sm">Install from the CLI or the dashboard's Languages tab. Bring your own with <code class="text-zinc-300">languages add</code>.</p>
-                </div>
-                <div class="flex flex-wrap gap-2 font-mono text-sm">
-                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Bash</span>
-                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">C#</span>
-                    <span class="panel rounded-md px-3 py-1.5 text-primary-300 border-primary-400/30" title="Built into the binary">Dart · built-in</span>
-                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Go</span>
-                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Java</span>
-                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">JavaScript</span>
-                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">JSON</span>
-                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Lua</span>
-                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">PHP</span>
-                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Python</span>
-                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Ruby</span>
-                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Rust</span>
-                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Scala</span>
-                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Swift</span>
-                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">TypeScript</span>
-                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">TSX</span>
-                    <span class="panel rounded-md px-3 py-1.5 text-zinc-200">Zig</span>
-                </div>
-            </div>
-
-            <!-- Comparison table -->
-            <div class="mt-16">
-                <div class="panel rounded-2xl overflow-hidden overflow-x-auto">
-                    <table class="w-full text-left border-collapse min-w-[640px]">
-                        <thead>
-                            <tr class="bg-white/[0.03] border-b hairline">
-                                <th class="p-5 md:p-6 font-semibold text-zinc-300 text-sm"></th>
-                                <th class="p-5 md:p-6 font-medium text-zinc-500 text-sm">IDE bookmarks &amp; <code>file:line</code> notes</th>
-                                <th class="p-5 md:p-6 font-semibold text-primary-400 text-sm">Codemark</th>
-                            </tr>
-                        </thead>
-                        <tbody class="divide-y divide-white/[0.06] text-[0.95rem]">
-                            <tr><td class="p-5 md:p-6 font-medium text-zinc-200">After a refactor</td><td class="p-5 md:p-6 text-zinc-500">Points at the wrong line</td><td class="p-5 md:p-6 text-zinc-200">Re-resolves, and tells you if it couldn't</td></tr>
-                            <tr><td class="p-5 md:p-6 font-medium text-zinc-200">Search</td><td class="p-5 md:p-6 text-zinc-500">By name, if at all</td><td class="p-5 md:p-6 text-zinc-200">Full-text and local semantic search</td></tr>
-                            <tr><td class="p-5 md:p-6 font-medium text-zinc-200">Context</td><td class="p-5 md:p-6 text-zinc-500">A label</td><td class="p-5 md:p-6 text-zinc-200">Notes, tags, collections, links and comment threads</td></tr>
-                            <tr><td class="p-5 md:p-6 font-medium text-zinc-200">Agents</td><td class="p-5 md:p-6 text-zinc-500">Can't use them</td><td class="p-5 md:p-6 text-zinc-200">Skill, CLI and MCP; reply in comment threads</td></tr>
-                            <tr><td class="p-5 md:p-6 font-medium text-zinc-200">Sharing</td><td class="p-5 md:p-6 text-zinc-500">Stuck in one editor</td><td class="p-5 md:p-6 text-zinc-200">Push and pull tours; editor and terminal integrations</td></tr>
+            <div class="card">
+                <h3>Talk to it in the code <span class="badge">experimental</span></h3>
+                <p>Mention a running agent in a comment (<code>@claude is this safe?</code>) and it goes straight into that session. The agent reads the code and answers in the thread; the dashboard shows the reply as it lands.</p>
+                <div class="tbl-wrap" style="margin-top:20px">
+                    <table class="tbl">
+                        <thead><tr><th>agent</th><th>setup</th><th>delivery</th></tr></thead>
+                        <tbody>
+                            <tr><td>Claude Code</td><td>none</td><td>pushed to the session</td></tr>
+                            <tr><td>pi</td><td><code>agent setup pi</code></td><td>pushed via extension</td></tr>
+                            <tr><td>opencode</td><td><code>agent setup opencode</code></td><td>pushed via plugin</td></tr>
+                            <tr><td>Codex</td><td><code>agent setup codex</code></td><td>fetched over MCP</td></tr>
+                            <tr><td>Gemini CLI</td><td><code>agent setup gemini</code></td><td>fetched over MCP</td></tr>
                         </tbody>
                     </table>
                 </div>
+                <a class="link-arrow" href="/codemark/docs/guide/live-agent-threads">live agent threads guide →</a>
             </div>
         </div>
-    </section>
+    </div>
+</section>
 
-    <!-- Works Everywhere -->
-    <section class="py-24 sm:py-32 border-t hairline">
-        <div class="max-w-8xl mx-auto px-5 sm:px-8">
-            <div class="max-w-2xl mb-16">
-                <p class="eyebrow mb-3">Fits your setup</p>
-                <h2 class="text-3xl md:text-5xl font-bold tracking-tight mb-5">
-                    Works everywhere <span class="em text-primary-400">you do.</span>
-                </h2>
-                <p class="text-zinc-400 text-lg leading-relaxed">
-                    Built for real git workflows: worktrees, branches, many repositories, and more than one forge.
-                </p>
+<!-- ============ FEATURES ============ -->
+<section id="features">
+    <div class="wrap">
+        <div class="section-head">
+            <div class="eyebrow">everything else</div>
+            <h2>Small tool. <span class="soft">Sharp edges.</span></h2>
+        </div>
+        <div class="grid">
+            <div class="card"><div class="glyph">{}</div><h3>Collections &amp; tags</h3><p>Ordered collections for a feature, audit or bug hunt. Record the prompt that started one, link issues and PRs, and tag everything.</p></div>
+            <div class="card"><div class="glyph">|</div><h3>Scriptable by default</h3><p>JSON, table, line and markdown output, plus your own Handlebars templates. Pipes cleanly into <code>jq</code>, <code>fzf</code> and <code>bat</code>.</p></div>
+            <div class="card"><div class="glyph">λ</div><h3>Any language, on demand</h3><p>Grammars load at runtime as WASM. One command fetches a verified grammar and a curated profile, so the binary stays small.</p></div>
+            <div class="card"><div class="glyph">⇄</div><h3>Many repositories</h3><p>A global registry knows your repos. Query several at once with <code>--repo</code>, or select them in the dashboard.</p></div>
+            <div class="card"><div class="glyph">@</div><h3>Forges &amp; accounts</h3><p>Authenticate against GitHub, GitLab, Bitbucket or a generic host, with work and personal accounts side by side.</p></div>
+            <div class="card"><div class="glyph">↗</div><h3>Editor &amp; terminal</h3><p><code>codemark open</code> jumps to the code in your editor. Neovim plugin and a <a href="https://github.com/alexpasmantier/television" target="_blank" rel="noopener" class="accent">television</a> channel included.</p></div>
+        </div>
+
+        <div class="lang-box" id="languages">
+            <div class="head">
+                <h3>Languages in the grammar registry</h3>
+                <p>Install from the CLI or the dashboard's Languages tab. Bring your own with <code>languages add</code>.</p>
             </div>
-
-            <div class="grid md:grid-cols-2 lg:grid-cols-4 gap-6">
-                <div class="panel panel-hover rounded-2xl p-7 transition-colors">
-                    <h3 class="text-lg font-bold mb-2">Worktrees &amp; branches</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Bookmarks store repo-relative paths, so they resolve in every worktree. Move a collection to the branch the work landed on.</p>
-                </div>
-                <div class="panel panel-hover rounded-2xl p-7 transition-colors">
-                    <h3 class="text-lg font-bold mb-2">Many repositories</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">A global registry knows your repos. Query several at once with <code class="text-zinc-300">--repo</code>, or select them in the dashboard.</p>
-                </div>
-                <div class="panel panel-hover rounded-2xl p-7 transition-colors">
-                    <h3 class="text-lg font-bold mb-2">Forges &amp; accounts</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]">Authenticate against GitHub, GitLab, Bitbucket or a generic host, with work and personal accounts side by side.</p>
-                </div>
-                <div class="panel panel-hover rounded-2xl p-7 transition-colors">
-                    <h3 class="text-lg font-bold mb-2">Your editor</h3>
-                    <p class="text-zinc-400 leading-relaxed text-[0.95rem]"><code class="text-zinc-300">codemark open</code> jumps to the code in your editor. Neovim plugin and a <a href="https://github.com/alexpasmantier/television" target="_blank" class="text-zinc-300 underline decoration-dotted hover:text-primary-300">television</a> channel included.</p>
-                </div>
-            </div>
-
-            <div class="panel rounded-xl overflow-hidden shadow-xl shadow-black/40 mt-8">
-                <div class="terminal-header px-4 py-2.5 flex items-center gap-2">
-                    <div class="text-xs font-mono text-zinc-500">~/work · codemark</div>
-                </div>
-                <div class="bg-[#0d0d10] overflow-x-auto">
-<pre class="!bg-transparent !m-0"><code class="language-bash"># Query bookmarks across repositories by identity
-$ codemark list --repo acme/api --repo acme/web --tag entrypoint --format table
-
-# Carry a collection over to the branch the work moved to
-$ codemark tour move auth-flow --to feature/new-auth --dry-run</code></pre>
-                </div>
+            <div class="langs">
+                <span class="lang">bash</span><span class="lang">c#</span><span class="lang builtin" title="Built into the binary">dart · built-in</span><span class="lang">go</span><span class="lang">java</span><span class="lang">javascript</span><span class="lang">json</span><span class="lang">lua</span><span class="lang">php</span><span class="lang">python</span><span class="lang">ruby</span><span class="lang">rust</span><span class="lang">scala</span><span class="lang">swift</span><span class="lang">typescript</span><span class="lang">tsx</span><span class="lang">zig</span>
             </div>
         </div>
-    </section>
 
-    <!-- Sharing / Codetours -->
-    <section id="sharing" class="py-24 sm:py-32 border-t hairline bg-white/[0.015]">
-        <div class="max-w-8xl mx-auto px-5 sm:px-8">
-            <div class="lg:flex items-center gap-16">
-                <div class="lg:w-1/2 w-full mb-12 lg:mb-0 order-2 lg:order-1">
-                    <div class="panel rounded-xl overflow-hidden shadow-2xl shadow-black/40">
-                        <div class="terminal-header px-4 py-2.5 flex items-center gap-2">
-                            <div class="w-2.5 h-2.5 rounded-full bg-[#ff5f57]"></div>
-                            <div class="w-2.5 h-2.5 rounded-full bg-[#febc2e]"></div>
-                            <div class="w-2.5 h-2.5 rounded-full bg-[#28c840]"></div>
-                            <div class="ml-3 text-xs font-mono text-zinc-500">share a tour</div>
-                        </div>
-                        <div class="bg-[#0d0d10] overflow-x-auto">
-<pre class="!bg-transparent !m-0"><code class="language-bash"># Sign in to a Codetours server (the public one by default)
-$ codemark auth login
+        <div class="compare tbl-wrap">
+            <table class="tbl">
+                <thead><tr><th></th><th>IDE bookmarks &amp; file:line notes</th><th>codemark</th></tr></thead>
+                <tbody>
+                    <tr><td>After a refactor</td><td>Points at the wrong line</td><td>Re-resolves, and tells you if it couldn't</td></tr>
+                    <tr><td>Search</td><td>By name, if at all</td><td>Full-text and local semantic search</td></tr>
+                    <tr><td>Context</td><td>A label</td><td>Notes, tags, collections, links and comment threads</td></tr>
+                    <tr><td>Agents</td><td>Can't use them</td><td>Skill, CLI and MCP; reply in comment threads</td></tr>
+                    <tr><td>Sharing</td><td>Stuck in one editor</td><td>Push and pull tours</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</section>
 
-# Publish a collection as a tour
-$ codemark tour push security-audit
+<!-- ============ SHARING ============ -->
+<section class="alt" id="sharing">
+    <div class="wrap">
+        <div class="row flip">
+            <div class="row-text">
+                <div class="eyebrow">sharing · codetours</div>
+                <h2>Share your code map.</h2>
+                <p>Push a collection to a Codetours server as a tour. Teammates pull it into their own checkout, where every bookmark re-resolves against their local code.</p>
+                <ul class="ticks">
+                    <li><strong>Structural, not literal.</strong> Tours travel as queries, so they survive the differences between checkouts.</li>
+                    <li><strong>Self-host it.</strong> Run your own Codetours server and point a repo at it with <code>codemark repo set-server</code>.</li>
+                </ul>
+            </div>
+            <div class="window">
+                <div class="window-bar"><i></i><i></i><i></i><span>share a tour</span></div>
+<pre class="term"><span class="c"># Sign in (the public Codetours server by default)</span>
+<span class="p">$ </span>codemark auth login
 
-# A teammate pulls it; each step re-resolves against their checkout
-$ codemark tour pull security-audit
+<span class="c"># Publish a collection as a tour</span>
+<span class="p">$ </span>codemark tour push security-audit
 
-# See what changed since you last published
-$ codemark tour diff security-audit</code></pre>
-                        </div>
-                    </div>
-                </div>
-                <div class="lg:w-1/2 order-1 lg:order-2 mb-12 lg:mb-0">
-                    <p class="eyebrow mb-3">Sharing · Codetours</p>
-                    <h2 class="text-3xl md:text-5xl font-bold tracking-tight mb-6">
-                        Share your <span class="em text-primary-400">code map.</span>
-                    </h2>
-                    <p class="text-zinc-400 text-lg mb-8 leading-relaxed">
-                        Push a collection to a <span class="text-zinc-200">Codetours</span> server as a tour. Teammates pull it into
-                        their own checkout, where every bookmark re-resolves against their local code.
-                    </p>
-                    <ul class="space-y-5">
-                        <li class="flex items-start gap-3">
-                            <svg class="w-5 h-5 mt-0.5 text-primary-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
-                            <div><span class="font-semibold text-zinc-100">Structural, not literal.</span> <span class="text-zinc-400">Tours travel as queries, so they survive the differences between checkouts.</span></div>
-                        </li>
-                        <li class="flex items-start gap-3">
-                            <svg class="w-5 h-5 mt-0.5 text-primary-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
-                            <div><span class="font-semibold text-zinc-100">Self-host it.</span> <span class="text-zinc-400">Run your own Codetours server and point a repo at it with <code class="text-zinc-300">codemark repo set-server</code>.</span></div>
-                        </li>
-                    </ul>
-                </div>
+<span class="c"># A teammate pulls it into their checkout</span>
+<span class="p">$ </span>codemark tour pull security-audit
+
+<span class="c"># What changed since you last published?</span>
+<span class="p">$ </span>codemark tour diff security-audit</pre>
             </div>
         </div>
-    </section>
+    </div>
+</section>
 
-    <!-- Quick Start -->
-    <section id="quickstart" class="py-24 sm:py-32 border-t hairline">
-        <div class="max-w-4xl mx-auto px-5 sm:px-8">
-            <div class="text-center mb-16">
-                <p class="eyebrow mb-3">Quick Start</p>
-                <h2 class="text-3xl md:text-5xl font-bold tracking-tight">Three steps to a <span class="em text-primary-400">living map.</span></h2>
-            </div>
-
-            <div class="space-y-10">
-                <div class="flex gap-5">
-                    <div class="shrink-0 w-9 h-9 rounded-full border border-primary-400/40 text-primary-400 font-mono font-semibold flex items-center justify-center">1</div>
-                    <div class="flex-1">
-                        <h3 class="text-lg font-bold mb-1">Install Codemark and a grammar</h3>
-                        <p class="text-zinc-400 mb-4">Use any method <a href="#install" class="text-primary-400 hover:text-primary-300">above</a>, then add the languages you work in.</p>
-                        <div class="panel rounded-lg overflow-hidden bg-[#0d0d10]">
-                            <pre class="!bg-transparent !m-0"><code class="language-bash">codemark languages install rust</code></pre>
-                        </div>
-                    </div>
-                </div>
-                <div class="flex gap-5">
-                    <div class="shrink-0 w-9 h-9 rounded-full border border-primary-400/40 text-primary-400 font-mono font-semibold flex items-center justify-center">2</div>
-                    <div class="flex-1">
-                        <h3 class="text-lg font-bold mb-1">Teach your agent</h3>
-                        <p class="text-zinc-400 mb-4">Install the skill, then ask it to bookmark what it finds into a collection.</p>
-                        <div class="panel rounded-lg overflow-hidden bg-[#0d0d10]">
-                            <pre class="!bg-transparent !m-0"><code class="language-bash">codemark install-skill --agent claude --scope user</code></pre>
-                        </div>
-                    </div>
-                </div>
-                <div class="flex gap-5">
-                    <div class="shrink-0 w-9 h-9 rounded-full border border-primary-400/40 text-primary-400 font-mono font-semibold flex items-center justify-center">3</div>
-                    <div class="flex-1">
-                        <h3 class="text-lg font-bold mb-1">Open the dashboard</h3>
-                        <p class="text-zinc-400 mb-4">Review what's been captured, comment on it, and hand it back to your agent.</p>
-                        <div class="panel rounded-lg overflow-hidden bg-[#0d0d10]">
-                            <pre class="!bg-transparent !m-0"><code class="language-bash">codemark tui</code></pre>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            <div class="mt-12 text-center">
-                <a href="/codemark/docs/" class="inline-flex items-center gap-2 text-primary-400 hover:text-primary-300 font-medium transition-colors">
-                    Read the documentation
-                    <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 5l7 7m0 0l-7 7m7-7H3" /></svg>
-                </a>
-            </div>
+<!-- ============ QUICKSTART ============ -->
+<section id="quickstart">
+    <div class="wrap">
+        <div class="section-head center">
+            <div class="eyebrow">quick start</div>
+            <h2>Three commands to a living map.</h2>
         </div>
-    </section>
-
-    <!-- Footer -->
-    <footer class="border-t hairline pt-16 pb-10">
-        <div class="max-w-8xl mx-auto px-5 sm:px-8">
-            <div class="md:flex md:items-center md:justify-between text-center md:text-left">
-                <div class="flex justify-center md:justify-start items-center space-x-2.5 mb-6 md:mb-0">
-                    <svg class="w-5 h-5 text-primary-500" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 5a2 2 0 012-2h10a2 2 0 012 2v16l-7-3.5L5 21V5z" /></svg>
-                    <span class="font-bold">Codemark</span>
-                </div>
-                <p class="text-zinc-500 text-sm">
-                    Released under the <a href="https://github.com/DanielCardonaRojas/codemark/blob/main/LICENSE" class="text-zinc-300 hover:text-white transition-colors">MIT License</a>.
-                    Built with Rust &amp; tree-sitter. © 2026
-                </p>
-                <div class="flex justify-center md:justify-end items-center space-x-5 mt-6 md:mt-0">
-                    <a href="/codemark/docs/" class="text-sm text-zinc-500 hover:text-zinc-200 transition-colors">Docs</a>
-                    <a href="https://github.com/DanielCardonaRojas/codemark/releases" target="_blank" class="text-sm text-zinc-500 hover:text-zinc-200 transition-colors">Releases</a>
-                    <a href="https://github.com/DanielCardonaRojas/codemark" target="_blank" class="text-zinc-500 hover:text-zinc-200 transition-colors">
-                        <span class="sr-only">GitHub</span>
-                        <svg class="h-5 w-5" fill="currentColor" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" clip-rule="evenodd" /></svg>
-                    </a>
-                </div>
-            </div>
+        <div class="steps">
+            <div class="step"><div class="window flat"><h3>Install a grammar for your language</h3><pre class="term"><span class="p">$ </span>codemark languages install rust</pre></div></div>
+            <div class="step"><div class="window flat"><h3>Teach your agent, then ask it to bookmark what it finds</h3><pre class="term"><span class="p">$ </span>codemark install-skill <span class="f">--agent</span> claude <span class="f">--scope</span> user</pre></div></div>
+            <div class="step"><div class="window flat"><h3>Review, comment, and hand it back</h3><pre class="term"><span class="p">$ </span>codemark tui</pre></div></div>
         </div>
-    </footer>
+    </div>
+</section>
 
-    <!-- Prism JS -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-bash.min.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-json.min.js"></script>
+<div class="final">
+    <div class="wrap">
+        <img src="./logo.png" alt="" width="88" height="88">
+        <h2>Drop anchor in your codebase.</h2>
+        <p class="muted" style="margin:0 auto 30px;max-width:520px">Open source, MIT licensed, and local-first: your bookmarks live in a SQLite database inside your repo.</p>
+        <div class="cta" style="margin:0">
+            <a href="#install" class="btn btn-primary">Install</a>
+            <a href="/codemark/docs/" class="btn">Read the docs</a>
+        </div>
+    </div>
+</div>
 
-    <!-- Tabbed installer + copy buttons -->
-    <script>
-        document.querySelectorAll('[data-install]').forEach(function (root) {
-            var tabs = root.querySelectorAll('.install-tab');
-            var panels = root.querySelectorAll('.install-panel');
-            function activate(name) {
-                tabs.forEach(function (t) {
-                    var on = t.dataset.tab === name;
-                    t.classList.toggle('is-active', on);
-                    t.setAttribute('aria-selected', on ? 'true' : 'false');
+<footer>
+    <div class="wrap">
+        <a href="#" class="brand"><img src="./logo.png" alt="" width="30" height="30">codemark</a>
+        <span>MIT License · Built with Rust &amp; tree-sitter · © 2026</span>
+        <nav>
+            <a href="/codemark/docs/">docs</a>
+            <a href="https://github.com/DanielCardonaRojas/codemark/releases" target="_blank" rel="noopener">releases</a>
+            <a href="https://github.com/DanielCardonaRojas/codemark" target="_blank" rel="noopener">github</a>
+        </nav>
+    </div>
+</footer>
+
+<script>
+    // Install tabs
+    document.querySelectorAll('[data-install]').forEach(function (root) {
+        var tabs = root.querySelectorAll('.tab');
+        var panels = root.querySelectorAll('.panel-cmd');
+        tabs.forEach(function (t) {
+            t.addEventListener('click', function () {
+                tabs.forEach(function (x) {
+                    var on = x === t;
+                    x.classList.toggle('is-active', on);
+                    x.setAttribute('aria-selected', on ? 'true' : 'false');
                 });
-                panels.forEach(function (p) {
-                    p.classList.toggle('hidden', p.dataset.panel !== name);
-                });
-            }
-            tabs.forEach(function (t) {
-                t.addEventListener('click', function () { activate(t.dataset.tab); });
+                panels.forEach(function (p) { p.classList.toggle('is-active', p.dataset.panel === t.dataset.tab); });
             });
         });
+    });
 
-        document.querySelectorAll('[data-copy]').forEach(function (btn) {
+    // Copy buttons
+    document.querySelectorAll('[data-copy]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+            var text = btn.parentElement.querySelector('pre').textContent.trim();
+            navigator.clipboard.writeText(text).then(function () {
+                btn.textContent = 'copied';
+                btn.classList.add('copied');
+                setTimeout(function () { btn.textContent = 'copy'; btn.classList.remove('copied'); }, 1600);
+            });
+        });
+    });
+
+    // Demos: play while in view (unless reduced motion), click to toggle
+    (function () {
+        var reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        var demos = document.querySelectorAll('.media[data-gif]');
+        function set(btn, playing) {
+            var img = btn.querySelector('img');
+            if (!btn.dataset.thumb) btn.dataset.thumb = img.getAttribute('src');
+            btn.classList.toggle('is-playing', playing);
+            img.src = playing ? btn.dataset.gif : btn.dataset.thumb;
+        }
+        demos.forEach(function (btn) {
             btn.addEventListener('click', function () {
-                var code = btn.parentElement.querySelector('code');
-                if (!code) return;
-                var text = code.textContent.trim();
-                navigator.clipboard.writeText(text).then(function () {
-                    var original = btn.textContent;
-                    btn.textContent = 'Copied';
-                    btn.classList.add('copied');
-                    setTimeout(function () {
-                        btn.textContent = original;
-                        btn.classList.remove('copied');
-                    }, 1600);
-                });
+                btn.dataset.manual = '1';
+                set(btn, !btn.classList.contains('is-playing'));
             });
         });
-
-        document.querySelectorAll('.demo[data-gif]').forEach(function (fig) {
-            var btn = fig.querySelector('.demo-media');
-            var img = fig.querySelector('img');
-            var thumb = img.getAttribute('src');
-            btn.addEventListener('click', function () {
-                var playing = fig.classList.toggle('is-playing');
-                img.src = playing ? fig.dataset.gif : thumb;
+        if (reduce || !('IntersectionObserver' in window)) return;
+        var io = new IntersectionObserver(function (entries) {
+            entries.forEach(function (e) {
+                if (e.target.dataset.manual) return;
+                if (e.isIntersecting !== e.target.classList.contains('is-playing')) set(e.target, e.isIntersecting);
             });
-        });
-    </script>
+        }, { threshold: 0.45 });
+        demos.forEach(function (btn) { io.observe(btn); });
+    })();
+</script>
 </body>
 </html>
