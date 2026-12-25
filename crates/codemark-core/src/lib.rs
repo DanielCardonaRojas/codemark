@@ -10,6 +10,7 @@ pub mod error;
 pub mod git;
 pub mod grammar;
 pub mod parser;
+pub mod process;
 pub mod query;
 pub mod sort;
 pub mod storage;
