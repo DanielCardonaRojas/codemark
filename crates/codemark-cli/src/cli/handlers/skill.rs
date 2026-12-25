@@ -173,7 +173,12 @@ pub async fn handle_install_skill(
     // drop a thin command file that points the agent at the installed SKILL.md.
     // A `--dir` install has no known agent layout, so it gets the skill only.
     if let InstallTarget::Agent { agent: SkillAgent::Gemini, scope } = target {
-        write_gemini_shim(&skills_root, scope)?;
+        write_gemini_shim(&skills_root, scope).map_err(|e| {
+            Error::Operation(format!(
+                "skill installed at {}, but the Gemini command was not written: {e}; re-run with --force to retry",
+                target_dir.display()
+            ))
+        })?;
     }
 
     report_success(mode, target.agent(), &version, pinned.is_some(), &target_dir)
@@ -341,9 +346,43 @@ fn install_staged(target: &Path, stage: impl FnOnce(&Path) -> Result<PathBuf>) -
     }
     let _ = std::fs::remove_dir_all(&backup_dir);
     let _ = std::fs::remove_dir_all(&staging_root);
+    if !had_existing {
+        // The target was missing: an earlier run may have died mid-swap and
+        // left its moved-aside install behind. The fresh install replaces it.
+        for leftover in leftover_backups(&target_dir) {
+            tracing::info!(target: "codemark::skill", path = %leftover.display(), "removing backup left by an interrupted install");
+            let _ = std::fs::remove_dir_all(&leftover);
+        }
+    }
 
     tracing::debug!(target: "codemark::skill", target = %target_dir.display(), "skill installed");
     Ok(target_dir)
+}
+
+/// Backups (`.codemark.bak-<pid>`) next to `skill_dir` that still hold a
+/// skill: what an install killed between its two renames leaves behind.
+fn leftover_backups(skill_dir: &Path) -> Vec<PathBuf> {
+    let Some(root) = skill_dir.parent() else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    let prefix = format!(".{SKILL_NAME}.bak-");
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| e.path())
+        .filter(|p| p.join("SKILL.md").is_file())
+        .collect()
+}
+
+/// Version and status of the skill folder `skill_dir`, or `None` when there
+/// is no install. A missing folder with a leftover backup next to it is an
+/// interrupted install: still reported, so `--update` can repair it.
+fn probe_install(skill_dir: &Path, binary: &str) -> Option<(Option<String>, SkillStatus)> {
+    if skill_dir.join("SKILL.md").is_file() {
+        return Some(classify_install(skill_dir, binary));
+    }
+    let backup = leftover_backups(skill_dir).into_iter().next()?;
+    tracing::debug!(target: "codemark::skill", backup = %backup.display(), "found interrupted install");
+    Some((installed_skill_version(&backup), SkillStatus::Interrupted))
 }
 
 /// Mark a staged skill as deliberately pinned to `version`: a `PINNED`
@@ -471,6 +510,9 @@ enum SkillStatus {
     Pinned,
     /// Skill predates version pinning, so its version is unknown.
     Unversioned,
+    /// An install was killed mid-swap: the skill folder is missing and the
+    /// previous install sits in a leftover backup.
+    Interrupted,
     /// Either side is a development build; comparison skipped.
     Dev,
 }
@@ -482,12 +524,13 @@ impl SkillStatus {
             SkillStatus::Mismatch => "mismatch",
             SkillStatus::Pinned => "pinned",
             SkillStatus::Unversioned => "unversioned",
+            SkillStatus::Interrupted => "interrupted",
             SkillStatus::Dev => "dev",
         }
     }
 
     fn needs_reinstall(&self) -> bool {
-        matches!(self, SkillStatus::Mismatch | SkillStatus::Unversioned)
+        matches!(self, SkillStatus::Mismatch | SkillStatus::Unversioned | SkillStatus::Interrupted)
     }
 }
 
@@ -650,9 +693,9 @@ fn scan_installs(
             };
             for root in roots {
                 let path = root.join(SKILL_NAME);
-                if !path.join("SKILL.md").is_file() {
+                let Some((version, status)) = probe_install(&path, binary) else {
                     continue;
-                }
+                };
                 // User and project roots coincide when run from $HOME; compare
                 // canonical paths so symlinked prefixes (macOS /var ->
                 // /private/var) don't report the same install twice.
@@ -661,7 +704,6 @@ fn scan_installs(
                     continue;
                 }
                 seen.push(key);
-                let (version, status) = classify_install(&path, binary);
                 tracing::debug!(
                     target: "codemark::skill",
                     agent = ?a,
@@ -711,11 +753,10 @@ fn user_scan_needs_home(
 /// Check the skill installed in an explicit skills directory (`--dir`).
 fn scan_dir(skills_root: &Path, binary: &str) -> Vec<SkillInstall> {
     let path = skills_root.join(SKILL_NAME);
-    if !path.join("SKILL.md").is_file() {
+    let Some((version, status)) = probe_install(&path, binary) else {
         tracing::debug!(target: "codemark::skill", path = %path.display(), "no skill in --dir");
         return Vec::new();
-    }
-    let (version, status) = classify_install(&path, binary);
+    };
     tracing::debug!(
         target: "codemark::skill",
         path = %path.display(),
@@ -850,7 +891,16 @@ fn handle_update(mode: &OutputMode, installs: Vec<SkillInstall>, dir: Option<&Pa
                 .iter()
                 .map(|i| {
                     let mut item = install_json(i);
-                    item["updated"] = serde_json::json!(updated.contains(&i.path));
+                    let did_update = updated.contains(&i.path);
+                    item["updated"] = serde_json::json!(did_update);
+                    if did_update {
+                        // `skill_version`/`status` describe the install now,
+                        // as in `--check`; the scan's view moves to `previous_*`.
+                        item["previous_skill_version"] = item["skill_version"].clone();
+                        item["previous_status"] = item["status"].clone();
+                        item["skill_version"] = serde_json::json!(BINARY_VERSION);
+                        item["status"] = serde_json::json!(SkillStatus::Current.as_str());
+                    }
                     item
                 })
                 .collect();
@@ -891,6 +941,9 @@ fn render_update_report(installs: &[SkillInstall], binary: &str, dir: Option<&Pa
             SkillStatus::Mismatch | SkillStatus::Unversioned => {
                 format!("updated   {label}: skill {shown} -> {binary}")
             }
+            SkillStatus::Interrupted => {
+                format!("repaired  {label}: interrupted install (skill {shown}) -> {binary}")
+            }
             SkillStatus::Current => format!("ok        {label}: skill {shown} already current"),
             SkillStatus::Pinned => {
                 format!("pinned    {label}: kept skill {shown} (installed with --version)")
@@ -930,10 +983,14 @@ fn render_check_report(installs: &[SkillInstall], binary: &str, dir: Option<&Pat
                     "pinned    {label}: skill {shown} was installed with --version on purpose (codemark {binary}); --update leaves it alone"
                 );
             }
-            SkillStatus::Mismatch | SkillStatus::Unversioned => {
+            SkillStatus::Mismatch | SkillStatus::Unversioned | SkillStatus::Interrupted => {
                 let summary = if i.status == SkillStatus::Unversioned {
                     format!(
                         "unversioned {label}: your codemark skill's version is unknown (it predates version pinning) and may not match the codemark binary ({binary})"
+                    )
+                } else if i.status == SkillStatus::Interrupted {
+                    format!(
+                        "interrupted {label}: a previous install of the codemark skill was interrupted and the skill folder is missing"
                     )
                 } else {
                     format!(
@@ -1564,6 +1621,31 @@ mod tests {
         assert!(claude.join(SKILL_NAME).symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(read_version_file(&agents.join(SKILL_NAME)).as_deref(), Some(BINARY_VERSION));
         assert_eq!(read_version_file(&claude.join(SKILL_NAME)).as_deref(), Some(BINARY_VERSION));
+    }
+
+    #[test]
+    fn test_interrupted_install_is_reported_and_repaired() {
+        // An install killed between its renames: codemark/ gone, backup left.
+        let tmp = tempfile::tempdir().unwrap();
+        install_skill_at(tmp.path(), Some(BINARY_VERSION));
+        let skill = tmp.path().join(SKILL_NAME);
+        let backup = tmp.path().join(format!(".{SKILL_NAME}.bak-424242"));
+        std::fs::rename(&skill, &backup).unwrap();
+
+        // Reported as stale even though the backup's version is current.
+        let found = scan_dir(tmp.path(), BINARY_VERSION);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].status, SkillStatus::Interrupted);
+        assert!(found[0].status.needs_reinstall());
+        assert_eq!(found[0].path, skill);
+        let out = render_check_report(&found, BINARY_VERSION, None);
+        assert!(out.starts_with("interrupted dir:"), "{out}");
+
+        // Reinstalling restores the folder and clears the leftover backup.
+        install_staged(&found[0].path, stage_embedded).unwrap();
+        assert!(skill.join("SKILL.md").is_file());
+        assert!(!backup.exists());
+        assert_eq!(scan_dir(tmp.path(), BINARY_VERSION)[0].status, SkillStatus::Current);
     }
 
     #[test]
