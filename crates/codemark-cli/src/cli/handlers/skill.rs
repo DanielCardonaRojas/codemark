@@ -347,6 +347,21 @@ impl InstallTarget {
     }
 }
 
+/// Stands in for a `--dir` path that can't be pasted into a command verbatim.
+const DIR_PLACEHOLDER: &str = "<DIR>";
+
+/// `path` as a string, if every character means the same thing unquoted in
+/// POSIX shells, PowerShell, and cmd.exe. `\` is only allowed on Windows: it
+/// is the path separator there, but an escape in POSIX shells.
+fn shell_safe_path(path: &Path) -> Option<String> {
+    let s = path.to_str()?;
+    let separator_ok = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    let safe = !s.is_empty()
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || separator_ok(c) || "._-+:~".contains(c))
+        && !s.starts_with(['~', '-']);
+    safe.then(|| s.to_string())
+}
+
 /// One installed skill found by `--check`.
 struct SkillInstall {
     target: InstallTarget,
@@ -370,10 +385,11 @@ impl SkillInstall {
                 scope_name(*scope)
             ),
             InstallTarget::Dir(dir) => {
-                let dir = dir.display().to_string();
-                let dir =
-                    if dir.contains(char::is_whitespace) { format!("\"{dir}\"") } else { dir };
-                format!("codemark install-skill --dir {dir} --force")
+                // Quoting rules differ across sh, PowerShell, and cmd.exe, so a
+                // path that would need quoting is never pasted in: the command
+                // keeps a `<DIR>` placeholder and the report names the path.
+                let arg = shell_safe_path(dir).unwrap_or_else(|| DIR_PLACEHOLDER.to_string());
+                format!("codemark install-skill --dir {arg} --force")
             }
         }
     }
@@ -619,7 +635,14 @@ fn render_check_report(installs: &[SkillInstall], binary: &str, dir: Option<&Pat
                         "mismatch  {label}: your codemark skill ({shown}) doesn't match the codemark binary ({binary})"
                     )
                 };
-                let _ = writeln!(out, "{summary}. Run{from}: {}", i.reinstall_command());
+                let command = i.reinstall_command();
+                let _ = write!(out, "{summary}. Run{from}: {command}");
+                if let InstallTarget::Dir(dir) = &i.target
+                    && command.contains(DIR_PLACEHOLDER)
+                {
+                    let _ = write!(out, " (with {DIR_PLACEHOLDER} = {})", dir.display());
+                }
+                let _ = writeln!(out);
             }
         }
         let _ = writeln!(out, "          {}", i.path.display());
@@ -1086,12 +1109,43 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].target, InstallTarget::Dir(root.clone()));
         assert_eq!(found[0].status, SkillStatus::Mismatch);
-        assert_eq!(
-            found[0].reinstall_command(),
-            format!("codemark install-skill --dir \"{}\" --force", root.display())
-        );
+        // A path with a space would need shell-specific quoting.
+        assert_eq!(found[0].reinstall_command(), "codemark install-skill --dir <DIR> --force");
         let out = render_check_report(&found, "0.8.0", Some(&root));
         assert!(out.starts_with("mismatch  dir: your codemark skill (0.7.30)"), "{out}");
+        assert!(out.contains(&format!("--force (with <DIR> = {})", root.display())), "{out}");
+
+        let plain = InstallTarget::Dir(PathBuf::from("/sandbox/claude/skills"));
+        let install = SkillInstall {
+            target: plain,
+            path: PathBuf::from("/sandbox/claude/skills/codemark"),
+            run_from: None,
+            version: None,
+            status: SkillStatus::Unversioned,
+        };
+        assert_eq!(
+            install.reinstall_command(),
+            "codemark install-skill --dir /sandbox/claude/skills --force"
+        );
+        assert!(!render_check_report(&[install], "0.8.0", None).contains("<DIR>"));
+    }
+
+    #[test]
+    fn test_shell_safe_path() {
+        assert!(shell_safe_path(Path::new("/a/b-c_d.e/skills")).is_some());
+        assert_eq!(shell_safe_path(Path::new("C:\\Users\\me")).is_some(), cfg!(windows));
+        for bad in [
+            "/home/o'connor/skills",
+            "/a b/skills",
+            "/a/$HOME",
+            "/a/`x`",
+            "/a/b;c",
+            "~/s",
+            "/a/b,c",
+            "/a/@b",
+        ] {
+            assert_eq!(shell_safe_path(Path::new(bad)), None, "{bad}");
+        }
     }
 
     #[test]
