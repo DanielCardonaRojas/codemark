@@ -177,18 +177,28 @@ pub async fn handle_install_skill(
         return Err(e);
     }
 
-    // Swap the freshly extracted skill into place. Only now is the old install
-    // removed, immediately before the rename, minimizing the failure window.
-    if target_dir.exists() {
-        std::fs::remove_dir_all(&target_dir).map_err(|e| {
-            let _ = std::fs::remove_dir_all(&staging_root);
-            Error::Operation(format!("failed to remove existing skill: {e}"))
-        })?;
+    // Swap the freshly extracted skill into place. The old install is moved
+    // aside (not deleted) first, so a failed swap can put it back.
+    let backup_dir = skills_root.join(format!(".{SKILL_NAME}.bak-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&backup_dir);
+    let had_existing = target_dir.exists();
+    if had_existing && let Err(e) = std::fs::rename(&target_dir, &backup_dir) {
+        let _ = std::fs::remove_dir_all(&staging_root);
+        return Err(Error::Operation(format!("failed to move existing skill aside: {e}")));
     }
     if let Err(e) = std::fs::rename(&staged_skill, &target_dir) {
+        if had_existing && let Err(restore) = std::fs::rename(&backup_dir, &target_dir) {
+            tracing::error!(
+                target: "codemark::skill",
+                backup = %backup_dir.display(),
+                error = %restore,
+                "failed to restore previous skill after a failed install"
+            );
+        }
         let _ = std::fs::remove_dir_all(&staging_root);
         return Err(Error::Operation(format!("failed to install skill: {e}")));
     }
+    let _ = std::fs::remove_dir_all(&backup_dir);
     let _ = std::fs::remove_dir_all(&staging_root);
 
     tracing::debug!(target: "codemark::skill", target = %target_dir.display(), "skill extracted");
@@ -351,13 +361,12 @@ impl InstallTarget {
 const DIR_PLACEHOLDER: &str = "<DIR>";
 
 /// `path` as a string, if every character means the same thing unquoted in
-/// POSIX shells, PowerShell, and cmd.exe. `\` is only allowed on Windows: it
-/// is the path separator there, but an escape in POSIX shells.
+/// POSIX shells, PowerShell, and cmd.exe. `\` is rejected even on Windows,
+/// where a POSIX shell (Git Bash, MSYS) would consume it as an escape.
 fn shell_safe_path(path: &Path) -> Option<String> {
     let s = path.to_str()?;
-    let separator_ok = |c: char| c == '/' || (cfg!(windows) && c == '\\');
     let safe = !s.is_empty()
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || separator_ok(c) || "._-+:~".contains(c))
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:~".contains(c))
         && !s.starts_with(['~', '-']);
     safe.then(|| s.to_string())
 }
@@ -490,6 +499,20 @@ fn scan_installs(
     found
 }
 
+/// Whether a `--check` over `agent`/`scope` has a user-scope root under the
+/// home directory: every agent except Claude with `CLAUDE_CONFIG_DIR` set.
+fn user_scan_needs_home(
+    agent: Option<SkillAgent>,
+    scope: Option<SkillScope>,
+    claude_config_set: bool,
+) -> bool {
+    scope != Some(SkillScope::Project)
+        && ALL_AGENTS
+            .into_iter()
+            .filter(|a| agent.is_none_or(|x| x == *a))
+            .any(|a| !(a == SkillAgent::Claude && claude_config_set))
+}
+
 /// Check the skill installed in an explicit skills directory (`--dir`).
 fn scan_dir(skills_root: &Path, binary: &str) -> Vec<SkillInstall> {
     let path = skills_root.join(SKILL_NAME);
@@ -527,19 +550,18 @@ fn handle_check(
     let installs = if let Some(dir) = &dir {
         scan_dir(dir, BINARY_VERSION)
     } else {
-        // Resolve only the base directories the selected scope needs, so e.g.
-        // `--scope user` still works when the working directory was deleted.
-        // A missing home only matters for roots that live under it.
-        let home = if scope != Some(SkillScope::Project) {
-            codemark_core::config::home_dir()
+        // Resolve only the base directories the selected targets need, so
+        // e.g. `--scope user` still works when the working directory was
+        // deleted, and a Claude check under CLAUDE_CONFIG_DIR needs no home.
+        // A needed root that can't be resolved fails the check rather than
+        // silently skipping it.
+        let claude_config = claude_config_dir();
+        let home = if user_scan_needs_home(agent, scope, claude_config.is_some()) {
+            Some(home_dir()?)
         } else {
             None
         };
         let cwd = if scope != Some(SkillScope::User) { Some(current_dir()?) } else { None };
-        let claude_config = claude_config_dir();
-        if home.is_none() && cwd.is_none() && claude_config.is_none() {
-            return Err(Error::Operation("could not determine home directory".to_string()));
-        }
         scan_installs(
             agent,
             scope,
@@ -1131,9 +1153,21 @@ mod tests {
     }
 
     #[test]
+    fn test_user_scan_needs_home() {
+        // Claude alone under CLAUDE_CONFIG_DIR is the only home-free user scan.
+        assert!(!user_scan_needs_home(Some(SkillAgent::Claude), None, true));
+        assert!(user_scan_needs_home(Some(SkillAgent::Claude), None, false));
+        // The override is Claude's only: other agents still need home.
+        assert!(user_scan_needs_home(Some(SkillAgent::Copilot), Some(SkillScope::User), true));
+        assert!(user_scan_needs_home(None, None, true));
+        // Project-only scans never need home.
+        assert!(!user_scan_needs_home(None, Some(SkillScope::Project), false));
+    }
+
+    #[test]
     fn test_shell_safe_path() {
         assert!(shell_safe_path(Path::new("/a/b-c_d.e/skills")).is_some());
-        assert_eq!(shell_safe_path(Path::new("C:\\Users\\me")).is_some(), cfg!(windows));
+        assert_eq!(shell_safe_path(Path::new("C:\\Users\\me")), None);
         for bad in [
             "/home/o'connor/skills",
             "/a b/skills",
