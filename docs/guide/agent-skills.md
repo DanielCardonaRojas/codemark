@@ -65,8 +65,17 @@ the skill tells the agent not to warn about the difference. Reinstall without
 The pin is a `PINNED` marker file that this version of the CLI writes next to
 `SKILL.md`. A `--version` install made by an older CLI has no marker, so
 `--update` treats it as stale and replaces it with the built-in skill. To keep
-such an install, rerun `codemark install-skill --version <tag> --force` with
-the current CLI before running `--update`.
+such an install, re-pin it with the current CLI before running `--update`,
+using the same target as the original install (`--dir`, or `--agent`/`--scope`
+— run from the project for a project install):
+
+```bash
+codemark install-skill --agent claude --scope user --version <tag> --force
+```
+
+Pinning only applies when `<tag>` differs from the binary's version: a
+`--version` equal to the binary's installs the built-in skill, which already
+matches and needs no pin.
 
 ### Sandboxed and custom locations
 

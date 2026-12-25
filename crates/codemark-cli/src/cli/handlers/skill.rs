@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use crate::cli::output::OutputMode;
 use crate::cli::{Cli, InstallSkillArgs, SkillAgent, SkillScope};
 use codemark_core::error::{Error, Result};
+use codemark_core::process::process_alive;
 use codemark_core::sync::build_sync_http_client;
 
 const SKILL_NAME: &str = "codemark";
@@ -360,16 +361,22 @@ fn install_staged(target: &Path, stage: impl FnOnce(&Path) -> Result<PathBuf>) -
 }
 
 /// Backups (`.codemark.bak-<pid>`) next to `skill_dir` that still hold a
-/// skill: what an install killed between its two renames leaves behind.
+/// skill and whose process is gone: what an install killed between its two
+/// renames leaves behind. A backup owned by a running install (another
+/// process mid-swap) is never treated as leftover, so recovery can't delete
+/// a backup that its owner may still need to restore.
 fn leftover_backups(skill_dir: &Path) -> Vec<PathBuf> {
     let Some(root) = skill_dir.parent() else { return Vec::new() };
     let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
     let prefix = format!(".{SKILL_NAME}.bak-");
     entries
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
-        .map(|e| e.path())
-        .filter(|p| p.join("SKILL.md").is_file())
+        .filter_map(|e| {
+            let name = e.file_name();
+            let pid = name.to_str()?.strip_prefix(&prefix)?.parse::<u32>().ok()?;
+            let orphaned = pid != std::process::id() && !process_alive(pid);
+            (orphaned && e.path().join("SKILL.md").is_file()).then(|| e.path())
+        })
         .collect()
 }
 
@@ -1623,14 +1630,24 @@ mod tests {
         assert_eq!(read_version_file(&claude.join(SKILL_NAME)).as_deref(), Some(BINARY_VERSION));
     }
 
+    // Off unix, process_alive conservatively says every pid is alive, so no
+    // backup is ever treated as leftover.
+    #[cfg(unix)]
     #[test]
     fn test_interrupted_install_is_reported_and_repaired() {
         // An install killed between its renames: codemark/ gone, backup left.
         let tmp = tempfile::tempdir().unwrap();
         install_skill_at(tmp.path(), Some(BINARY_VERSION));
         let skill = tmp.path().join(SKILL_NAME);
-        let backup = tmp.path().join(format!(".{SKILL_NAME}.bak-424242"));
+        // i32::MAX is above any OS's pid limit, so that process is dead.
+        let backup = tmp.path().join(format!(".{SKILL_NAME}.bak-{}", i32::MAX));
         std::fs::rename(&skill, &backup).unwrap();
+
+        // A backup owned by a live process (here: this one) is not leftover.
+        let live = tmp.path().join(format!(".{SKILL_NAME}.bak-{}", std::process::id()));
+        std::fs::rename(&backup, &live).unwrap();
+        assert!(scan_dir(tmp.path(), BINARY_VERSION).is_empty());
+        std::fs::rename(&live, &backup).unwrap();
 
         // Reported as stale even though the backup's version is current.
         let found = scan_dir(tmp.path(), BINARY_VERSION);

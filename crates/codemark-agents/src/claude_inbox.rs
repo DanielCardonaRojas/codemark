@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use codemark_core::process::process_alive;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -229,20 +230,6 @@ fn git_common_dir(dir: &Path) -> Option<PathBuf> {
         c.insert(dir.to_path_buf(), found.clone());
     }
     found
-}
-
-#[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
-    let Ok(pid) = i32::try_from(pid) else { return false };
-    // Signal 0 checks existence; EPERM means it exists but isn't ours.
-    // SAFETY: kill(2) with signal 0 sends nothing.
-    let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn process_alive(_pid: u32) -> bool {
-    true
 }
 
 /// The session's inbox token, if its key file is readable. Optional on macOS
