@@ -62,6 +62,12 @@ reports it as `pinned` rather than `mismatch`, `--update` leaves it alone, and
 the skill tells the agent not to warn about the difference. Reinstall without
 `--version` to go back to the built-in skill.
 
+The pin is a `PINNED` marker file that this version of the CLI writes next to
+`SKILL.md`. A `--version` install made by an older CLI has no marker, so
+`--update` treats it as stale and replaces it with the built-in skill. To keep
+such an install, rerun `codemark install-skill --version <tag> --force` with
+the current CLI before running `--update`.
+
 ### Sandboxed and custom locations
 
 When your agent runs in a sandbox (e.g.

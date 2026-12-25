@@ -162,10 +162,10 @@ pub async fn handle_install_skill(
     }
 
     match &pinned {
-        None => install_staged(&skills_root, stage_embedded)?,
+        None => install_staged(&target_dir, stage_embedded)?,
         Some(v) => {
             let bytes = download_skill_archive(v).await?;
-            install_staged(&skills_root, |staging_root| stage_archive(&bytes, staging_root, v))?
+            install_staged(&target_dir, |staging_root| stage_archive(&bytes, staging_root, v))?
         }
     };
 
@@ -282,16 +282,28 @@ fn stage_archive(bytes: &[u8], staging_root: &Path, version: &str) -> Result<Pat
 }
 
 /// Stage a skill with `stage` (given a fresh staging root, it returns the
-/// staged `codemark/` folder) and swap it into `<skills_root>/codemark`.
+/// staged `codemark/` folder) and swap it into the skill folder `target`.
+///
+/// An existing `target` is resolved through symlinks first, so a skill shared
+/// by linking one agent's folder to another's is updated at its destination
+/// and the link keeps working, instead of the link being replaced by a copy.
 ///
 /// Staging happens next to the target so a failure partway through (corrupt
 /// archive, disk full) never touches an existing install, and the final
 /// rename stays on one filesystem.
-fn install_staged(
-    skills_root: &Path,
-    stage: impl FnOnce(&Path) -> Result<PathBuf>,
-) -> Result<PathBuf> {
-    let target_dir = skills_root.join(SKILL_NAME);
+fn install_staged(target: &Path, stage: impl FnOnce(&Path) -> Result<PathBuf>) -> Result<PathBuf> {
+    let target_dir = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    if target_dir != target {
+        tracing::debug!(
+            target: "codemark::skill",
+            link = %target.display(),
+            resolved = %target_dir.display(),
+            "installing through symlinked skill folder"
+        );
+    }
+    let skills_root = target_dir.parent().ok_or_else(|| {
+        Error::Operation(format!("invalid skill folder: {}", target_dir.display()))
+    })?;
     std::fs::create_dir_all(skills_root)
         .map_err(|e| Error::Operation(format!("failed to create install directory: {e}")))?;
 
@@ -589,11 +601,6 @@ impl SkillInstall {
             }
         }
     }
-
-    /// The skills root (parent of the `codemark/` folder).
-    fn skills_root(&self) -> &Path {
-        self.path.parent().unwrap_or(&self.path)
-    }
 }
 
 /// Directories that may hold a project-scope install, nearest first: `cwd`
@@ -819,7 +826,7 @@ fn handle_update(mode: &OutputMode, installs: Vec<SkillInstall>, dir: Option<&Pa
             to = BINARY_VERSION,
             "updating installed skill"
         );
-        match install_staged(install.skills_root(), stage_embedded) {
+        match install_staged(&install.path, stage_embedded) {
             Ok(_) => updated.push(install.path.clone()),
             Err(e) => failures.push(format!("{}: {e}", install.path.display())),
         }
@@ -1319,7 +1326,7 @@ mod tests {
             project.update_command(),
             "codemark install-skill --update --agent claude --scope project"
         );
-        assert_eq!(project.skills_root(), repo.join(".claude/skills"));
+        assert_eq!(project.path, repo.join(".claude/skills").join(SKILL_NAME));
 
         let user = found.iter().find(|i| i.target.scope() == Some(SkillScope::User)).unwrap();
         assert_eq!(user.status, SkillStatus::Unversioned);
@@ -1519,7 +1526,7 @@ mod tests {
         install_skill_at(tmp.path(), Some("0.1.0"));
         std::fs::write(tmp.path().join(SKILL_NAME).join("stale.md"), "old").unwrap();
 
-        let target = install_staged(tmp.path(), stage_embedded).unwrap();
+        let target = install_staged(&tmp.path().join(SKILL_NAME), stage_embedded).unwrap();
         assert_eq!(read_version_file(&target).as_deref(), Some(BINARY_VERSION));
         assert!(!target.join("stale.md").exists());
         // No staging or backup dirs are left behind.
@@ -1530,9 +1537,33 @@ mod tests {
         assert_eq!(names, [SKILL_NAME]);
 
         // A failed stage leaves the existing install untouched.
-        let err = install_staged(tmp.path(), |_| Err(Error::Operation("boom".into())));
+        let err =
+            install_staged(&tmp.path().join(SKILL_NAME), |_| Err(Error::Operation("boom".into())));
         assert!(err.is_err());
         assert_eq!(read_version_file(&target).as_deref(), Some(BINARY_VERSION));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_install_staged_updates_symlinked_skill_at_destination() {
+        // `.claude/skills/codemark` -> `.agents/skills/codemark`: one shared skill.
+        let tmp = tempfile::tempdir().unwrap();
+        let agents = tmp.path().join(".agents/skills");
+        let claude = tmp.path().join(".claude/skills");
+        install_skill_at(&agents, Some("0.1.0"));
+        std::fs::create_dir_all(&claude).unwrap();
+        std::os::unix::fs::symlink(agents.join(SKILL_NAME), claude.join(SKILL_NAME)).unwrap();
+
+        // The scan dedupes them into one stale install (the Claude path)...
+        let found =
+            scan_installs(None, Some(SkillScope::User), "0.2.0", Some(tmp.path()), None, None);
+        assert_eq!(found.len(), 1);
+
+        // ...and updating it refreshes the shared folder, keeping the link.
+        install_staged(&found[0].path, stage_embedded).unwrap();
+        assert!(claude.join(SKILL_NAME).symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(read_version_file(&agents.join(SKILL_NAME)).as_deref(), Some(BINARY_VERSION));
+        assert_eq!(read_version_file(&claude.join(SKILL_NAME)).as_deref(), Some(BINARY_VERSION));
     }
 
     #[test]

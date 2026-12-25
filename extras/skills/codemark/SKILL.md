@@ -31,9 +31,12 @@ ignoring a leading `v`. If they differ, tell the user — in one line, without
 stopping your task — that their codemark skill (**0.0.0-dev**) doesn't match
 the codemark binary (`<version>`), and suggest
 `codemark install-skill --update`, which refreshes every stale install from
-the skill built into the binary. If the skill lives in a custom location
-(sandboxes, Nix), suggest `codemark install-skill --update --dir <skills-dir>`
-instead. If `--update` isn't recognized, the binary is older than this skill:
+the skill built into the binary. If the skill lives in a writable custom
+location (e.g. a sandbox mount), suggest
+`codemark install-skill --update --dir <skills-dir>` instead. If the skill
+directory is read-only or generated declaratively (Nix, home-manager), suggest
+rebuilding that environment so it regenerates the skill with the new binary.
+If `--update` isn't recognized, the binary is older than this skill:
 suggest upgrading codemark. Skip the warning when either version is a
 development build (ends in `-dev`).
 
