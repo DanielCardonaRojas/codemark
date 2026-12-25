@@ -23,20 +23,18 @@ This skill was released for codemark **0.0.0-dev** (also recorded in the
 once per session:
 
 ```
-codemark install-skill --check
+codemark --version
 ```
 
-It compares every installed codemark skill against the `codemark` binary. If an
-install's status is `mismatch`, tell the user — in one line, without stopping
-your task — that their codemark skill doesn't match the binary. If it is
-`unversioned`, say instead that the skill's version is unknown (it predates
-version pinning) and may be out of date. In both cases quote the exact
-reinstall command it prints (e.g.
-`codemark install-skill --agent claude --scope user --force`), plus the
-directory to run it from when it reports one (`run_from`). If `--check` is
-not recognized, the binary predates this skill: run `codemark --version` and
-suggest upgrading codemark. Skip the warning for development builds (versions ending in
-`-dev`).
+It prints `codemark <version>`. Compare that version with the one above,
+ignoring a leading `v`. If they differ, tell the user — in one line, without
+stopping your task — that their codemark skill (**0.0.0-dev**) doesn't match
+the codemark binary (`<version>`), and suggest
+`codemark install-skill --check` to find the stale install and print the exact
+command that reinstalls it. If the skill was installed into a custom location
+(sandboxes, Nix), the check takes that directory as
+`codemark install-skill --check --dir <skills-dir>`. Skip the warning when
+either version is a development build (ends in `-dev`).
 
 ## Active Context
 
