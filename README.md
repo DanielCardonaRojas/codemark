@@ -59,6 +59,9 @@ rebuilt from scratch every time.
 codemark install-skill --agent claude --scope user
 ```
 
+Running your agent in a sandbox? `CLAUDE_CONFIG_DIR` is honored, or pass
+`--dir <skills-dir>` — see [Sandboxed and custom locations](./docs/guide/agent-skills.md#sandboxed-and-custom-locations).
+
 Then just ask, in any session:
 
 > *"Trace how a request flows from the HTTP router to the database. Create a

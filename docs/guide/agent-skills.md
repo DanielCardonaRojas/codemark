@@ -38,10 +38,37 @@ The check covers your user-scope installs plus project installs from the current
 directory up to its repository root. It doesn't look inside other projects, so
 run it from each project that has its own skill install.
 
-Skills installed from this release onward also run the check themselves at the
-start of a session and tell you when they are out of date. Skills installed
-before that don't include the check, so after upgrading run
-`codemark install-skill --check` once yourself to find and refresh them.
+Skills also check themselves at the start of a session: the agent compares the
+version the skill was released for with `codemark --version` and tells you when
+they differ. That check needs no filesystem access, so it works inside sandboxes
+too. Skills installed before version pinning don't include it, so after
+upgrading run `codemark install-skill --check` once yourself to find and refresh
+them.
+
+### Sandboxed and custom locations
+
+When your agent runs in a sandbox (e.g.
+[agent-sandbox.nix](https://github.com/archie-judd/agent-sandbox.nix)), its
+config directory is often mounted somewhere other than `~/.claude`.
+
+- **Claude Code** — user-scope installs and checks honor `CLAUDE_CONFIG_DIR`,
+  exactly like Claude Code does, so the skill lands in
+  `$CLAUDE_CONFIG_DIR/skills/codemark`:
+
+  ```bash
+  CLAUDE_CONFIG_DIR=/path/to/claude codemark install-skill --agent claude --scope user
+  ```
+
+- **Any other location** — pass the skills directory explicitly. The skill is
+  installed into `<dir>/codemark`, and `--check` accepts the same directory:
+
+  ```bash
+  codemark install-skill --dir /path/to/skills
+  codemark install-skill --check --dir /path/to/skills
+  ```
+
+`--dir` replaces `--agent`/`--scope`, and installs only the skill folder (no
+Gemini command shim).
 
 ::: tip Author identity
 When the agent creates bookmarks it identifies itself with `--created-by`

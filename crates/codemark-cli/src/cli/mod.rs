@@ -1863,13 +1863,20 @@ pub struct AuthLogoutArgs {
 pub struct InstallSkillArgs {
     #[command(flatten)]
     pub output: OutputArgs,
-    /// Target AI coding agent (determines the install directory)
-    #[arg(long, value_enum, required_unless_present = "check")]
+    /// Target AI coding agent (determines the install directory). Claude's
+    /// user scope honors `CLAUDE_CONFIG_DIR`.
+    #[arg(long, value_enum, required_unless_present_any = ["check", "dir"], conflicts_with = "dir")]
     pub agent: Option<SkillAgent>,
 
     /// Install scope: user (global) or project (current repo)
-    #[arg(long, value_enum, required_unless_present = "check")]
+    #[arg(long, value_enum, required_unless_present_any = ["check", "dir"], conflicts_with = "dir")]
     pub scope: Option<SkillScope>,
+
+    /// Skills directory to install into (or check) instead of an agent's
+    /// default, e.g. a config dir mounted elsewhere in a sandbox. The skill
+    /// lands in `<DIR>/codemark`.
+    #[arg(long, value_name = "DIR")]
+    pub dir: Option<PathBuf>,
 
     /// Skill version tag to fetch (defaults to this binary's version)
     #[arg(long, conflicts_with = "check")]

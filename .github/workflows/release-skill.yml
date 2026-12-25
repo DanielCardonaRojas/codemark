@@ -27,7 +27,7 @@ jobs:
         run: |
           # The repo copy carries the `0.0.0-dev` placeholder; pin the release
           # version so the installed skill can detect a mismatched binary
-          # (`codemark install-skill --check`).
+          # (`codemark install-skill --check`, or the skill comparing it with `codemark --version`).
           set -euo pipefail
           SKILL_DIR=extras/skills/codemark
           printf '%s\n' "${VERSION}" > "${SKILL_DIR}/VERSION"
