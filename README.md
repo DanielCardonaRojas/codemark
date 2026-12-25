@@ -59,6 +59,8 @@ rebuilt from scratch every time.
 codemark install-skill --agent claude --scope user
 ```
 
+The skill is built into the binary, so this works offline. After upgrading
+codemark, run `codemark install-skill --update` to refresh installed skills.
 Running your agent in a sandbox? `CLAUDE_CONFIG_DIR` is honored, or pass
 `--dir <skills-dir>` — see [Sandboxed and custom locations](./docs/guide/agent-skills.md#sandboxed-and-custom-locations).
 

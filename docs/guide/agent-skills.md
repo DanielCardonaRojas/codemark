@@ -18,11 +18,22 @@ codemark install-skill --agent claude --scope user
 Use `--scope project` to install it into a single repo (committed in
 `.agents/skills`), or `--scope user` for every project.
 
+The skill is built into the `codemark` binary, so installing it needs no
+network access and always matches the binary that wrote it.
+
 ### Keeping the skill in sync with the binary
 
-Each released skill pins the codemark version it was published for (a `VERSION`
-file next to `SKILL.md`, mirrored in the `metadata.codemark-version` frontmatter
-field). After upgrading codemark, check your installed skills:
+Agents read the installed copy, not the binary, so upgrading codemark leaves
+installed skills behind. Each install records the codemark version it was
+written for (a `VERSION` file next to `SKILL.md`, mirrored in the
+`metadata.codemark-version` frontmatter field). After upgrading, refresh every
+stale install from the new binary:
+
+```bash
+codemark install-skill --update
+```
+
+To see what would change without touching anything, run the check instead:
 
 ```bash
 codemark install-skill --check --format table
@@ -30,20 +41,26 @@ codemark install-skill --check --format table
 
 Every install whose version differs from the binary (`mismatch`), or that
 predates version pinning and records no version (`unversioned`), is listed with
-the exact command that reinstalls the matching skill, e.g.
-`codemark install-skill --agent claude --scope user --force`. Narrow the scan
-with `--agent`/`--scope`.
-
-The check covers your user-scope installs plus project installs from the current
-directory up to its repository root. It doesn't look inside other projects, so
-run it from each project that has its own skill install.
+the command that updates it. Narrow either command with `--agent`/`--scope`.
+Both cover your user-scope installs plus project installs from the current
+directory up to its repository root. They don't look inside other projects, so
+run them from each project that has its own skill install.
 
 Skills also check themselves at the start of a session: the agent compares the
-version the skill was released for with `codemark --version` and tells you when
-they differ. That check needs no filesystem access, so it works inside sandboxes
-too. Skills installed before version pinning don't include it, so after
-upgrading run `codemark install-skill --check` once yourself to find and refresh
-them.
+version the skill was written for with `codemark --version` and tells you to
+run `--update` when they differ. That check needs no filesystem access, so it
+works inside sandboxes too. Skills installed before version pinning don't
+include it, so after upgrading run `codemark install-skill --update` once
+yourself.
+
+### Installing another release's skill
+
+`--version <tag>` downloads the skill of a different codemark release from
+GitHub instead of using the built-in one. Versions are compared exactly
+(codemark doesn't follow semver), so such an install is **pinned**: `--check`
+reports it as `pinned` rather than `mismatch`, `--update` leaves it alone, and
+the skill tells the agent not to warn about the difference. Reinstall without
+`--version` to go back to the built-in skill.
 
 ### Sandboxed and custom locations
 
@@ -51,8 +68,8 @@ When your agent runs in a sandbox (e.g.
 [agent-sandbox.nix](https://github.com/archie-judd/agent-sandbox.nix)), its
 config directory is often mounted somewhere other than `~/.claude`.
 
-- **Claude Code** — user-scope installs and checks honor `CLAUDE_CONFIG_DIR`,
-  exactly like Claude Code does, so the skill lands in
+- **Claude Code** — user-scope installs, checks, and updates honor
+  `CLAUDE_CONFIG_DIR`, exactly like Claude Code does, so the skill lands in
   `$CLAUDE_CONFIG_DIR/skills/codemark`:
 
   ```bash
@@ -60,15 +77,34 @@ config directory is often mounted somewhere other than `~/.claude`.
   ```
 
 - **Any other location** — pass the skills directory explicitly. The skill is
-  installed into `<dir>/codemark`, and `--check` accepts the same directory:
+  installed into `<dir>/codemark`, and `--check`/`--update` accept the same
+  directory:
 
   ```bash
   codemark install-skill --dir /path/to/skills
-  codemark install-skill --check --dir /path/to/skills
+  codemark install-skill --update --dir /path/to/skills
   ```
 
 `--dir` replaces `--agent`/`--scope`, and installs only the skill folder (no
 Gemini command shim).
+
+### Read-only skill directories and Nix
+
+When the skill directory is managed declaratively (home-manager, a Nix
+derivation) or read-only inside the sandbox, have the binary write the files
+for you at build time. `--dir` works offline, so it runs inside a Nix build:
+
+```bash
+codemark install-skill --dir "$out"   # writes $out/codemark/...
+```
+
+Or print a single file to stdout — `SKILL.md` by default, or any reference file
+it links to:
+
+```bash
+codemark install-skill --print > SKILL.md
+codemark install-skill --print queries/rust.md
+```
 
 ::: tip Author identity
 When the agent creates bookmarks it identifies itself with `--created-by`

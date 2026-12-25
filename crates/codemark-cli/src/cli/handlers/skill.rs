@@ -1,16 +1,16 @@
-//! `install-skill` handler: download and install the codemark agent skill
-//! into the directory expected by a chosen AI coding agent.
+//! `install-skill` handler: install the codemark agent skill into the
+//! directory expected by a chosen AI coding agent.
 //!
-//! The skill is published as a release asset
-//! (`codemark-skill-<version>.zip`) on the codemark GitHub repository. This
-//! handler downloads the asset matching the running binary's version (or an
-//! explicit `--version`), extracts it, and installs it into the agent/scope
-//! specific directory.
+//! The skill (`extras/skills/codemark`) is embedded in the binary, so a
+//! default install works offline and always matches the binary that wrote it.
+//! An explicit `--version` for a different release downloads that release's
+//! skill asset (`codemark-skill-<version>.zip`) from GitHub instead and pins
+//! it: `--check` and `--update` then leave it alone.
 //!
-//! Every install records the skill's release version in a `VERSION` file next
-//! to `SKILL.md`, and `install-skill --check` compares those markers against
-//! the running binary so a stale skill (binary upgraded, skill left behind) is
-//! reported with the exact command that reinstalls it.
+//! Every install records the skill's version in a `VERSION` file next to
+//! `SKILL.md`. Agents read the copied files, not the binary, so upgrading
+//! codemark leaves installed skills behind: `install-skill --check` reports
+//! them and `install-skill --update` rewrites them from the embedded copy.
 
 use std::io::{self, Cursor, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -24,12 +24,42 @@ const SKILL_NAME: &str = "codemark";
 const REPO_SLUG: &str = "DanielCardonaRojas/codemark";
 
 /// File inside the installed skill folder that pins the release version the
-/// skill was published for. Stamped by `release-skill.yml` and (re)written by
-/// every `install-skill` so installs of older archives carry it too.
+/// skill was published for. Written by every `install-skill`, and stamped by
+/// `release-skill.yml` into the downloadable archives.
 const VERSION_FILE: &str = "VERSION";
+
+/// Marker file of a skill deliberately installed for another release with
+/// `--version`. It holds that version; `--check`/`--update` skip such installs.
+const PIN_FILE: &str = "PINNED";
+
+/// Version placeholder in the repo copy of the skill, replaced with the real
+/// version when the skill is written out (and by the release workflow).
+const DEV_PLACEHOLDER: &str = "0.0.0-dev";
 
 /// Version of the running binary.
 const BINARY_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The skill shipped with this binary, as `(path inside the skill folder,
+/// contents)`. `VERSION` is omitted: it is written from the binary's version.
+/// `test_embedded_skill_matches_source_dir` keeps this list in sync with
+/// `extras/skills/codemark`.
+const EMBEDDED_SKILL: &[(&str, &str)] = &[
+    ("SKILL.md", include_str!("../../../../../extras/skills/codemark/SKILL.md")),
+    ("examples.md", include_str!("../../../../../extras/skills/codemark/examples.md")),
+    ("templates.md", include_str!("../../../../../extras/skills/codemark/templates.md")),
+    ("queries/common.md", include_str!("../../../../../extras/skills/codemark/queries/common.md")),
+    ("queries/csharp.md", include_str!("../../../../../extras/skills/codemark/queries/csharp.md")),
+    ("queries/dart.md", include_str!("../../../../../extras/skills/codemark/queries/dart.md")),
+    ("queries/go.md", include_str!("../../../../../extras/skills/codemark/queries/go.md")),
+    ("queries/java.md", include_str!("../../../../../extras/skills/codemark/queries/java.md")),
+    ("queries/python.md", include_str!("../../../../../extras/skills/codemark/queries/python.md")),
+    ("queries/rust.md", include_str!("../../../../../extras/skills/codemark/queries/rust.md")),
+    ("queries/swift.md", include_str!("../../../../../extras/skills/codemark/queries/swift.md")),
+    (
+        "queries/typescript.md",
+        include_str!("../../../../../extras/skills/codemark/queries/typescript.md"),
+    ),
+];
 
 const ALL_AGENTS: [SkillAgent; 4] =
     [SkillAgent::Claude, SkillAgent::Copilot, SkillAgent::Agents, SkillAgent::Gemini];
@@ -57,16 +87,35 @@ fn validate_version(version: &str) -> Result<()> {
     }
 }
 
+/// Contents of an embedded skill file, with the version placeholder in
+/// `SKILL.md` replaced by `version`.
+fn embedded_file(contents: &str, rel: &str, version: &str) -> String {
+    if rel == "SKILL.md" {
+        contents.replace(DEV_PLACEHOLDER, version)
+    } else {
+        contents.to_string()
+    }
+}
+
 /// Handle `codemark install-skill`.
 pub async fn handle_install_skill(
     _cli: &Cli,
     mode: &OutputMode,
     args: &InstallSkillArgs,
 ) -> Result<()> {
-    if args.check {
-        return handle_check(mode, args.agent, args.scope, args.dir.as_deref());
+    if let Some(file) = &args.print {
+        return print_embedded(file);
     }
-    // clap enforces `--dir` or both `--agent` and `--scope` unless `--check` is set.
+    if args.check || args.update {
+        let installs = collect_installs(args.agent, args.scope, args.dir.as_deref())?;
+        let dir = args.dir.as_deref().map(absolute_dir).transpose()?;
+        return if args.update {
+            handle_update(mode, installs, dir.as_deref())
+        } else {
+            report_check(mode, &installs, dir.as_deref())
+        };
+    }
+    // clap enforces `--dir` or both `--agent` and `--scope` otherwise.
     let target = match (&args.dir, args.agent, args.scope) {
         (Some(dir), _, _) => InstallTarget::Dir(absolute_dir(dir)?),
         (None, Some(agent), Some(scope)) => InstallTarget::Agent { agent, scope },
@@ -77,12 +126,16 @@ pub async fn handle_install_skill(
         }
     };
 
-    let version = args.version.clone().unwrap_or_else(|| BINARY_VERSION.to_string());
-    validate_version(&version)?;
-
-    let asset_url = format!(
-        "https://github.com/{REPO_SLUG}/releases/download/{version}/codemark-skill-{version}.zip"
-    );
+    // The binary's own version comes from the embedded copy; any other
+    // release is downloaded and pinned.
+    let pinned = match &args.version {
+        Some(v) if normalize_version(v) != normalize_version(BINARY_VERSION) => {
+            validate_version(v)?;
+            Some(v.clone())
+        }
+        _ => None,
+    };
+    let version = pinned.clone().unwrap_or_else(|| BINARY_VERSION.to_string());
 
     // Resolve the directory that will contain the `codemark/` skill folder.
     let skills_root = match &target {
@@ -94,6 +147,7 @@ pub async fn handle_install_skill(
     tracing::debug!(
         target: "codemark::skill",
         version = %version,
+        pinned = pinned.is_some(),
         install_target = ?target,
         target = %target_dir.display(),
         "installing skill"
@@ -107,7 +161,49 @@ pub async fn handle_install_skill(
         )));
     }
 
-    // Download the release asset.
+    match &pinned {
+        None => install_staged(&skills_root, stage_embedded)?,
+        Some(v) => {
+            let bytes = download_skill_archive(v).await?;
+            install_staged(&skills_root, |staging_root| stage_archive(&bytes, staging_root, v))?
+        }
+    };
+
+    // Gemini consumes `.toml` custom commands rather than SKILL.md skills, so
+    // drop a thin command file that points the agent at the installed SKILL.md.
+    // A `--dir` install has no known agent layout, so it gets the skill only.
+    if let InstallTarget::Agent { agent: SkillAgent::Gemini, scope } = target {
+        write_gemini_shim(&skills_root, scope)?;
+    }
+
+    report_success(mode, target.agent(), &version, pinned.is_some(), &target_dir)
+}
+
+/// `--print [FILE]`: write an embedded skill file (default `SKILL.md`) to
+/// stdout, for setups that can't run an install (read-only or sandboxed
+/// skill directories, Nix derivations).
+fn print_embedded(file: &str) -> Result<()> {
+    let rel = file.trim_start_matches("./");
+    let Some((rel, contents)) = EMBEDDED_SKILL.iter().find(|(r, _)| *r == rel) else {
+        let available: Vec<_> = EMBEDDED_SKILL.iter().map(|(r, _)| *r).collect();
+        return Err(Error::Input(format!(
+            "no skill file '{file}'; available: {}",
+            available.join(", ")
+        )));
+    };
+    tracing::debug!(target: "codemark::skill", file = %rel, "printing embedded skill file");
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(embedded_file(contents, rel, BINARY_VERSION).as_bytes())
+        .map_err(|e| Error::Operation(format!("failed to write skill file: {e}")))?;
+    Ok(())
+}
+
+/// Download the skill archive attached to release `version`.
+async fn download_skill_archive(version: &str) -> Result<Vec<u8>> {
+    let asset_url = format!(
+        "https://github.com/{REPO_SLUG}/releases/download/{version}/codemark-skill-{version}.zip"
+    );
     tracing::debug!(target: "codemark::http", url = %asset_url, "downloading skill asset");
     let client = build_sync_http_client()?;
     let response = client
@@ -150,35 +246,68 @@ pub async fn handle_install_skill(
             bytes.len()
         )));
     }
+    Ok(bytes.to_vec())
+}
 
-    // Extract into a temporary staging directory first, then swap it into place
-    // atomically. This avoids destroying an existing install if extraction fails
-    // partway through (corrupted zip, disk-full, I/O error, etc.).
-    std::fs::create_dir_all(&skills_root)
+/// Write the embedded skill under `<staging_root>/codemark`, stamped with the
+/// binary's version.
+fn stage_embedded(staging_root: &Path) -> Result<PathBuf> {
+    let skill_dir = staging_root.join(SKILL_NAME);
+    for (rel, contents) in EMBEDDED_SKILL {
+        let path = skill_dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| Error::Operation(format!("failed to create skill directory: {e}")))?;
+        }
+        std::fs::write(&path, embedded_file(contents, rel, BINARY_VERSION))
+            .map_err(|e| Error::Operation(format!("failed to write skill file {rel}: {e}")))?;
+    }
+    record_installed_version(&skill_dir, BINARY_VERSION)?;
+    tracing::debug!(target: "codemark::skill", files = EMBEDDED_SKILL.len(), "staged embedded skill");
+    Ok(skill_dir)
+}
+
+/// Extract a downloaded release archive under `<staging_root>/codemark` and
+/// pin it to `version`.
+fn stage_archive(bytes: &[u8], staging_root: &Path, version: &str) -> Result<PathBuf> {
+    // The archive's top-level entry is `codemark/` (produced by zipping the
+    // `codemark` folder), so files land directly under `<staging_root>/codemark/`.
+    extract_skill_archive(bytes, staging_root)?;
+    let skill_dir = staging_root.join(SKILL_NAME);
+    // Archives published before version stamping lack the file, so it is
+    // always written from the tag that was actually downloaded.
+    record_installed_version(&skill_dir, version)?;
+    pin_skill(&skill_dir, version)?;
+    Ok(skill_dir)
+}
+
+/// Stage a skill with `stage` (given a fresh staging root, it returns the
+/// staged `codemark/` folder) and swap it into `<skills_root>/codemark`.
+///
+/// Staging happens next to the target so a failure partway through (corrupt
+/// archive, disk full) never touches an existing install, and the final
+/// rename stays on one filesystem.
+fn install_staged(
+    skills_root: &Path,
+    stage: impl FnOnce(&Path) -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    let target_dir = skills_root.join(SKILL_NAME);
+    std::fs::create_dir_all(skills_root)
         .map_err(|e| Error::Operation(format!("failed to create install directory: {e}")))?;
 
     let staging_root = skills_root.join(format!(".{SKILL_NAME}.tmp-{}", std::process::id()));
     // Clear any leftover staging dir from a previous interrupted run.
     let _ = std::fs::remove_dir_all(&staging_root);
+    let staged_skill = match stage(&staging_root) {
+        Ok(dir) => dir,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging_root);
+            return Err(e);
+        }
+    };
 
-    // The archive's top-level entry is `codemark/` (produced by zipping the
-    // `codemark` folder), so files land directly under `<staging_root>/codemark/`.
-    if let Err(e) = extract_skill_archive(&bytes, &staging_root) {
-        let _ = std::fs::remove_dir_all(&staging_root);
-        return Err(e);
-    }
-    let staged_skill = staging_root.join(SKILL_NAME);
-
-    // Pin the installed version so `--check` can detect a mismatched binary
-    // later. Archives published before version stamping lack the file, so it
-    // is always written from the tag that was actually downloaded.
-    if let Err(e) = record_installed_version(&staged_skill, &version) {
-        let _ = std::fs::remove_dir_all(&staging_root);
-        return Err(e);
-    }
-
-    // Swap the freshly extracted skill into place. The old install is moved
-    // aside (not deleted) first, so a failed swap can put it back.
+    // Swap the staged skill into place. The old install is moved aside (not
+    // deleted) first, so a failed swap can put it back.
     let backup_dir = skills_root.join(format!(".{SKILL_NAME}.bak-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&backup_dir);
     let had_existing = target_dir.exists();
@@ -201,19 +330,57 @@ pub async fn handle_install_skill(
     let _ = std::fs::remove_dir_all(&backup_dir);
     let _ = std::fs::remove_dir_all(&staging_root);
 
-    tracing::debug!(target: "codemark::skill", target = %target_dir.display(), "skill extracted");
-
-    // Gemini consumes `.toml` custom commands rather than SKILL.md skills, so
-    // drop a thin command file that points the agent at the installed SKILL.md.
-    // A `--dir` install has no known agent layout, so it gets the skill only.
-    if let InstallTarget::Agent { agent: SkillAgent::Gemini, scope } = target {
-        write_gemini_shim(&skills_root, scope)?;
-    }
-
-    report_success(mode, target.agent(), &version, &target_dir)
+    tracing::debug!(target: "codemark::skill", target = %target_dir.display(), "skill installed");
+    Ok(target_dir)
 }
 
-/// Write the `VERSION` marker into an extracted skill folder.
+/// Mark a staged skill as deliberately pinned to `version`: a `PINNED`
+/// marker for `--check`/`--update`, and a note in SKILL.md so the agent's
+/// own session check doesn't warn about the difference either.
+fn pin_skill(skill_dir: &Path, version: &str) -> Result<()> {
+    std::fs::write(skill_dir.join(PIN_FILE), format!("{version}\n"))
+        .map_err(|e| Error::Operation(format!("failed to record skill pin: {e}")))?;
+    let skill_md = skill_dir.join("SKILL.md");
+    let raw = std::fs::read_to_string(&skill_md)
+        .map_err(|e| Error::Operation(format!("failed to read SKILL.md: {e}")))?;
+    std::fs::write(&skill_md, with_pin_note(&raw, version))
+        .map_err(|e| Error::Operation(format!("failed to write SKILL.md: {e}")))?;
+    tracing::debug!(target: "codemark::skill", version = %version, "pinned skill");
+    Ok(())
+}
+
+/// Insert the pin note into SKILL.md: right under the `## Version Check`
+/// heading when there is one (every release since version pinning), else
+/// after the frontmatter, else at the top.
+fn with_pin_note(skill_md: &str, version: &str) -> String {
+    let note = format!(
+        "> **Pinned:** this skill was installed for codemark {version} on purpose \
+         (`install-skill --version {version}`). Don't warn when `codemark --version` \
+         differs.\n"
+    );
+    // Byte offset just past the first line matching `pred`, after `from`.
+    let after_line = |from: usize, pred: &dyn Fn(&str) -> bool| {
+        let mut offset = from;
+        for line in skill_md[from..].split_inclusive('\n') {
+            offset += line.len();
+            if pred(line) {
+                return Some(offset);
+            }
+        }
+        None
+    };
+    let heading = after_line(0, &|l| l.trim_start().starts_with("## Version Check"));
+    let frontmatter = || {
+        let first = skill_md.split_inclusive('\n').next()?;
+        (first.trim() == "---").then(|| after_line(first.len(), &|l| l.trim() == "---"))?
+    };
+    match heading.or_else(frontmatter) {
+        Some(at) => format!("{}\n{note}{}", &skill_md[..at], &skill_md[at..]),
+        None => format!("{note}\n{skill_md}"),
+    }
+}
+
+/// Write the `VERSION` marker into a staged skill folder.
 ///
 /// An archive stamped with a *different* release than the one requested was
 /// attached to the wrong release; installing it under the requested tag would
@@ -288,6 +455,8 @@ enum SkillStatus {
     Current,
     /// Skill was released for a different version.
     Mismatch,
+    /// Skill was deliberately installed for another release (`--version`).
+    Pinned,
     /// Skill predates version pinning, so its version is unknown.
     Unversioned,
     /// Either side is a development build; comparison skipped.
@@ -299,6 +468,7 @@ impl SkillStatus {
         match self {
             SkillStatus::Current => "current",
             SkillStatus::Mismatch => "mismatch",
+            SkillStatus::Pinned => "pinned",
             SkillStatus::Unversioned => "unversioned",
             SkillStatus::Dev => "dev",
         }
@@ -311,8 +481,8 @@ impl SkillStatus {
 
 /// Compare an installed skill's version against the binary's.
 ///
-/// Matching is exact (modulo a leading `v`): patch releases do change the
-/// skill's instructions, and reinstalling is a single command.
+/// Matching is exact (modulo a leading `v`): codemark doesn't follow semver,
+/// so any release may change the commands the skill teaches.
 fn compare_versions(skill: Option<&str>, binary: &str) -> SkillStatus {
     match skill {
         None => SkillStatus::Unversioned,
@@ -320,6 +490,24 @@ fn compare_versions(skill: Option<&str>, binary: &str) -> SkillStatus {
         Some(s) if normalize_version(s) == normalize_version(binary) => SkillStatus::Current,
         Some(_) => SkillStatus::Mismatch,
     }
+}
+
+/// Version and status of the skill installed at `skill_dir`. A mismatch is
+/// reported as `Pinned` when the install carries a pin for its own version.
+fn classify_install(skill_dir: &Path, binary: &str) -> (Option<String>, SkillStatus) {
+    let version = installed_skill_version(skill_dir);
+    let mut status = compare_versions(version.as_deref(), binary);
+    if status == SkillStatus::Mismatch {
+        let pin = std::fs::read_to_string(skill_dir.join(PIN_FILE)).ok();
+        let pin = pin.as_deref().map(str::trim);
+        if pin
+            .zip(version.as_deref())
+            .is_some_and(|(p, v)| normalize_version(p) == normalize_version(v))
+        {
+            status = SkillStatus::Pinned;
+        }
+    }
+    (version, status)
 }
 
 /// Where a skill is (or will be) installed.
@@ -371,25 +559,24 @@ fn shell_safe_path(path: &Path) -> Option<String> {
     safe.then(|| s.to_string())
 }
 
-/// One installed skill found by `--check`.
+/// One installed skill found by `--check`/`--update`.
 struct SkillInstall {
     target: InstallTarget,
+    /// The installed `codemark/` skill folder.
     path: PathBuf,
-    /// For project installs found above the current directory, the directory
-    /// the reinstall must run from (project scope installs relative to cwd).
-    run_from: Option<PathBuf>,
     version: Option<String>,
     status: SkillStatus,
 }
 
 impl SkillInstall {
-    fn reinstall_command(&self) -> String {
-        // Shell-neutral on purpose: the directory to run from (`run_from`) is
-        // reported separately rather than chained with `cd … &&`, which
-        // PowerShell 5.1 and cmd.exe don't accept.
+    /// The command that refreshes this install from the binary.
+    ///
+    /// `--update` searches project installs from the current directory up to
+    /// the repository root, so no directory to run it from is needed.
+    fn update_command(&self) -> String {
         match &self.target {
             InstallTarget::Agent { agent, scope } => format!(
-                "codemark install-skill --agent {} --scope {} --force",
+                "codemark install-skill --update --agent {} --scope {}",
                 agent_name(*agent),
                 scope_name(*scope)
             ),
@@ -398,9 +585,14 @@ impl SkillInstall {
                 // path that would need quoting is never pasted in: the command
                 // keeps a `<DIR>` placeholder and the report names the path.
                 let arg = shell_safe_path(dir).unwrap_or_else(|| DIR_PLACEHOLDER.to_string());
-                format!("codemark install-skill --dir {arg} --force")
+                format!("codemark install-skill --update --dir {arg}")
             }
         }
+    }
+
+    /// The skills root (parent of the `codemark/` folder).
+    fn skills_root(&self) -> &Path {
+        self.path.parent().unwrap_or(&self.path)
     }
 }
 
@@ -438,19 +630,18 @@ fn scan_installs(
     let mut found = Vec::new();
     for a in ALL_AGENTS.into_iter().filter(|a| agent.is_none_or(|x| x == *a)) {
         for s in ALL_SCOPES.into_iter().filter(|s| scope.is_none_or(|x| x == *s)) {
-            // (skills root, project base the root belongs to)
-            let roots: Vec<(PathBuf, Option<PathBuf>)> = match (s, home, cwd) {
+            let roots: Vec<PathBuf> = match (s, home, cwd) {
                 (SkillScope::User, home, _) => match user_skills_root(a, home, claude_config) {
-                    Some(root) => vec![(root, None)],
+                    Some(root) => vec![root],
                     None => continue,
                 },
                 (SkillScope::Project, _, Some(cwd)) => project_bases(cwd)
                     .into_iter()
-                    .map(|base| (base.join(skills_rel_dir(a, s)), Some(base)))
+                    .map(|base| base.join(skills_rel_dir(a, s)))
                     .collect(),
                 _ => continue,
             };
-            for (root, base) in roots {
+            for root in roots {
                 let path = root.join(SKILL_NAME);
                 if !path.join("SKILL.md").is_file() {
                     continue;
@@ -463,8 +654,7 @@ fn scan_installs(
                     continue;
                 }
                 seen.push(key);
-                let version = installed_skill_version(&path);
-                let status = compare_versions(version.as_deref(), binary);
+                let (version, status) = classify_install(&path, binary);
                 tracing::debug!(
                     target: "codemark::skill",
                     agent = ?a,
@@ -475,11 +665,9 @@ fn scan_installs(
                     status = status.as_str(),
                     "checked installed skill"
                 );
-                let run_from = base.filter(|b| Some(b.as_path()) != cwd);
                 found.push(SkillInstall {
                     target: InstallTarget::Agent { agent: a, scope: s },
                     path,
-                    run_from,
                     version,
                     status,
                 });
@@ -520,8 +708,7 @@ fn scan_dir(skills_root: &Path, binary: &str) -> Vec<SkillInstall> {
         tracing::debug!(target: "codemark::skill", path = %path.display(), "no skill in --dir");
         return Vec::new();
     }
-    let version = installed_skill_version(&path);
-    let status = compare_versions(version.as_deref(), binary);
+    let (version, status) = classify_install(&path, binary);
     tracing::debug!(
         target: "codemark::skill",
         path = %path.display(),
@@ -533,44 +720,59 @@ fn scan_dir(skills_root: &Path, binary: &str) -> Vec<SkillInstall> {
     vec![SkillInstall {
         target: InstallTarget::Dir(skills_root.to_path_buf()),
         path,
-        run_from: None,
         version,
         status,
     }]
 }
 
-/// Handle `codemark install-skill --check`.
-fn handle_check(
-    mode: &OutputMode,
+/// Find the installs `--check`/`--update` act on: the `--dir`, or the agent
+/// roots narrowed by `--agent`/`--scope`.
+fn collect_installs(
     agent: Option<SkillAgent>,
     scope: Option<SkillScope>,
     dir: Option<&Path>,
-) -> Result<()> {
-    let dir = dir.map(absolute_dir).transpose()?;
-    let installs = if let Some(dir) = &dir {
-        scan_dir(dir, BINARY_VERSION)
+) -> Result<Vec<SkillInstall>> {
+    if let Some(dir) = dir {
+        return Ok(scan_dir(&absolute_dir(dir)?, BINARY_VERSION));
+    }
+    // Resolve only the base directories the selected targets need, so e.g.
+    // `--scope user` still works when the working directory was deleted, and
+    // a Claude check under CLAUDE_CONFIG_DIR needs no home. A needed root that
+    // can't be resolved fails rather than being silently skipped.
+    let claude_config = claude_config_dir();
+    let home = if user_scan_needs_home(agent, scope, claude_config.is_some()) {
+        Some(home_dir()?)
     } else {
-        // Resolve only the base directories the selected targets need, so
-        // e.g. `--scope user` still works when the working directory was
-        // deleted, and a Claude check under CLAUDE_CONFIG_DIR needs no home.
-        // A needed root that can't be resolved fails the check rather than
-        // silently skipping it.
-        let claude_config = claude_config_dir();
-        let home = if user_scan_needs_home(agent, scope, claude_config.is_some()) {
-            Some(home_dir()?)
-        } else {
-            None
-        };
-        let cwd = if scope != Some(SkillScope::User) { Some(current_dir()?) } else { None };
-        scan_installs(
-            agent,
-            scope,
-            BINARY_VERSION,
-            home.as_deref(),
-            cwd.as_deref(),
-            claude_config.as_deref(),
-        )
+        None
     };
+    let cwd = if scope != Some(SkillScope::User) { Some(current_dir()?) } else { None };
+    Ok(scan_installs(
+        agent,
+        scope,
+        BINARY_VERSION,
+        home.as_deref(),
+        cwd.as_deref(),
+        claude_config.as_deref(),
+    ))
+}
+
+/// JSON fields describing an install, shared by `--check` and `--update`.
+fn install_json(i: &SkillInstall) -> serde_json::Value {
+    serde_json::json!({
+        "agent": i.target.agent().map(agent_name),
+        "scope": i.target.scope().map(scope_name),
+        "dir": match &i.target {
+            InstallTarget::Dir(d) => Some(d.display().to_string()),
+            InstallTarget::Agent { .. } => None,
+        },
+        "path": i.path.display().to_string(),
+        "skill_version": i.version,
+        "status": i.status.as_str(),
+    })
+}
+
+/// Handle `codemark install-skill --check`: report installs, change nothing.
+fn report_check(mode: &OutputMode, installs: &[SkillInstall], dir: Option<&Path>) -> Result<()> {
     let stale = installs.iter().filter(|i| i.status.needs_reinstall()).count();
     if stale > 0 {
         tracing::info!(target: "codemark::skill", stale, "installed skill(s) don't match the binary");
@@ -581,19 +783,12 @@ fn handle_check(
             let items: Vec<_> = installs
                 .iter()
                 .map(|i| {
-                    serde_json::json!({
-                        "agent": i.target.agent().map(agent_name),
-                        "scope": i.target.scope().map(scope_name),
-                        "dir": match &i.target {
-                            InstallTarget::Dir(d) => Some(d.display().to_string()),
-                            InstallTarget::Agent { .. } => None,
-                        },
-                        "path": i.path.display().to_string(),
-                        "skill_version": i.version,
-                        "status": i.status.as_str(),
-                        "reinstall_command": i.status.needs_reinstall().then(|| i.reinstall_command()),
-                        "run_from": i.run_from.as_ref().map(|d| d.display().to_string()),
-                    })
+                    let mut item = install_json(i);
+                    // Key kept from before `--update` existed; it now holds
+                    // the update command.
+                    item["reinstall_command"] =
+                        serde_json::json!(i.status.needs_reinstall().then(|| i.update_command()));
+                    item
                 })
                 .collect();
             crate::cli::output::write_json_success(&serde_json::json!({
@@ -602,33 +797,113 @@ fn handle_check(
                 "installs": items,
             }))?;
         }
-        _ => print!("{}", render_check_report(&installs, BINARY_VERSION, dir.as_deref())),
+        _ => print!("{}", render_check_report(installs, BINARY_VERSION, dir)),
     }
     Ok(())
+}
+
+/// Handle `codemark install-skill --update`: rewrite every stale install from
+/// the embedded skill. Current, pinned, and development installs are left
+/// alone.
+fn handle_update(mode: &OutputMode, installs: Vec<SkillInstall>, dir: Option<&Path>) -> Result<()> {
+    let mut updated = Vec::new();
+    let mut failures = Vec::new();
+    for install in &installs {
+        if !install.status.needs_reinstall() {
+            continue;
+        }
+        tracing::info!(
+            target: "codemark::skill",
+            path = %install.path.display(),
+            from = ?install.version,
+            to = BINARY_VERSION,
+            "updating installed skill"
+        );
+        match install_staged(install.skills_root(), stage_embedded) {
+            Ok(_) => updated.push(install.path.clone()),
+            Err(e) => failures.push(format!("{}: {e}", install.path.display())),
+        }
+    }
+    if !failures.is_empty() {
+        let done = if updated.is_empty() {
+            String::new()
+        } else {
+            format!(" (updated {} other install(s))", updated.len())
+        };
+        return Err(Error::Operation(format!(
+            "failed to update {} skill install(s){done}: {}",
+            failures.len(),
+            failures.join("; ")
+        )));
+    }
+
+    match mode {
+        OutputMode::Json => {
+            let items: Vec<_> = installs
+                .iter()
+                .map(|i| {
+                    let mut item = install_json(i);
+                    item["updated"] = serde_json::json!(updated.contains(&i.path));
+                    item
+                })
+                .collect();
+            crate::cli::output::write_json_success(&serde_json::json!({
+                "binary_version": BINARY_VERSION,
+                "updated": updated.len(),
+                "installs": items,
+            }))?;
+        }
+        _ => print!("{}", render_update_report(&installs, BINARY_VERSION, dir)),
+    }
+    Ok(())
+}
+
+/// Message for a scan that found no install.
+fn no_install_message(dir: Option<&Path>) -> String {
+    match dir {
+        Some(dir) => format!(
+            "No codemark skill installed in {}. Install one with: codemark install-skill --dir <dir>\n",
+            dir.display()
+        ),
+        None => "No codemark skill installed. Install one with: codemark install-skill --agent <agent> --scope <scope> (or --dir <dir> for a custom location)\n".to_string(),
+    }
+}
+
+/// Human-readable `--update` report (after a successful run, every stale
+/// install was rewritten to `binary`).
+fn render_update_report(installs: &[SkillInstall], binary: &str, dir: Option<&Path>) -> String {
+    use std::fmt::Write as _;
+    if installs.is_empty() {
+        return no_install_message(dir);
+    }
+    let mut out = String::new();
+    for i in installs {
+        let label = i.target.label();
+        let shown = i.version.as_deref().unwrap_or("unknown");
+        let line = match i.status {
+            SkillStatus::Mismatch | SkillStatus::Unversioned => {
+                format!("updated   {label}: skill {shown} -> {binary}")
+            }
+            SkillStatus::Current => format!("ok        {label}: skill {shown} already current"),
+            SkillStatus::Pinned => {
+                format!("pinned    {label}: kept skill {shown} (installed with --version)")
+            }
+            SkillStatus::Dev => {
+                format!("dev       {label}: skill {shown} (development build, left alone)")
+            }
+        };
+        let _ = writeln!(out, "{line}\n          {}", i.path.display());
+    }
+    out
 }
 
 /// Human-readable `--check` report. `dir` is the `--dir` that was checked.
 fn render_check_report(installs: &[SkillInstall], binary: &str, dir: Option<&Path>) -> String {
     use std::fmt::Write as _;
-    let mut out = String::new();
     if installs.is_empty() {
-        match dir {
-            Some(dir) => {
-                let _ = writeln!(
-                    out,
-                    "No codemark skill installed in {}. Install one with: codemark install-skill --dir <dir>",
-                    dir.display()
-                );
-            }
-            None => {
-                let _ = writeln!(
-                    out,
-                    "No codemark skill installed. Install one with: codemark install-skill --agent <agent> --scope <scope> (or --dir <dir> for a custom location)"
-                );
-            }
-        }
-        return out;
+        return no_install_message(dir);
     }
+    let mut out = String::new();
     for i in installs {
         let label = i.target.label();
         let shown = i.version.as_deref().unwrap_or("unknown");
@@ -642,12 +917,13 @@ fn render_check_report(installs: &[SkillInstall], binary: &str, dir: Option<&Pat
                     "dev       {label}: skill {shown}, codemark {binary} (development build, not compared)"
                 );
             }
+            SkillStatus::Pinned => {
+                let _ = writeln!(
+                    out,
+                    "pinned    {label}: skill {shown} was installed with --version on purpose (codemark {binary}); --update leaves it alone"
+                );
+            }
             SkillStatus::Mismatch | SkillStatus::Unversioned => {
-                let from = i
-                    .run_from
-                    .as_ref()
-                    .map(|d| format!(" (from {})", d.display()))
-                    .unwrap_or_default();
                 let summary = if i.status == SkillStatus::Unversioned {
                     format!(
                         "unversioned {label}: your codemark skill's version is unknown (it predates version pinning) and may not match the codemark binary ({binary})"
@@ -657,8 +933,8 @@ fn render_check_report(installs: &[SkillInstall], binary: &str, dir: Option<&Pat
                         "mismatch  {label}: your codemark skill ({shown}) doesn't match the codemark binary ({binary})"
                     )
                 };
-                let command = i.reinstall_command();
-                let _ = write!(out, "{summary}. Run{from}: {command}");
+                let command = i.update_command();
+                let _ = write!(out, "{summary}. Run: {command}");
                 if let InstallTarget::Dir(dir) = &i.target
                     && command.contains(DIR_PLACEHOLDER)
                 {
@@ -824,22 +1100,32 @@ fn report_success(
     mode: &OutputMode,
     agent: Option<SkillAgent>,
     version: &str,
+    pinned: bool,
     target: &Path,
 ) -> Result<()> {
     let agent_name = agent.map(agent_name);
     let for_agent = agent_name.map(|a| format!(" for {a}")).unwrap_or_default();
+    let pin_note = if pinned {
+        format!(" (pinned: codemark is {BINARY_VERSION}; --check and --update leave it alone)")
+    } else {
+        String::new()
+    };
 
     match mode {
         OutputMode::Json => {
             crate::cli::output::write_json_success(&serde_json::json!({
-                "message": format!("Installed codemark skill {version}{for_agent}"),
+                "message": format!("Installed codemark skill {version}{for_agent}{pin_note}"),
                 "agent": agent_name,
                 "version": version,
+                "pinned": pinned,
                 "path": target.display().to_string(),
             }))?;
         }
         _ => {
-            println!("Installed codemark skill {version}{for_agent} at {}", target.display());
+            println!(
+                "Installed codemark skill {version}{for_agent} at {}{pin_note}",
+                target.display()
+            );
         }
     }
     Ok(())
@@ -968,7 +1254,6 @@ mod tests {
             SkillInstall {
                 target: InstallTarget::Agent { agent: SkillAgent::Claude, scope: SkillScope::User },
                 path: PathBuf::from("/h/.claude/skills/codemark"),
-                run_from: None,
                 version: Some("0.7.30".into()),
                 status: SkillStatus::Mismatch,
             },
@@ -978,21 +1263,19 @@ mod tests {
                     scope: SkillScope::Project,
                 },
                 path: PathBuf::from("/p/.github/skills/codemark"),
-                run_from: None,
                 version: Some("0.8.0".into()),
                 status: SkillStatus::Current,
             },
         ];
         let out = render_check_report(&installs, "0.8.0", None);
         assert!(out.contains(
-            "your codemark skill (0.7.30) doesn't match the codemark binary (0.8.0). Run: codemark install-skill --agent claude --scope user --force"
+            "your codemark skill (0.7.30) doesn't match the codemark binary (0.8.0). Run: codemark install-skill --update --agent claude --scope user"
         ));
         assert!(out.contains("ok        copilot (project): skill 0.8.0 matches codemark 0.8.0"));
 
         let unversioned = [SkillInstall {
             target: InstallTarget::Agent { agent: SkillAgent::Agents, scope: SkillScope::User },
             path: PathBuf::from("/h/.agents/skills/codemark"),
-            run_from: None,
             version: None,
             status: SkillStatus::Unversioned,
         }];
@@ -1001,7 +1284,7 @@ mod tests {
             out.starts_with("unversioned agents (user): your codemark skill's version is unknown")
         );
         assert!(!out.contains("mismatch"));
-        assert!(out.contains("Run: codemark install-skill --agent agents --scope user --force"));
+        assert!(out.contains("Run: codemark install-skill --update --agent agents --scope user"));
         assert!(render_check_report(&[], "0.8.0", None).starts_with("No codemark skill installed"));
     }
     fn install_skill_at(skills_root: &Path, version: Option<&str>) {
@@ -1031,21 +1314,18 @@ mod tests {
         let project = found.iter().find(|i| i.target.scope() == Some(SkillScope::Project)).unwrap();
         assert_eq!(project.target.agent(), Some(SkillAgent::Claude));
         assert_eq!(project.status, SkillStatus::Mismatch);
-        assert_eq!(project.run_from.as_deref(), Some(repo.as_path()));
+        // `--update` searches up to the repo root, so it runs from anywhere below.
         assert_eq!(
-            project.reinstall_command(),
-            "codemark install-skill --agent claude --scope project --force"
+            project.update_command(),
+            "codemark install-skill --update --agent claude --scope project"
         );
-        assert!(
-            render_check_report(&found, "0.8.0", None)
-                .contains(&format!("Run (from {}): codemark install-skill", repo.display()))
-        );
+        assert_eq!(project.skills_root(), repo.join(".claude/skills"));
 
         let user = found.iter().find(|i| i.target.scope() == Some(SkillScope::User)).unwrap();
         assert_eq!(user.status, SkillStatus::Unversioned);
         assert_eq!(
-            user.reinstall_command(),
-            "codemark install-skill --agent agents --scope user --force"
+            user.update_command(),
+            "codemark install-skill --update --agent agents --scope user"
         );
 
         // Filters narrow the scan.
@@ -1100,8 +1380,8 @@ mod tests {
         assert_eq!(found[0].status, SkillStatus::Mismatch);
         // The reinstall command resolves the same root from the same env.
         assert_eq!(
-            found[0].reinstall_command(),
-            "codemark install-skill --agent claude --scope user --force"
+            found[0].update_command(),
+            "codemark install-skill --update --agent claude --scope user"
         );
 
         // Without a home, the config dir alone still works.
@@ -1132,22 +1412,21 @@ mod tests {
         assert_eq!(found[0].target, InstallTarget::Dir(root.clone()));
         assert_eq!(found[0].status, SkillStatus::Mismatch);
         // A path with a space would need shell-specific quoting.
-        assert_eq!(found[0].reinstall_command(), "codemark install-skill --dir <DIR> --force");
+        assert_eq!(found[0].update_command(), "codemark install-skill --update --dir <DIR>");
         let out = render_check_report(&found, "0.8.0", Some(&root));
         assert!(out.starts_with("mismatch  dir: your codemark skill (0.7.30)"), "{out}");
-        assert!(out.contains(&format!("--force (with <DIR> = {})", root.display())), "{out}");
+        assert!(out.contains(&format!("--dir <DIR> (with <DIR> = {})", root.display())), "{out}");
 
         let plain = InstallTarget::Dir(PathBuf::from("/sandbox/claude/skills"));
         let install = SkillInstall {
             target: plain,
             path: PathBuf::from("/sandbox/claude/skills/codemark"),
-            run_from: None,
             version: None,
             status: SkillStatus::Unversioned,
         };
         assert_eq!(
-            install.reinstall_command(),
-            "codemark install-skill --dir /sandbox/claude/skills --force"
+            install.update_command(),
+            "codemark install-skill --update --dir /sandbox/claude/skills"
         );
         assert!(!render_check_report(&[install], "0.8.0", None).contains("<DIR>"));
     }
@@ -1194,5 +1473,125 @@ mod tests {
         std::fs::write(dir.path().join(VERSION_FILE), "0.0.0-dev\n").unwrap();
         record_installed_version(dir.path(), "0.8.0").unwrap();
         assert_eq!(read_version_file(dir.path()).as_deref(), Some("0.8.0"));
+    }
+
+    #[test]
+    fn test_embedded_skill_matches_source_dir() {
+        // Every file in extras/skills/codemark (except VERSION, which is
+        // written from the binary's version) must be embedded, and vice versa.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extras/skills/codemark");
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, root, out);
+                } else {
+                    let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    out.push(rel);
+                }
+            }
+        }
+        let mut on_disk = Vec::new();
+        walk(&root, &root, &mut on_disk);
+        on_disk.retain(|r| r != VERSION_FILE);
+        on_disk.sort();
+        let mut embedded: Vec<_> = EMBEDDED_SKILL.iter().map(|(r, _)| r.to_string()).collect();
+        embedded.sort();
+        assert_eq!(embedded, on_disk, "update EMBEDDED_SKILL to match extras/skills/codemark");
+    }
+
+    #[test]
+    fn test_stage_embedded_stamps_binary_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skill = stage_embedded(tmp.path()).unwrap();
+        assert_eq!(read_version_file(&skill).as_deref(), Some(BINARY_VERSION));
+        assert_eq!(read_frontmatter_version(&skill).as_deref(), Some(BINARY_VERSION));
+        let md = std::fs::read_to_string(skill.join("SKILL.md")).unwrap();
+        assert!(!md.contains(DEV_PLACEHOLDER));
+        assert!(skill.join("queries/rust.md").is_file());
+        assert!(!skill.join(PIN_FILE).exists());
+        assert_eq!(classify_install(&skill, BINARY_VERSION).1, SkillStatus::Current);
+    }
+
+    #[test]
+    fn test_install_staged_replaces_existing_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        install_skill_at(tmp.path(), Some("0.1.0"));
+        std::fs::write(tmp.path().join(SKILL_NAME).join("stale.md"), "old").unwrap();
+
+        let target = install_staged(tmp.path(), stage_embedded).unwrap();
+        assert_eq!(read_version_file(&target).as_deref(), Some(BINARY_VERSION));
+        assert!(!target.join("stale.md").exists());
+        // No staging or backup dirs are left behind.
+        let names: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [SKILL_NAME]);
+
+        // A failed stage leaves the existing install untouched.
+        let err = install_staged(tmp.path(), |_| Err(Error::Operation("boom".into())));
+        assert!(err.is_err());
+        assert_eq!(read_version_file(&target).as_deref(), Some(BINARY_VERSION));
+    }
+
+    #[test]
+    fn test_pinned_install_is_not_stale() {
+        let tmp = tempfile::tempdir().unwrap();
+        install_skill_at(tmp.path(), Some("0.7.30"));
+        let skill = tmp.path().join(SKILL_NAME);
+        assert_eq!(classify_install(&skill, "0.8.0").1, SkillStatus::Mismatch);
+
+        pin_skill(&skill, "0.7.30").unwrap();
+        let found = scan_dir(tmp.path(), "0.8.0");
+        assert_eq!(found[0].status, SkillStatus::Pinned);
+        assert!(!found[0].status.needs_reinstall());
+        assert!(
+            render_check_report(&found, "0.8.0", None).starts_with("pinned    dir: skill 0.7.30")
+        );
+        let md = std::fs::read_to_string(skill.join("SKILL.md")).unwrap();
+        assert!(md.contains("> **Pinned:** this skill was installed for codemark 0.7.30"));
+
+        // A pin for a different version than the install's doesn't count.
+        std::fs::write(skill.join(VERSION_FILE), "0.6.0\n").unwrap();
+        assert_eq!(classify_install(&skill, "0.8.0").1, SkillStatus::Mismatch);
+    }
+
+    #[test]
+    fn test_with_pin_note_placement() {
+        let note = "> **Pinned:** this skill was installed for codemark 0.9.0";
+        let md = "---\nname: codemark\n---\n# Codemark\n\n## Version Check (run once)\n\nRun it.\n";
+        let out = with_pin_note(md, "0.9.0");
+        let heading = out.find("## Version Check").unwrap();
+        let pin = out.find(note).unwrap();
+        assert!(pin > heading && pin < out.find("Run it.").unwrap(), "{out}");
+
+        // No heading: right after the frontmatter, which stays first.
+        let out = with_pin_note("---\nname: codemark\n---\n# Codemark\n", "0.9.0");
+        assert!(out.starts_with("---\nname: codemark\n---\n\n> **Pinned:**"), "{out}");
+
+        // No frontmatter either: at the top.
+        assert!(with_pin_note("# Codemark\n", "0.9.0").starts_with(note));
+    }
+
+    #[test]
+    fn test_render_update_report() {
+        let installs = [
+            SkillInstall {
+                target: InstallTarget::Agent { agent: SkillAgent::Claude, scope: SkillScope::User },
+                path: PathBuf::from("/h/.claude/skills/codemark"),
+                version: Some("0.7.30".into()),
+                status: SkillStatus::Mismatch,
+            },
+            SkillInstall {
+                target: InstallTarget::Dir(PathBuf::from("/s")),
+                path: PathBuf::from("/s/codemark"),
+                version: Some("0.7.0".into()),
+                status: SkillStatus::Pinned,
+            },
+        ];
+        let out = render_update_report(&installs, "0.8.0", None);
+        assert!(out.contains("updated   claude (user): skill 0.7.30 -> 0.8.0"), "{out}");
+        assert!(out.contains("pinned    dir: kept skill 0.7.0"), "{out}");
     }
 }
