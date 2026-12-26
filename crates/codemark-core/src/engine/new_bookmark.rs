@@ -7,7 +7,7 @@
 
 use crate::engine::bookmark::{Bookmark, BookmarkHealth, Resolution, ResolutionMethod};
 use crate::engine::{breadcrumbs, hash};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::parser::languages::{Language, Parser};
 use crate::query::{generator, matcher};
 use crate::storage::db::Database;
@@ -31,8 +31,12 @@ pub struct NewBookmark<'a> {
     pub commit_hash: Option<String>,
     /// Whether `source` differs from `commit_hash`.
     pub is_dirty: bool,
-    /// Resolution history kept per bookmark.
-    pub max_resolutions: usize,
+    /// The linked worktree's branch when `source` came from one, so the
+    /// bookmark keeps opening there rather than in the main checkout.
+    pub branch: Option<String>,
+    /// The collection the bookmark is for: a fork of the same code that it
+    /// already owns is reused, as the CLI's `add --collection` does.
+    pub collection: Option<&'a str>,
 }
 
 /// The bookmark [`create_from_source`] wrote (or found).
@@ -48,8 +52,13 @@ pub struct CreatedBookmark {
 }
 
 /// Generate a query for `new.byte_range`, insert the bookmark and record its
-/// first resolution. An identical bookmark (same repo, file and query) is
-/// reused rather than duplicated, as the CLI's `add` does.
+/// first resolution. An identical bookmark (same repo, file and query), or
+/// the collection's fork of it, is reused rather than duplicated, as the
+/// CLI's `add` does.
+///
+/// Errors with [`Error::AmbiguousQuery`] when the reusable bookmark is a
+/// look-alike of this code told apart only by content: its id would point
+/// at other code.
 pub fn create_from_source(db: &Database, new: &NewBookmark<'_>) -> Result<CreatedBookmark> {
     let mut parser = Parser::new(new.language.clone())?;
     // `Parser::new` may fall back to the built-in grammar: record the one that
@@ -81,7 +90,7 @@ pub fn create_from_source(db: &Database, new: &NewBookmark<'_>) -> Result<Create
         language: language.to_string(),
         grammar_source: Some(language.identity()),
         forked_from: None,
-        branch: None,
+        branch: new.branch.clone(),
         file_path: new.file_path.to_string(),
         content_hash: Some(content_hash.clone()),
         commit_hash: new.commit_hash.clone(),
@@ -97,8 +106,18 @@ pub fn create_from_source(db: &Database, new: &NewBookmark<'_>) -> Result<Create
         annotations: vec![],
         comments: vec![],
     };
-    let id = db.insert_bookmark(&bookmark)?;
+    let fork = match new.collection {
+        Some(name) => db.find_fork_in_collection(name, new.file_path, &bookmark.query)?,
+        None => None,
+    };
+    let id = match fork {
+        Some(id) => id,
+        None => db.insert_bookmark(&bookmark)?,
+    };
     let is_new = id == bookmark.id;
+    if !is_new {
+        refuse_look_alike(db, &id, &content_hash, match_count)?;
+    }
     tracing::debug!(
         target: "codemark::db",
         %id,
@@ -134,12 +153,37 @@ pub fn create_from_source(db: &Database, new: &NewBookmark<'_>) -> Result<Create
                 .flatten(),
             is_dirty: new.is_dirty,
         };
-        if db.insert_resolution_if_changed(&resolution, new.max_resolutions)? {
-            db.update_bookmark_resolution_id(&id, &resolution.id)?;
-        }
+        // `insert_bookmark` pointed the bookmark at a placeholder resolution.
+        // Repoint before anything prunes: pruning first could delete the row
+        // about to become current, or trip the foreign key on the placeholder.
+        db.insert_resolution(&resolution)?;
+        db.update_bookmark_resolution_id(&id, &resolution.id)?;
     }
 
     Ok(CreatedBookmark { id, is_new, byte_range: generated.byte_range, lines })
+}
+
+/// A reused bookmark must be this code, not a look-alike sharing its query
+/// (the generator accepts several matches when content tells them apart).
+fn refuse_look_alike(
+    db: &Database,
+    existing_id: &str,
+    content_hash: &str,
+    match_count: usize,
+) -> Result<()> {
+    if match_count <= 1 {
+        return Ok(());
+    }
+    let Some(existing) = db.get_bookmark(existing_id)? else { return Ok(()) };
+    if existing.content_hash.as_deref().is_none_or(|h| h == content_hash) {
+        return Ok(());
+    }
+    tracing::debug!(target: "codemark::db", %existing_id, match_count, "reusable bookmark is a look-alike");
+    Err(Error::AmbiguousQuery(format!(
+        "bookmark {existing_id} already uses the same query for a look-alike of this code, \
+         told apart only by content. Bookmark it with `codemark add --query` and a query \
+         unique to this code."
+    )))
 }
 
 fn line_of(source: &str, offset: usize) -> usize {
@@ -167,7 +211,8 @@ mod tests {
             repo_id: None,
             commit_hash: None,
             is_dirty: false,
-            max_resolutions: 10,
+            branch: None,
+            collection: None,
         }
     }
 
@@ -191,5 +236,65 @@ mod tests {
         let again = create_from_source(&db, &new_bookmark(&rust, range)).unwrap();
         assert_eq!(again.id, created.id);
         assert!(!again.is_new);
+    }
+
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn a_look_alike_sharing_the_query_is_not_reused() {
+        const TWINS: &str =
+            "#[cfg(a)]\nfn run() -> u8 {\n    1\n}\n\n#[cfg(b)]\nfn run() -> u8 {\n    2\n}\n";
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("t.db")).unwrap();
+        let rust = grammar("rust");
+        let at = |n: usize| {
+            let start = TWINS.match_indices("fn run").nth(n).unwrap().0;
+            (start, start + TWINS[start..].find('}').unwrap() + 1)
+        };
+        let new =
+            |range| NewBookmark { source: TWINS, byte_range: range, ..new_bookmark(&rust, range) };
+        create_from_source(&db, &new(at(0))).unwrap();
+        let err = create_from_source(&db, &new(at(1))).unwrap_err();
+        assert!(matches!(err, Error::AmbiguousQuery(_)), "{err:?}");
+    }
+
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn the_collections_fork_is_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("t.db")).unwrap();
+        let rust = grammar("rust");
+        let two = SOURCE.find("fn two").unwrap();
+        let range = (two, SOURCE.len() - 1);
+        let original = create_from_source(&db, &new_bookmark(&rust, range)).unwrap();
+        let mut fork = db.get_bookmark(&original.id).unwrap().unwrap();
+        fork.id = "fork".into();
+        fork.forked_from = Some(original.id.clone());
+        db.insert_bookmark(&fork).unwrap();
+        let collection = crate::engine::bookmark::Collection {
+            id: "col".into(),
+            name: "tour".into(),
+            description: None,
+            visibility: crate::engine::bookmark::Visibility::Private,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            created_by: None,
+            created_branch: None,
+            published_at: None,
+            published_commit_sha: None,
+            repo_url: None,
+            repo_id: None,
+            status: None,
+            health: None,
+            health_computed_at: None,
+            updated_at: None,
+            imported_from_url: None,
+            prompt: None,
+        };
+        db.insert_collection(&collection).unwrap();
+        db.add_to_collection("col", &["fork".to_string()]).unwrap();
+
+        let new = NewBookmark { collection: Some("tour"), ..new_bookmark(&rust, range) };
+        let reused = create_from_source(&db, &new).unwrap();
+        assert_eq!(reused.id, "fork");
+        assert!(!reused.is_new);
     }
 }

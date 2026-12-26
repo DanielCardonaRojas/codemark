@@ -53,6 +53,8 @@ pub(crate) enum DraftTab {
 pub struct OutOfScopeComment {
     /// The repo whose database the bookmark goes into (`None` → focused).
     repo_root: Option<String>,
+    /// The bookmark shown, whose step the new one is inserted after.
+    source_bookmark_id: String,
     /// Repo-relative path of the file shown.
     file_path: String,
     /// The shown bookmark's repo, so the new one dedups against its siblings.
@@ -333,6 +335,7 @@ impl BrowserLayout {
             message,
             super::DialogAction::BookmarkForComment(Box::new(OutOfScopeComment {
                 repo_root: self.right_pane.active_repo_root.clone(),
+                source_bookmark_id: bookmark.id.clone(),
                 file_path: bookmark.file_path.clone(),
                 repo_id: bookmark.repo_id.clone(),
                 language,
@@ -358,16 +361,18 @@ impl BrowserLayout {
             codemark_core::git::checkout::Checkout::Worktree { root, .. } => root.clone(),
             _ => codemark_core::storage::Workspace::project_root(db),
         };
-        let git = codemark_core::git::context::detect_context(&root);
-        let is_dirty =
-            !codemark_core::git::context::is_file_clean(&root, &pending.file_path).unwrap_or(false);
-        let max_resolutions = db
-            .path()
-            .parent()
-            .map(codemark_core::config::Config::load_layered)
-            .unwrap_or_else(codemark_core::config::Config::load_global)
-            .storage
-            .max_resolutions();
+        let branch = match &self.right_pane.active_checkout {
+            codemark_core::git::checkout::Checkout::Worktree { branch, .. } => Some(branch.clone()),
+            _ => None,
+        };
+        let commit_hash =
+            codemark_core::git::context::detect_context(&root).and_then(|ctx| ctx.head_commit);
+        // Judge the code the user saw, not the file now on disk: it may have
+        // changed since the preview loaded.
+        let is_dirty = commit_hash.as_deref().is_none_or(|commit| {
+            codemark_core::git::context::read_file_at_commit(&root, commit, &pending.file_path)
+                .map_or(true, |committed| committed != pending.code)
+        });
         let author = comment_author();
         let created = create_from_source(
             db,
@@ -378,9 +383,10 @@ impl BrowserLayout {
                 byte_range: pending.scope,
                 created_by: &author,
                 repo_id: pending.repo_id.clone(),
-                commit_hash: git.and_then(|ctx| ctx.head_commit),
+                commit_hash,
                 is_dirty,
-                max_resolutions,
+                branch,
+                collection: pending.collection.as_deref(),
             },
         );
         let created = match created {
@@ -402,13 +408,15 @@ impl BrowserLayout {
             let already = db
                 .list_bookmarks_in_collection(&collection.id)
                 .is_ok_and(|bms| bms.iter().any(|bm| bm.id == created.id));
-            let at = self.right_pane.pager_current + 1;
+            // Stored positions can have gaps: go by the source step's own.
+            let at = db
+                .collection_position(&collection.id, &pending.source_bookmark_id)
+                .ok()
+                .flatten()
+                .map(|position| position + 1);
             if !already
-                && let Err(e) = db.add_to_collection_at(
-                    &collection.id,
-                    std::slice::from_ref(&created.id),
-                    Some(at),
-                )
+                && let Err(e) =
+                    db.add_to_collection_at(&collection.id, std::slice::from_ref(&created.id), at)
             {
                 tracing::warn!(target: "codemark::comments", error = %e, "adding the new bookmark to the collection failed");
                 self.notify(false, format!("Bookmarked, but not added to the collection: {e}"));
@@ -1689,7 +1697,17 @@ mod tests {
                 prompt: None,
             };
             db.insert_collection(&collection).unwrap();
-            db.add_to_collection("col", &["bm".to_string()]).unwrap();
+            // Positions with a gap: "gone" was removed, so "bm" (step 0) is
+            // stored at 1 and "after" at 2.
+            let mut other = db.get_bookmark("bm").unwrap().unwrap();
+            for id in ["gone", "after"] {
+                other.id = id.into();
+                other.query = format!("(function_item) @target ; {id}");
+                db.insert_bookmark(&other).unwrap();
+            }
+            let ids = ["gone", "bm", "after"].map(String::from);
+            db.add_to_collection("col", &ids).unwrap();
+            db.remove_from_collection("col", &ids[..1]).unwrap();
         }
         layout.right_pane.active_tour_name = Some("tour".into());
         layout.right_pane.overview_active = false;
@@ -1712,8 +1730,9 @@ mod tests {
 
         let db = layout.workspace.db_for(None);
         let steps = db.list_bookmarks_in_collection("col").unwrap();
-        assert_eq!(steps.len(), 2, "the new bookmark joins the collection");
+        assert_eq!(steps.len(), 3, "the new bookmark joins the collection");
         assert_eq!(steps[0].id, "bm");
+        assert_eq!(steps[2].id, "after", "inserted right after the current step");
         let new = &steps[1];
         assert_eq!(new.file_path, "lib.rs");
         let draft = layout.comment_draft.as_ref().expect("the draft opens on the new bookmark");
