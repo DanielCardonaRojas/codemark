@@ -30,6 +30,42 @@ impl Database {
         Ok(())
     }
 
+    /// Make `resolution` its bookmark's current resolution in place of the
+    /// current one, which is deleted: one transaction, repointing before the
+    /// delete so the foreign key holds. For the detailed first resolution of a
+    /// new bookmark, whose placeholder (from `insert_bookmark`) shares its
+    /// timestamp and would otherwise tie with it in history lookups.
+    pub fn replace_current_resolution(&self, resolution: &Resolution) -> Result<()> {
+        let conn = self.conn();
+        let owns_txn = conn.is_autocommit();
+        if owns_txn {
+            conn.execute_batch("BEGIN")?;
+        }
+        let result = (|| {
+            let old: Option<String> = conn.query_row(
+                "SELECT current_resolution_id FROM bookmarks WHERE id = ?1",
+                [&resolution.bookmark_id],
+                |row| row.get(0),
+            )?;
+            self.insert_resolution(resolution)?;
+            self.update_bookmark_resolution_id(&resolution.bookmark_id, &resolution.id)?;
+            if let Some(old) = &old {
+                conn.execute("DELETE FROM resolutions WHERE id = ?1", [old])?;
+            }
+            tracing::debug!(target: "codemark::db", bookmark_id = %resolution.bookmark_id, replaced = ?old, "current resolution replaced");
+            Ok(())
+        })();
+        if owns_txn {
+            match &result {
+                Ok(()) => conn.execute_batch("COMMIT")?,
+                Err(_) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+            }
+        }
+        result
+    }
+
     /// Insert a resolution only if it differs from the most recent one for this bookmark.
     ///
     /// Deduplication logic: A resolution is considered a duplicate if the latest resolution

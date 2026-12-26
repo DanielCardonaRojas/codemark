@@ -117,6 +117,7 @@ pub fn create_from_source(db: &Database, new: &NewBookmark<'_>) -> Result<Create
     let is_new = id == bookmark.id;
     if !is_new {
         refuse_look_alike(db, &id, &content_hash, match_count)?;
+        refuse_other_checkout(db, &id, new)?;
     }
     tracing::debug!(
         target: "codemark::db",
@@ -153,11 +154,9 @@ pub fn create_from_source(db: &Database, new: &NewBookmark<'_>) -> Result<Create
                 .flatten(),
             is_dirty: new.is_dirty,
         };
-        // `insert_bookmark` pointed the bookmark at a placeholder resolution.
-        // Repoint before anything prunes: pruning first could delete the row
-        // about to become current, or trip the foreign key on the placeholder.
-        db.insert_resolution(&resolution)?;
-        db.update_bookmark_resolution_id(&id, &resolution.id)?;
+        // `insert_bookmark` pointed the bookmark at a placeholder resolution
+        // with the same timestamp: replace it rather than keep both.
+        db.replace_current_resolution(&resolution)?;
     }
 
     Ok(CreatedBookmark { id, is_new, byte_range: generated.byte_range, lines })
@@ -183,6 +182,26 @@ fn refuse_look_alike(
         "bookmark {existing_id} already uses the same query for a look-alike of this code, \
          told apart only by content. Bookmark it with `codemark add --query` and a query \
          unique to this code."
+    )))
+}
+
+/// Code read from a linked worktree must not reuse a bookmark that opens
+/// elsewhere: outside a collection (whose branch picks the checkout), only
+/// the bookmark's own `branch` does, and changing it would move the shared
+/// row for everyone else holding it.
+fn refuse_other_checkout(db: &Database, existing_id: &str, new: &NewBookmark<'_>) -> Result<()> {
+    let Some(branch) = new.branch.as_deref() else { return Ok(()) };
+    if new.collection.is_some() {
+        return Ok(());
+    }
+    let Some(existing) = db.get_bookmark(existing_id)? else { return Ok(()) };
+    if existing.branch.as_deref() == Some(branch) {
+        return Ok(());
+    }
+    tracing::debug!(target: "codemark::db", %existing_id, %branch, existing_branch = ?existing.branch, "reusable bookmark opens in another checkout");
+    Err(Error::Input(format!(
+        "this code is already bookmarked ({existing_id}) outside the `{branch}` worktree; \
+         open that bookmark there to comment on it"
     )))
 }
 
@@ -231,11 +250,29 @@ mod tests {
         assert!(SOURCE[created.byte_range.0..created.byte_range.1].starts_with("fn two"));
         let stored = db.get_bookmark(&created.id).unwrap().unwrap();
         assert_eq!(stored.file_path, "src/lib.rs");
-        assert!(stored.current_resolution_id.is_some());
+        let history = db.list_resolutions(&created.id, 10).unwrap();
+        assert_eq!(history.len(), 1, "the placeholder is replaced, not kept beside it");
+        assert_eq!(stored.current_resolution_id.as_deref(), Some(history[0].id.as_str()));
+        assert_eq!(history[0].line_range.as_deref(), Some("5-7"));
 
         let again = create_from_source(&db, &new_bookmark(&rust, range)).unwrap();
         assert_eq!(again.id, created.id);
         assert!(!again.is_new);
+    }
+
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn a_worktree_does_not_reuse_a_bookmark_opening_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("t.db")).unwrap();
+        let rust = grammar("rust");
+        let two = SOURCE.find("fn two").unwrap();
+        let range = (two, SOURCE.len() - 1);
+        create_from_source(&db, &new_bookmark(&rust, range)).unwrap();
+        let from_worktree =
+            NewBookmark { branch: Some("feature".into()), ..new_bookmark(&rust, range) };
+        let err = create_from_source(&db, &from_worktree).unwrap_err();
+        assert!(matches!(err, Error::Input(_)), "{err:?}");
     }
 
     #[test]
