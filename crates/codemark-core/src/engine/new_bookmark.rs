@@ -107,58 +107,79 @@ pub fn create_from_source(db: &Database, new: &NewBookmark<'_>) -> Result<Create
         annotations: vec![],
         comments: vec![],
     };
-    let fork = match new.collection {
-        Some(name) => db.find_fork_in_collection(name, new.file_path, &bookmark.query)?,
-        None => None,
-    };
-    let id = match fork {
-        Some(id) => id,
-        None => db.insert_bookmark(&bookmark)?,
-    };
-    let is_new = id == bookmark.id;
-    if !is_new {
-        refuse_look_alike(db, &id, &content_hash, match_count)?;
-        refuse_other_checkout(db, &id, new)?;
+    // The bookmark, its placeholder resolution and the detailed one replacing
+    // it commit together: a failure must not leave a reusable bookmark with
+    // only the placeholder (a retry would reuse it and skip the replacement).
+    let conn = db.conn();
+    let owns_txn = conn.is_autocommit();
+    if owns_txn {
+        conn.execute_batch("BEGIN")?;
     }
-    tracing::debug!(
-        target: "codemark::db",
-        %id,
-        is_new,
-        file = %new.file_path,
-        node = %generated.target_node_type,
-        match_count,
-        "bookmark created from source"
-    );
-
-    if is_new {
-        let crumbs = tree
-            .root_node()
-            .descendant_for_byte_range(start, end)
-            .map(|node| breadcrumbs::extract_breadcrumbs(node, new.source, language.clone(), 3))
-            .unwrap_or_default();
-        let resolution = Resolution {
-            id: uuid::Uuid::new_v4().to_string(),
-            bookmark_id: id.clone(),
-            resolved_at: now,
-            health: BookmarkHealth::Active,
-            commit_hash: new.commit_hash.clone(),
-            method: ResolutionMethod::Exact,
-            match_count: Some(match_count as i32),
-            file_path: Some(new.file_path.to_string()),
-            byte_range: Some(format!("{start}-{end}")),
-            line_range: Some(format!("{}-{}", lines.0 + 1, lines.1 + 1)),
-            content_hash: Some(content_hash),
-            headline: None,
-            snapshot: Some(text.to_string()),
-            breadcrumbs: (!crumbs.is_empty())
-                .then(|| serde_json::to_string(&crumbs).ok())
-                .flatten(),
-            is_dirty: new.is_dirty,
+    let written = (|| -> Result<(String, bool)> {
+        let fork = match new.collection {
+            Some(name) => db.find_fork_in_collection(name, new.file_path, &bookmark.query)?,
+            None => None,
         };
-        // `insert_bookmark` pointed the bookmark at a placeholder resolution
-        // with the same timestamp: replace it rather than keep both.
-        db.replace_current_resolution(&resolution)?;
+        let id = match fork {
+            Some(id) => id,
+            None => db.insert_bookmark(&bookmark)?,
+        };
+        let is_new = id == bookmark.id;
+        if !is_new {
+            refuse_look_alike(db, &id, &content_hash, match_count)?;
+            refuse_other_checkout(db, &id, new)?;
+        }
+        tracing::debug!(
+            target: "codemark::db",
+            %id,
+            is_new,
+            file = %new.file_path,
+            node = %generated.target_node_type,
+            match_count,
+            "bookmark created from source"
+        );
+
+        if is_new {
+            let crumbs = tree
+                .root_node()
+                .descendant_for_byte_range(start, end)
+                .map(|node| breadcrumbs::extract_breadcrumbs(node, new.source, language.clone(), 3))
+                .unwrap_or_default();
+            let resolution = Resolution {
+                id: uuid::Uuid::new_v4().to_string(),
+                bookmark_id: id.clone(),
+                resolved_at: now.clone(),
+                health: BookmarkHealth::Active,
+                commit_hash: new.commit_hash.clone(),
+                method: ResolutionMethod::Exact,
+                match_count: Some(match_count as i32),
+                file_path: Some(new.file_path.to_string()),
+                byte_range: Some(format!("{start}-{end}")),
+                line_range: Some(format!("{}-{}", lines.0 + 1, lines.1 + 1)),
+                content_hash: Some(content_hash.clone()),
+                headline: None,
+                snapshot: Some(text.to_string()),
+                breadcrumbs: (!crumbs.is_empty())
+                    .then(|| serde_json::to_string(&crumbs).ok())
+                    .flatten(),
+                is_dirty: new.is_dirty,
+            };
+            // `insert_bookmark` pointed the bookmark at a placeholder resolution
+            // with the same timestamp: replace it rather than keep both.
+            db.replace_current_resolution(&resolution)?;
+        }
+
+        Ok((id, is_new))
+    })();
+    if owns_txn {
+        match &written {
+            Ok(_) => conn.execute_batch("COMMIT")?,
+            Err(_) => {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+        }
     }
+    let (id, is_new) = written?;
 
     Ok(CreatedBookmark { id, is_new, byte_range: generated.byte_range, lines })
 }
