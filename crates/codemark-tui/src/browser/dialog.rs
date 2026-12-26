@@ -123,6 +123,11 @@ impl BrowserLayout {
                 self.delete_confirmed_tag(name, repo_roots, *usage);
                 return;
             }
+            DialogAction::BookmarkForComment(pending) => {
+                // Reports its own outcome and opens the draft.
+                self.bookmark_for_comment(pending);
+                return;
+            }
             DialogAction::DeleteBookmark { id, repo_root } => {
                 tracing::debug!(target: "codemark::ui", %id, "deleting bookmark");
                 self.workspace.db_for(repo_root.as_deref()).delete_bookmark(id).map(|_| ())

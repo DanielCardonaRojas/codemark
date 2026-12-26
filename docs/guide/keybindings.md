@@ -128,7 +128,10 @@ list navigation.
 ## Commenting in the code preview
 
 Comments are anchored to the code they talk about and shown inline, under
-that code.
+that code. A comment can only target code inside the bookmark's enclosing
+function or type. Press `c` on code outside it and the TUI offers to bookmark
+that code instead (its enclosing function or type, added to the collection
+after the current step), then opens the draft on the new bookmark.
 
 | Key | Action |
 |-----|--------|

@@ -177,6 +177,37 @@ pub fn generate_comment_anchor(
     })
 }
 
+/// The code a new bookmark should cover so a comment on `comment_range` can
+/// anchor inside it: the deepest landmark enclosing the comment (its
+/// function, method, type...), or the comment's own node when no landmark
+/// encloses it.
+///
+/// Errors when that would be the whole file (a selection spanning several
+/// top-level items, say): a bookmark on the file says nothing.
+pub fn bookmark_range_for_comment(
+    source: &str,
+    language: &Language,
+    comment_range: (usize, usize),
+) -> Result<(usize, usize)> {
+    let mut parser = Parser::new(language.clone())?;
+    let tree = parser.parse(source.as_bytes())?;
+    let comment_range =
+        snap_point_to_line(source, trim_whitespace(source, comment_range), (0, source.len()));
+    let scope = deepest_landmark(&tree, comment_range, language.profile());
+    if scope.parent().is_none() {
+        return Err(Error::Input(
+            "Select code inside a single function or type to bookmark it".into(),
+        ));
+    }
+    tracing::debug!(
+        target: "codemark::comments",
+        scope = scope.kind(),
+        ?comment_range,
+        "bookmark scope for an out-of-scope comment"
+    );
+    Ok((scope.start_byte(), scope.end_byte()))
+}
+
 /// Resolve a comment's anchor against the current code.
 ///
 /// `bookmark_range` is the bookmark's resolved target, or `None` when the
@@ -489,6 +520,30 @@ fn helper(n: usize) -> usize { n }
             }
             other => panic!("expected CommentOutOfScope, got {other:?}"),
         }
+    }
+
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn an_out_of_scope_comment_gets_its_own_landmark_as_bookmark() {
+        let source = RUST;
+        let sibling = nth_range_of(source, "helper(1)", 1);
+        let scope = bookmark_range_for_comment(source, &grammar("rust"), sibling).unwrap();
+        assert!(source[scope.0..scope.1].starts_with("fn other"), "{}", &source[scope.0..scope.1]);
+        // A comment on the same code then anchors inside that bookmark.
+        let anchor =
+            generate_comment_anchor_from_source(source, &grammar("rust"), scope, sibling).unwrap();
+        let state = resolve(source, Some(scope), &anchor);
+        assert_eq!(anchored_text(source, &state), "helper(1)");
+    }
+
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn a_comment_spanning_top_level_items_gets_no_bookmark() {
+        let source = RUST;
+        let start = source.find("fn lex").unwrap();
+        let end = source.find("fn helper").unwrap() + 3;
+        let err = bookmark_range_for_comment(source, &grammar("rust"), (start, end)).unwrap_err();
+        assert!(matches!(err, Error::Input(_)), "{err:?}");
     }
 
     #[test]

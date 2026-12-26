@@ -5,6 +5,7 @@ pub mod comment_anchor;
 pub mod hash;
 pub mod heal;
 pub mod health;
+pub mod new_bookmark;
 pub mod projection;
 pub mod resolution;
 pub mod snapshot;
