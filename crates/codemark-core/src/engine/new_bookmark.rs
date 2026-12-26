@@ -8,6 +8,7 @@
 use crate::engine::bookmark::{Bookmark, BookmarkHealth, Resolution, ResolutionMethod};
 use crate::engine::{breadcrumbs, hash};
 use crate::error::{Error, Result};
+use crate::git::checkout::{Checkout, Worktrees};
 use crate::parser::languages::{Language, Parser};
 use crate::query::{generator, matcher};
 use crate::storage::db::Database;
@@ -185,20 +186,22 @@ fn refuse_look_alike(
     )))
 }
 
-/// Code read from a linked worktree must not reuse a bookmark that opens
-/// elsewhere: outside a collection (whose branch picks the checkout), only
-/// the bookmark's own `branch` does, and changing it would move the shared
-/// row for everyone else holding it.
+/// Code read from a linked worktree must not reuse a bookmark that opens in
+/// another checkout. Outside a collection (whose branch picks the checkout)
+/// the bookmark opens where its own `branch` or its collections put it; when
+/// that is not this worktree, refuse rather than change the shared row's
+/// branch, which would move it for everyone else holding it.
 fn refuse_other_checkout(db: &Database, existing_id: &str, new: &NewBookmark<'_>) -> Result<()> {
     let Some(branch) = new.branch.as_deref() else { return Ok(()) };
     if new.collection.is_some() {
         return Ok(());
     }
     let Some(existing) = db.get_bookmark(existing_id)? else { return Ok(()) };
-    if existing.branch.as_deref() == Some(branch) {
+    let opens_in = Worktrees::for_db(db.path()).checkout_for_bookmark(db, &existing);
+    if matches!(&opens_in, Checkout::Worktree { branch: b, .. } if b == branch) {
         return Ok(());
     }
-    tracing::debug!(target: "codemark::db", %existing_id, %branch, existing_branch = ?existing.branch, "reusable bookmark opens in another checkout");
+    tracing::debug!(target: "codemark::db", %existing_id, %branch, opens_in = ?opens_in.branch(), "reusable bookmark opens in another checkout");
     Err(Error::Input(format!(
         "this code is already bookmarked ({existing_id}) outside the `{branch}` worktree; \
          open that bookmark there to comment on it"
