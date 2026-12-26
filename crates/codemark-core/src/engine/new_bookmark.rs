@@ -113,7 +113,10 @@ pub fn create_from_source(db: &Database, new: &NewBookmark<'_>) -> Result<Create
     let conn = db.conn();
     let owns_txn = conn.is_autocommit();
     if owns_txn {
-        conn.execute_batch("BEGIN")?;
+        // IMMEDIATE: the fork lookup reads before the insert writes, and a
+        // deferred transaction couldn't upgrade if another connection
+        // committed in between (SQLITE_BUSY_SNAPSHOT, without waiting).
+        conn.execute_batch("BEGIN IMMEDIATE")?;
     }
     let written = (|| -> Result<(String, bool)> {
         let fork = match new.collection {
