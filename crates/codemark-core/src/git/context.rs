@@ -241,18 +241,34 @@ pub fn detect_fallback_identity() -> GitIdentity {
     GitIdentity { user_name, user_email }
 }
 
-/// The directory a bookmark's `file_path` for `file` is measured from: the
-/// checkout `file` is in.
+/// The checkout a file is in, as [`checkout_for_file`] finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileCheckout {
+    /// The directory the file's repo-relative path is measured from.
+    pub root: PathBuf,
+    /// The branch checked out there when it is a linked worktree (`None`
+    /// for the main checkout or a detached worktree). Recorded on a new
+    /// bookmark so readers keep opening it in that worktree.
+    pub worktree_branch: Option<String>,
+}
+
+/// The checkout `file` is in: where its bookmark `file_path` is measured
+/// from, and the branch to open it on.
 ///
 /// [`detect_context`]'s `repo_root` is the main checkout, where the database
 /// every worktree shares lives. A file in a linked worktree of that same
 /// repository is measured from the worktree's root instead, so its path comes
 /// out repo-relative (`src/lib.rs`) like everywhere else, not prefixed with
 /// the worktree's location (`.worktrees/x/src/lib.rs`), and a worktree
-/// outside the main checkout works at all. Anything else (the main checkout,
-/// a submodule or an unrelated nested repository) keeps `repo_root`.
-pub fn checkout_root_for(repo_root: &Path, file: &Path) -> PathBuf {
-    let checkout = file
+/// outside the main checkout works at all (#395). Anything else (the main
+/// checkout, a submodule or an unrelated nested repository) keeps
+/// `repo_root`.
+///
+/// The file is found by its canonical path, as [`relative_to_root`]
+/// measures it: a symlink counts where its target is.
+pub fn checkout_for_file(repo_root: &Path, file: &Path) -> FileCheckout {
+    let file = canonicalize_best_effort(file);
+    let worktree = file
         .parent()
         .and_then(|dir| git2::Repository::discover(dir).ok())
         .filter(|repo| repo.is_worktree())
@@ -261,19 +277,25 @@ pub fn checkout_root_for(repo_root: &Path, file: &Path) -> PathBuf {
         .filter(|repo| {
             canonicalize_best_effort(repo.commondir()).parent()
                 == Some(canonicalize_best_effort(repo_root).as_path())
-        })
-        .and_then(|repo| repo.workdir().map(Path::to_path_buf));
-    match checkout {
-        Some(root) => {
-            tracing::debug!(
-                target: "codemark::git",
-                worktree = %root.display(),
-                "file is in a linked worktree; measuring its path from there"
-            );
-            root
-        }
-        None => repo_root.to_path_buf(),
-    }
+        });
+    let Some(repo) = worktree else {
+        return FileCheckout { root: repo_root.to_path_buf(), worktree_branch: None };
+    };
+    let Some(root) = repo.workdir().map(Path::to_path_buf) else {
+        return FileCheckout { root: repo_root.to_path_buf(), worktree_branch: None };
+    };
+    let worktree_branch = repo
+        .head()
+        .ok()
+        .filter(|head| head.is_branch())
+        .and_then(|head| head.shorthand().map(str::to_string));
+    tracing::debug!(
+        target: "codemark::git",
+        worktree = %root.display(),
+        branch = ?worktree_branch,
+        "file is in a linked worktree; measuring its path from there"
+    );
+    FileCheckout { root, worktree_branch }
 }
 
 /// Make a path relative to the repo root, normalized (no ./, forward slashes only).
@@ -665,7 +687,7 @@ mod tests {
         repo_with_worktree(&root, &wt);
         let ctx = detect_context(&wt).expect("context");
         let file = wt.join("src/lib.rs");
-        let base = checkout_root_for(&ctx.repo_root, &file);
+        let base = checkout_for_file(&ctx.repo_root, &file).root;
         assert_eq!(
             relative_to_root(&base, &file).unwrap(),
             "src/lib.rs",
@@ -683,7 +705,7 @@ mod tests {
         let file = wt.join("src/lib.rs");
         // Measured from the main checkout, it isn't under it at all.
         assert!(relative_to_root(&ctx.repo_root, &file).is_err());
-        let base = checkout_root_for(&ctx.repo_root, &file);
+        let base = checkout_for_file(&ctx.repo_root, &file).root;
         assert_eq!(relative_to_root(&base, &file).unwrap(), "src/lib.rs");
     }
 
@@ -695,7 +717,7 @@ mod tests {
         let ctx = detect_context(&root).expect("context");
         let main_file = root.join("src/lib.rs");
         assert_eq!(
-            canonicalize_best_effort(&checkout_root_for(&ctx.repo_root, &main_file)),
+            canonicalize_best_effort(&checkout_for_file(&ctx.repo_root, &main_file).root),
             canonicalize_best_effort(&ctx.repo_root)
         );
         // An unrelated repository nested inside (a vendored checkout, a
@@ -704,8 +726,22 @@ mod tests {
         git2::Repository::init(&nested).unwrap();
         fs::write(nested.join("x.rs"), "").unwrap();
         let file = nested.join("x.rs");
-        let base = checkout_root_for(&ctx.repo_root, &file);
+        let base = checkout_for_file(&ctx.repo_root, &file).root;
         assert_eq!(relative_to_root(&base, &file).unwrap(), "vendor/dep/x.rs");
+        assert_eq!(checkout_for_file(&ctx.repo_root, &main_file).worktree_branch, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_counts_where_its_target_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        repo_with_worktree(&root, &dir.path().join("wt"));
+        std::os::unix::fs::symlink(root.join("src/lib.rs"), root.join("src/link.rs")).unwrap();
+        let ctx = detect_context(&root).expect("context");
+        let link = root.join("src/link.rs");
+        let checkout = checkout_for_file(&ctx.repo_root, &link);
+        assert_eq!(relative_to_root(&checkout.root, &link).unwrap(), "src/lib.rs");
     }
 
     #[test]

@@ -3455,4 +3455,16 @@ fn add_from_a_worktree_stores_a_repo_relative_path() {
     let shown = cm.run_json_in(&edited, &["show", &id]);
     let dirty = shown["data"]["resolutions"][0]["is_dirty"].clone();
     assert_eq!(dirty, serde_json::Value::Bool(true), "uncommitted in the worktree: {shown}");
+
+    // A file only the worktree has, bookmarked with no collection: it records
+    // the worktree's branch, so it still resolves from the main checkout.
+    let inside = cm.work_dir.join(".worktrees/inside");
+    std::fs::write(inside.join("lib/only_here.dart"), "int only() {\n  return 1;\n}\n").unwrap();
+    let json = cm.run_json_in(&inside, &["add", "--file", "lib/only_here.dart", "--range", "1-3"]);
+    let id = json["data"]["id"].as_str().unwrap().to_string();
+    let shown = cm.run_json_in(&cm.work_dir, &["show", &id]);
+    let branch = shown["data"]["bookmark"]["branch"].clone();
+    assert_eq!(branch, serde_json::Value::from("inside"), "the worktree's branch: {shown}");
+    let resolved = cm.run_json_in(&cm.work_dir, &["resolve", &id]);
+    assert_eq!(resolved["success"], true, "resolves from the main checkout: {resolved}");
 }
