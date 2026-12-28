@@ -1175,13 +1175,19 @@ content_tab_order = ["collections", "bookmarks", "tours"]
     #[test]
     fn finder_excludes_reads_the_project_config_quietly() {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("config.toml"), "[tui]\nfinder_exclude = [\"*.gen.rs\"]\n")
-            .expect("write");
-        assert!(Config::finder_excludes(dir.path()).contains(&"*.gen.rs".to_string()));
+        // A pattern no developer's global config has, so whatever that
+        // config adds can't decide the assertions.
+        let pattern = "*.codemark-finder-test-6f1c";
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!("[tui]\nfinder_exclude = [\"{pattern}\"]\n"),
+        )
+        .expect("write");
+        assert!(Config::finder_excludes(dir.path()).contains(&pattern.to_string()));
 
         // A broken project config adds nothing (and prints nothing).
         std::fs::write(dir.path().join("config.toml"), "[tui\nnot toml").expect("write");
-        assert!(!Config::finder_excludes(dir.path()).contains(&"*.gen.rs".to_string()));
+        assert!(!Config::finder_excludes(dir.path()).contains(&pattern.to_string()));
     }
 
     #[test]

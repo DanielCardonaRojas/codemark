@@ -695,8 +695,10 @@ impl BrowserLayout {
         tracing::debug!(target: "codemark::finder", "leaving bookmark creation mode");
         self.right_pane.restore_active(finder.saved.right);
         self.left_pane_size = finder.saved.left_pane_size;
-        // Reopens what the right pane showed (see `refresh_all_panels`).
-        self.refresh_all_panels();
+        // Reopens what the right pane showed (see `refresh_all_panels`),
+        // keeping a browse search's narrowed lists.
+        self.refresh_all_panels_preserving_search();
+        self.reconcile_preserved_search_rows();
         self.set_focus(finder.saved.focus);
     }
 
@@ -1729,5 +1731,35 @@ mod tests {
         };
         assert_eq!(count(&root_a), 0, "nothing written to A");
         assert_eq!(count(&root_b), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_browse_search_finishing_late_leaves_the_finder_alone() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        open_file(&mut layout, "main", "lib/main.dart").await;
+        let code = |layout: &BrowserLayout| {
+            layout.right_pane.steps.get_step_preview().map(|p| p.code().to_string())
+        };
+        let before = code(&layout);
+        let request_id = layout.active_search_request;
+        layout.handle_event(&Event::SearchResults { request_id, hits: Vec::new() });
+        assert_eq!(layout.focus, FocusArea::Main, "focus stays in the preview");
+        assert_eq!(code(&layout), before, "the file preview stays");
+        assert!(layout.is_creating_bookmark());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn leaving_restores_the_right_pane_tabs() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        layout.right_pane.details.tabs.set_selected(1);
+        layout.right_pane.steps.tabs.set_selected(1);
+        key(&mut layout, KeyCode::Char('f'));
+        wait_indexed(&mut layout).await;
+        assert_eq!(layout.right_pane.steps.tabs.selected_index(), 0, "the code tab in the mode");
+        key(&mut layout, KeyCode::Esc);
+        assert_eq!(layout.right_pane.details.tabs.selected_index(), 1, "Comments again");
+        assert_eq!(layout.right_pane.steps.tabs.selected_index(), 1, "Info again");
     }
 }

@@ -1020,9 +1020,13 @@ impl BrowserLayout {
 
         // Move focus off the search bar onto the results list and refresh the
         // preview so it reflects the newly selected result instead of lingering
-        // on whatever was previewed before the search ran.
-        self.set_focus(FocusArea::ContentPanel);
-        self.update_content_live_preview();
+        // on whatever was previewed before the search ran. Not while bookmark
+        // creation mode owns the panes: the results wait, hidden, for browse
+        // mode.
+        if self.finder.is_none() {
+            self.set_focus(FocusArea::ContentPanel);
+            self.update_content_live_preview();
+        }
 
         // Spawn background health resolution, grouped by each hit's owning repo.
         self.spawn_search_live_health(hits);
@@ -1121,9 +1125,12 @@ impl BrowserLayout {
 
         // Move focus off the search bar onto the results list, mirroring the
         // bookmark search path, so arrow keys navigate the collections directly.
-        self.set_focus(FocusArea::ContentPanel);
-        // Refresh the right-pane overview for the newly selected collection.
-        self.update_content_live_preview();
+        // Not while bookmark creation mode owns the panes (see above).
+        if self.finder.is_none() {
+            self.set_focus(FocusArea::ContentPanel);
+            // Refresh the right-pane overview for the newly selected collection.
+            self.update_content_live_preview();
+        }
     }
 
     /// Spawn a background task that resolves the focused repo's bookmarks and

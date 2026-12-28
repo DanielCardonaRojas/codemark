@@ -103,6 +103,9 @@ pub struct ActiveSnapshot {
     collection_id: Option<String>,
     collection_source: Option<String>,
     pager_current: usize,
+    /// Selected Steps/Info/Query and Details/Comments tabs.
+    steps_tab: usize,
+    details_tab: usize,
 }
 
 pub struct RightPane {
@@ -1606,6 +1609,8 @@ impl RightPane {
             collection_id: self.active_collection_id.clone(),
             collection_source: self.active_collection_source.clone(),
             pager_current: self.pager_current,
+            steps_tab: self.steps.tabs.selected_index(),
+            details_tab: self.details.tabs.selected_index(),
         }
     }
 
@@ -1620,6 +1625,8 @@ impl RightPane {
         self.active_collection_id = snapshot.collection_id;
         self.active_collection_source = snapshot.collection_source;
         self.pager_current = snapshot.pager_current;
+        self.steps.tabs.set_selected(snapshot.steps_tab);
+        self.details.tabs.set_selected(snapshot.details_tab);
     }
 
     /// Show a plain file, belonging to no bookmark: bookmark creation mode's

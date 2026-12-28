@@ -12,18 +12,37 @@ const GITLINK_MODE: u32 = 0o160000;
 
 /// Repo-relative paths of the files in `repo_root`'s git index, sorted.
 ///
+/// `repo_root` may be a project nested in a larger git repo (a
+/// `pkg/.codemark/` with no `pkg/.git`): the enclosing repo is found, only
+/// the entries under `pkg/` are kept, and they are returned relative to
+/// `pkg/`, as that project's bookmarks are.
+///
 /// Submodules are skipped: their entry is a commit, not a file. A path can
 /// appear once per merge stage while a conflict is unresolved; it is listed
 /// once. Files deleted from the working tree but still staged are included
 /// (the caller decides what to do when it can't read one).
 pub fn tracked_files(repo_root: &Path) -> Result<Vec<String>> {
-    let repo = git2::Repository::open(repo_root)
+    let repo = git2::Repository::discover(repo_root)
         .map_err(|e| Error::Git(format!("opening {}: {e}", repo_root.display())))?;
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| Error::Git(format!("{} is a bare repository", repo_root.display())))?;
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    // Index paths use `/` on every platform.
+    let prefix = canonical(repo_root)
+        .strip_prefix(canonical(workdir))
+        .map(|sub| {
+            let sub: Vec<String> =
+                sub.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+            if sub.is_empty() { String::new() } else { format!("{}/", sub.join("/")) }
+        })
+        .unwrap_or_default();
     let index = repo.index().map_err(|e| Error::Git(format!("reading the index: {e}")))?;
     let mut files: Vec<String> = index
         .iter()
         .filter(|entry| entry.mode != GITLINK_MODE)
         .filter_map(|entry| String::from_utf8(entry.path).ok())
+        .filter_map(|path| path.strip_prefix(prefix.as_str()).map(str::to_string))
         .collect();
     files.sort();
     files.dedup();
@@ -109,6 +128,23 @@ mod tests {
         index.write().unwrap();
 
         assert_eq!(tracked_files(dir.path()).unwrap(), vec!["lib.rs"]);
+    }
+
+    #[test]
+    fn a_nested_project_lists_its_own_files_relative_to_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        fs::create_dir_all(dir.path().join("pkg/src")).unwrap();
+        fs::write(dir.path().join("pkg/src/lib.rs"), "").unwrap();
+        fs::write(dir.path().join("pkg/Cargo.toml"), "").unwrap();
+        fs::write(dir.path().join("top.rs"), "").unwrap();
+        // A sibling whose name starts like the project's.
+        fs::create_dir_all(dir.path().join("pkgs")).unwrap();
+        fs::write(dir.path().join("pkgs/other.rs"), "").unwrap();
+        commit_all(&repo);
+
+        let files = tracked_files(&dir.path().join("pkg")).unwrap();
+        assert_eq!(files, vec!["Cargo.toml", "src/lib.rs"]);
     }
 
     #[test]

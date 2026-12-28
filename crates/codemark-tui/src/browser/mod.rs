@@ -575,7 +575,8 @@ impl BrowserLayout {
     /// and when the active Content panel tab changes, so the preview never lingers on
     /// stale content from a different tab.
     fn update_content_live_preview(&mut self) {
-        if self.focus != FocusArea::ContentPanel {
+        // Bookmark creation mode owns the right pane: its file preview stays.
+        if self.focus != FocusArea::ContentPanel || self.finder.is_some() {
             return;
         }
 
@@ -957,6 +958,11 @@ impl BrowserLayout {
         let changed = codemark_core::parser::registry::LanguageRegistry::refresh();
         if changed || force {
             self.drop_parse_caches();
+            // A grammar installed elsewhere (the CLI) while the finder is
+            // open: its `no grammar` tags and blocked file catch up.
+            if self.finder.is_some() {
+                self.finder_grammars_changed();
+            }
         } else {
             tracing::debug!(target: "codemark::ui", "grammars unchanged; keeping parse caches");
         }
@@ -992,9 +998,6 @@ impl BrowserLayout {
         self.forget_grammar_state(true);
         self.refresh_all_panels_preserving_search();
         self.reconcile_preserved_search_rows();
-        if self.finder.is_some() {
-            self.finder_grammars_changed();
-        }
     }
 
     /// Give the layout the grammar registry client, so bookmark creation mode
