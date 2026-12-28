@@ -1693,7 +1693,7 @@ impl RightPane {
 
     /// Whether the Details pane is hidden whatever its size: collections
     /// have no notes or comments, and creation mode shows the code alone.
-    fn details_hidden(&self) -> bool {
+    pub fn details_hidden(&self) -> bool {
         self.overview_active || self.file_only
     }
 

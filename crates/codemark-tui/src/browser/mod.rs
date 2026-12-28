@@ -3442,7 +3442,8 @@ impl BrowserLayout {
         .map(|area| (area, RightPaneFocus::Steps))
         .collect();
         cycle.push((FocusArea::Main, RightPaneFocus::Steps));
-        if !self.right_pane.overview_active {
+        // Not on a collection overview or in creation mode, which hide it.
+        if !self.right_pane.details_hidden() {
             cycle.push((FocusArea::Main, RightPaneFocus::Details));
         }
         cycle

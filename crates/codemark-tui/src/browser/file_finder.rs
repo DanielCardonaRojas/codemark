@@ -1189,7 +1189,10 @@ impl BrowserLayout {
         self.previewed_selection = Some((ContentTab::Bookmarks, id.to_string()));
         self.right_pane.focus_steps();
         self.set_focus(FocusArea::Main);
-        self.restore_pane_sizes(finder.saved.sizes);
+        // The preview's size, but not an expanded Details: it would cover the
+        // new bookmark's code, which has the focus.
+        let details = super::DetailsPaneSize::Regular;
+        self.restore_pane_sizes(PaneSizes { details, ..finder.saved.sizes });
     }
 }
 
@@ -1342,7 +1345,7 @@ mod tests {
 
     // ── Bookmark creation mode, end to end ─────────────────────────────────
 
-    use super::super::{RightPaneFocus, RightPaneSize};
+    use super::super::{DetailsPaneSize, RightPaneFocus, RightPaneSize};
     use crate::event::{EventHandler, EventHandlerConfig};
     use codemark_core::storage::db::Database;
 
@@ -1534,6 +1537,21 @@ mod tests {
         let after = render(&layout);
         assert!(after.contains("Info") && after.contains("Details"), "{after}");
         assert_eq!(layout.right_pane.focused, RightPaneFocus::Details);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn creating_from_an_expanded_details_shows_the_new_code() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        layout.set_focus(FocusArea::Main);
+        layout.details_pane_size = DetailsPaneSize::Half;
+        open_file(&mut layout, "main", "lib/main.dart").await;
+        for _ in 0..6 {
+            key(&mut layout, KeyCode::Char('j'));
+        }
+        key(&mut layout, KeyCode::Char('m'));
+        assert!(!layout.is_creating_bookmark());
+        assert_eq!(layout.details_pane_size, DetailsPaneSize::Regular, "the code isn't covered");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1789,6 +1807,18 @@ mod tests {
             key(&mut layout, KeyCode::Tab);
             assert_ne!(layout.focus, FocusArea::FiltersPanel);
         }
+        // ...and the preview, without the hidden Details: from the code, Tab
+        // wraps around to the search bar.
+        layout.set_focus(FocusArea::Search);
+        let mut walk = Vec::new();
+        for _ in 0..4 {
+            key(&mut layout, KeyCode::Tab);
+            walk.push(layout.focus);
+        }
+        assert_eq!(
+            walk,
+            [FocusArea::ContextPanel, FocusArea::ContentPanel, FocusArea::Main, FocusArea::Search]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
