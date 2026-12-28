@@ -1865,32 +1865,61 @@ pub struct InstallSkillArgs {
     pub output: OutputArgs,
     /// Target AI coding agent (determines the install directory). Claude's
     /// user scope honors `CLAUDE_CONFIG_DIR`.
-    #[arg(long, value_enum, required_unless_present_any = ["check", "dir"], conflicts_with = "dir")]
+    #[arg(
+        long,
+        value_enum,
+        required_unless_present_any = ["check", "update", "dir", "print"],
+        conflicts_with = "dir"
+    )]
     pub agent: Option<SkillAgent>,
 
     /// Install scope: user (global) or project (current repo)
-    #[arg(long, value_enum, required_unless_present_any = ["check", "dir"], conflicts_with = "dir")]
+    #[arg(
+        long,
+        value_enum,
+        required_unless_present_any = ["check", "update", "dir", "print"],
+        conflicts_with = "dir"
+    )]
     pub scope: Option<SkillScope>,
 
-    /// Skills directory to install into (or check) instead of an agent's
-    /// default, e.g. a config dir mounted elsewhere in a sandbox. The skill
-    /// lands in `<DIR>/codemark`.
+    /// Skills directory to install into (or check/update) instead of an
+    /// agent's default, e.g. a config dir mounted elsewhere in a sandbox. The
+    /// skill lands in `<DIR>/codemark`.
     #[arg(long, value_name = "DIR")]
     pub dir: Option<PathBuf>,
 
-    /// Skill version tag to fetch (defaults to this binary's version)
-    #[arg(long, conflicts_with = "check")]
+    /// Install the skill of another release, downloaded from GitHub. Defaults
+    /// to the skill built into this binary (offline). A different version is
+    /// pinned: --check and --update leave it alone.
+    #[arg(long, conflicts_with_all = ["check", "update"])]
     pub version: Option<String>,
 
     /// Overwrite an existing install without confirmation
-    #[arg(long, conflicts_with = "check")]
+    #[arg(long, conflicts_with_all = ["check", "update"])]
     pub force: bool,
 
     /// Don't install: report every installed codemark skill whose version
-    /// doesn't match this binary, with the command that reinstalls it.
-    /// Narrow the scan with --agent/--scope.
-    #[arg(long)]
+    /// doesn't match this binary, with the command that updates it.
+    /// Narrow the scan with --agent/--scope, or point it at --dir.
+    #[arg(long, conflicts_with = "update")]
     pub check: bool,
+
+    /// Rewrite every installed codemark skill that doesn't match this binary
+    /// from the skill built into it (offline). Skips pinned installs. Narrow
+    /// with --agent/--scope, or point it at --dir.
+    #[arg(long)]
+    pub update: bool,
+
+    /// Print a skill file built into this binary (default SKILL.md) to stdout
+    /// instead of installing, e.g. `--print queries/rust.md`.
+    #[arg(
+        long,
+        value_name = "FILE",
+        num_args = 0..=1,
+        default_missing_value = "SKILL.md",
+        conflicts_with_all = ["agent", "scope", "dir", "version", "force", "check", "update"]
+    )]
+    pub print: Option<String>,
 }
 
 /// Supported agent targets for skill installation.
