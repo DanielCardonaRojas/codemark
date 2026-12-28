@@ -27,6 +27,10 @@ use std::path::Path;
 /// a large monorepo.
 const MAX_ROWS_SHOWN: usize = 1000;
 
+/// The largest file the preview loads. Bigger tracked files (datasets,
+/// generated code) would be read, copied and highlighted on the UI thread.
+const MAX_PREVIEW_BYTES: u64 = 1024 * 1024;
+
 /// How much of a file is checked for a NUL byte to call it binary (as git
 /// does).
 const BINARY_SNIFF_BYTES: usize = 8000;
@@ -197,6 +201,8 @@ pub enum FileContent {
     NotFound,
     /// A NUL byte, or not UTF-8.
     Binary,
+    /// Over [`MAX_PREVIEW_BYTES`] (its size in bytes): not loaded.
+    TooLarge(u64),
     /// Any other read error.
     Unreadable(String),
 }
@@ -322,6 +328,13 @@ fn blocker(file: &FinderFile) -> Option<String> {
             return Some("This file is tracked but no longer on disk.".to_string());
         }
         FileContent::Binary => return Some("Binary file: nothing to bookmark.".to_string()),
+        FileContent::TooLarge(size) => {
+            return Some(format!(
+                "Too large to preview ({} KiB; the limit is {} KiB).",
+                size / 1024,
+                MAX_PREVIEW_BYTES / 1024
+            ));
+        }
         FileContent::Unreadable(why) => return Some(format!("Can't read this file: {why}")),
         FileContent::Text(_) => {}
     }
@@ -357,6 +370,11 @@ fn file_details_markdown(file: &FinderFile) -> String {
 /// Read `row` for the preview (on a background thread).
 fn read_file(row: FinderRow) -> FinderFile {
     let path = Path::new(&row.repo_root).join(&row.path);
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > MAX_PREVIEW_BYTES
+    {
+        return FinderFile { row, content: FileContent::TooLarge(meta.len()) };
+    }
     let content = match std::fs::read(&path) {
         Ok(bytes) if bytes.iter().take(BINARY_SNIFF_BYTES).any(|&b| b == 0) => FileContent::Binary,
         Ok(bytes) => match String::from_utf8(bytes) {
@@ -453,6 +471,13 @@ impl BrowserLayout {
         self.left_pane.file_search.clear();
         self.left_pane_size = LeftPaneSize::Regular;
         self.show_files(Vec::new());
+        self.show_no_file();
+        self.spawn_finder_index();
+        self.set_focus(FocusArea::Search);
+    }
+
+    /// The preview with no file in it.
+    fn show_no_file(&mut self) {
         self.right_pane.show_file(
             self.workspace.focus_db(),
             String::new(),
@@ -461,8 +486,6 @@ impl BrowserLayout {
             "## New bookmark\n\nType to find a file, then press `Enter` to move into it.\n"
                 .to_string(),
         );
-        self.spawn_finder_index();
-        self.set_focus(FocusArea::Search);
     }
 
     /// The next id for a finder listing or preview read: unique across
@@ -480,6 +503,18 @@ impl BrowserLayout {
         finder.indexing = true;
         let roots: Vec<String> =
             self.workspace.dbs().map(|(root, _)| root.to_string_lossy().to_string()).collect();
+        // A file from a repo that is no longer checked can't be bookmarked:
+        // its database isn't open. Drop it, and any read of it.
+        let gone = |root: &str| !roots.iter().any(|r| r == root);
+        if finder.file.as_ref().is_some_and(|f| gone(&f.row.repo_root))
+            || finder.pending_preview.as_ref().is_some_and(|(row, _)| gone(&row.repo_root))
+        {
+            finder.pending_preview = None;
+            finder.preview_request = 0;
+            if finder.file.take().is_some() {
+                self.show_no_file();
+            }
+        }
         let registry = self.registry_client.clone();
         let events = self.event_handler.clone();
         tracing::debug!(target: "codemark::finder", generation, ?roots, "listing tracked files");
@@ -564,8 +599,15 @@ impl BrowserLayout {
         let fire_at = self.tick_count + super::PREVIEW_DEBOUNCE_TICKS;
         let Some(finder) = self.finder.as_mut() else { return };
         finder.selected = row.as_ref().map(|r| (r.repo_root.clone(), r.path.clone()));
+        // A read in flight was for an earlier selection: drop its result.
+        // (Ids start at 1, so 0 matches none.)
+        finder.preview_request = 0;
         let Some(row) = row else {
             finder.pending_preview = None;
+            // Nothing is selected: don't leave a file on screen for `m`.
+            if finder.file.take().is_some() {
+                self.show_no_file();
+            }
             return;
         };
         // Already shown, or already queued.
@@ -605,7 +647,11 @@ impl BrowserLayout {
     pub(super) fn on_file_preview_ready(&mut self, request_id: u64, file: &FinderFile) {
         let multi_repo = self.workspace.is_multi();
         let Some(finder) = self.finder.as_mut() else { return };
-        if finder.preview_request != request_id {
+        let selected = finder
+            .selected
+            .as_ref()
+            .is_some_and(|(root, path)| *root == file.row.repo_root && *path == file.row.path);
+        if finder.preview_request != request_id || !selected {
             tracing::debug!(target: "codemark::finder", request_id, "dropping a stale file preview");
             return;
         }
@@ -852,9 +898,22 @@ impl BrowserLayout {
             self.notify(false, "Pick a file first".into());
             return;
         };
-        // The preview may still show the previous file.
-        if self.finder.as_ref().is_some_and(|f| f.pending_preview.is_some()) {
+        // The preview must show the selected file, read to the end: not the
+        // previous one while the selection's read is queued or running.
+        let settled = self.finder.as_ref().is_some_and(|f| f.pending_preview.is_none())
+            && self.selected_file_row().as_ref() == Some(&file.row);
+        if !settled {
             self.notify(false, "The file is still loading".into());
+            return;
+        }
+        // Its repo must still be checked, or `db_for` would pick another
+        // repo's database.
+        let checked = self
+            .workspace
+            .dbs()
+            .any(|(root, _)| root.to_string_lossy() == file.row.repo_root.as_str());
+        if !checked {
+            self.notify(false, "This file's repo is no longer checked".into());
             return;
         }
         if let Some(why) = blocker(&file) {
@@ -1573,5 +1632,102 @@ mod tests {
             .map(|p| p.all_items().len())
             .unwrap_or_default();
         assert_eq!(listed, 1, "the new bookmark is listed");
+    }
+
+    #[test]
+    fn oversized_files_are_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let big = vec![b'a'; MAX_PREVIEW_BYTES as usize + 1];
+        std::fs::write(dir.path().join("data.json"), &big).unwrap();
+        let file = read_file(row(&root, "data.json"));
+        assert_eq!(file.content, FileContent::TooLarge(MAX_PREVIEW_BYTES + 1));
+        assert!(blocker(&file).unwrap().contains("Too large"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_for_an_earlier_selection_is_dropped() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        key(&mut layout, KeyCode::Char('f'));
+        wait_indexed(&mut layout).await;
+        wait_previewed(&mut layout, "lib/main.dart").await;
+
+        // A read of notes.zzz starts, then the selection goes back to the
+        // file already shown before it finishes.
+        key(&mut layout, KeyCode::Down);
+        key(&mut layout, KeyCode::Down);
+        let notes = layout.selected_file_row().unwrap();
+        assert_eq!(notes.path, "notes.zzz");
+        layout.finder.as_mut().unwrap().pending_preview.as_mut().unwrap().1 = 0;
+        layout.maybe_spawn_file_preview();
+        let late_id = layout.finder.as_ref().unwrap().preview_request;
+        key(&mut layout, KeyCode::Up);
+        key(&mut layout, KeyCode::Up);
+        assert_eq!(layout.selected_file_row().unwrap().path, "lib/main.dart");
+
+        // Its result arrives late: dropped, main.dart stays.
+        let late = read_file(notes);
+        layout.on_file_preview_ready(late_id, &late);
+        let shown = layout.finder.as_ref().unwrap().file.as_ref().unwrap().row.path.clone();
+        assert_eq!(shown, "lib/main.dart");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m_refuses_a_file_still_loading() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        key(&mut layout, KeyCode::Char('f'));
+        wait_indexed(&mut layout).await;
+        key(&mut layout, KeyCode::Enter);
+        wait_previewed(&mut layout, "lib/main.dart").await;
+        for _ in 0..6 {
+            key(&mut layout, KeyCode::Char('j'));
+        }
+        // The selection moves on; the preview still shows main.dart.
+        layout.set_focus(FocusArea::Search);
+        key(&mut layout, KeyCode::Down);
+        assert_eq!(layout.selected_file_row().unwrap().path, "logo.dat");
+        layout.set_focus(FocusArea::Main);
+        key(&mut layout, KeyCode::Char('m'));
+        let toast = layout.take_pending_notification().expect("toast");
+        assert!(toast.message.contains("still loading"), "{}", toast.message);
+        let db = layout.workspace.db_for(Some(&root.to_string_lossy()));
+        assert!(db.list_bookmarks(&Default::default()).unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unchecking_a_repo_drops_its_previewed_file() {
+        let root_a = git_repo();
+        let root_b = git_repo();
+        let mut layout = layout_on(&root_a);
+        layout.workspace.set_scope(&[root_a.clone(), root_b.clone()]).unwrap();
+        layout.after_scope_change();
+        key(&mut layout, KeyCode::Char('f'));
+        wait_indexed(&mut layout).await;
+        let name_b = root_b.file_name().unwrap().to_string_lossy().to_string();
+        type_str(&mut layout, &format!("{name_b} main"));
+        key(&mut layout, KeyCode::Enter);
+        wait_previewed(&mut layout, "lib/main.dart").await;
+        assert_eq!(
+            layout.finder.as_ref().unwrap().file.as_ref().unwrap().row.repo_root,
+            root_b.to_string_lossy()
+        );
+
+        // B leaves the scope: its file goes, and `m` writes nowhere.
+        layout.workspace.set_scope(std::slice::from_ref(&root_a)).unwrap();
+        layout.after_scope_change();
+        assert!(layout.finder.as_ref().unwrap().file.is_none());
+        key(&mut layout, KeyCode::Char('j'));
+        key(&mut layout, KeyCode::Char('m'));
+        let count = |root: &Path| {
+            Database::open(&root.join(".codemark").join("codemark.db"))
+                .unwrap()
+                .list_bookmarks(&Default::default())
+                .unwrap()
+                .len()
+        };
+        assert_eq!(count(&root_a), 0, "nothing written to A");
+        assert_eq!(count(&root_b), 0);
     }
 }
