@@ -1393,7 +1393,12 @@ fn resolve_file_path(file: &std::path::Path) -> Result<(std::path::PathBuf, Stri
     }
     let cwd = std::env::current_dir()?;
     let rel = if let Some(ctx) = git_context::detect_context(&cwd) {
-        git_context::relative_to_root(&ctx.repo_root, &abs)?
+        // From the checkout the file is in: `ctx.repo_root` is the main
+        // checkout (it holds the shared database), so a file in a linked
+        // worktree measured from there gained a `.worktrees/<name>/` prefix,
+        // or wasn't "under the repo root" at all (#395).
+        let base = git_context::checkout_root_for(&ctx.repo_root, &abs);
+        git_context::relative_to_root(&base, &abs)?
     } else {
         file.to_string_lossy().to_string()
     };

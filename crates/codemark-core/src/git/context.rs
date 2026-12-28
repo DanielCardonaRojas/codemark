@@ -241,6 +241,41 @@ pub fn detect_fallback_identity() -> GitIdentity {
     GitIdentity { user_name, user_email }
 }
 
+/// The directory a bookmark's `file_path` for `file` is measured from: the
+/// checkout `file` is in.
+///
+/// [`detect_context`]'s `repo_root` is the main checkout, where the database
+/// every worktree shares lives. A file in a linked worktree of that same
+/// repository is measured from the worktree's root instead, so its path comes
+/// out repo-relative (`src/lib.rs`) like everywhere else, not prefixed with
+/// the worktree's location (`.worktrees/x/src/lib.rs`), and a worktree
+/// outside the main checkout works at all. Anything else (the main checkout,
+/// a submodule or an unrelated nested repository) keeps `repo_root`.
+pub fn checkout_root_for(repo_root: &Path, file: &Path) -> PathBuf {
+    let checkout = file
+        .parent()
+        .and_then(|dir| git2::Repository::discover(dir).ok())
+        .filter(|repo| repo.is_worktree())
+        // The same repository: its common git dir is the one `repo_root`
+        // was derived from (`detect_context` takes its parent).
+        .filter(|repo| {
+            canonicalize_best_effort(repo.commondir()).parent()
+                == Some(canonicalize_best_effort(repo_root).as_path())
+        })
+        .and_then(|repo| repo.workdir().map(Path::to_path_buf));
+    match checkout {
+        Some(root) => {
+            tracing::debug!(
+                target: "codemark::git",
+                worktree = %root.display(),
+                "file is in a linked worktree; measuring its path from there"
+            );
+            root
+        }
+        None => repo_root.to_path_buf(),
+    }
+}
+
 /// Make a path relative to the repo root, normalized (no ./, forward slashes only).
 pub fn relative_to_root(repo_root: &Path, file_path: &Path) -> Result<String> {
     let abs_file = if file_path.is_absolute() {
@@ -521,7 +556,28 @@ pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
 ///
 /// Falls back to the git repo around the database (for a database in a
 /// non-standard location, e.g. a temp dir in tests) and finally to the current
-/// directory. Always absolute.
+/// directory, mapped out of a linked worktree (see [`main_checkout_of`]).
+/// Always absolute.
+/// `dir`, or, inside a linked worktree, the same directory in the main
+/// checkout (`<main>/.worktrees/x/crates/a` → `<main>/crates/a`).
+///
+/// A linked worktree is not a root bookmark paths are measured from: handed
+/// to [`Worktrees::discover`](crate::git::checkout::Worktrees::discover), a
+/// worktree inside the main checkout reads as a nested project at
+/// `.worktrees/x/`, and every path gets that prefix (#395). Anything else
+/// (the main checkout or a subdirectory of it, a directory outside any
+/// repository) is returned as is.
+pub fn main_checkout_of(dir: &Path) -> PathBuf {
+    let mapped = (|| {
+        let repo = git2::Repository::discover(dir).ok().filter(git2::Repository::is_worktree)?;
+        let worktree = canonicalize_best_effort(repo.workdir()?);
+        let inside = canonicalize_best_effort(dir).strip_prefix(&worktree).ok()?.to_path_buf();
+        let main = detect_context(dir)?.repo_root;
+        Some(main.join(inside))
+    })();
+    mapped.unwrap_or_else(|| dir.to_path_buf())
+}
+
 pub fn repo_root_for_db(db_path: &Path) -> Result<PathBuf> {
     // Try to determine the repo root from the database path
     // The database is typically at `<repo_root>/.codemark/codemark.db`
@@ -545,8 +601,8 @@ pub fn repo_root_for_db(db_path: &Path) -> Result<PathBuf> {
         if let Some(ctx) = detect_context(db_path.parent().unwrap_or(db_path)) {
             ctx.repo_root
         } else {
-            // Last resort: use current directory
-            std::env::current_dir()?
+            // Last resort: the current directory's main checkout.
+            main_checkout_of(&std::env::current_dir()?)
         }
     };
 
@@ -603,6 +659,93 @@ mod tests {
         assert_eq!(rel, "src/main.swift");
         assert!(!rel.starts_with("./"));
         assert!(!rel.contains('\\'));
+    }
+
+    /// A repo with one commit, plus a linked worktree of it at `wt_path`.
+    fn repo_with_worktree(root: &Path, wt_path: &Path) {
+        let repo = git2::Repository::init(root).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("src/lib.rs")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = Signature::now("t", "t@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[]).unwrap();
+        if let Some(parent) = wt_path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        repo.worktree("wt", wt_path, None).unwrap();
+    }
+
+    #[test]
+    fn a_worktree_inside_the_checkout_measures_from_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let wt = root.join(".worktrees/wt");
+        repo_with_worktree(&root, &wt);
+        let ctx = detect_context(&wt).expect("context");
+        let file = wt.join("src/lib.rs");
+        let base = checkout_root_for(&ctx.repo_root, &file);
+        assert_eq!(
+            relative_to_root(&base, &file).unwrap(),
+            "src/lib.rs",
+            "no .worktrees/wt/ prefix"
+        );
+    }
+
+    #[test]
+    fn a_worktree_outside_the_checkout_measures_from_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let wt = dir.path().join("elsewhere/wt");
+        repo_with_worktree(&root, &wt);
+        let ctx = detect_context(&wt).expect("context");
+        let file = wt.join("src/lib.rs");
+        // Measured from the main checkout, it isn't under it at all.
+        assert!(relative_to_root(&ctx.repo_root, &file).is_err());
+        let base = checkout_root_for(&ctx.repo_root, &file);
+        assert_eq!(relative_to_root(&base, &file).unwrap(), "src/lib.rs");
+    }
+
+    #[test]
+    fn the_main_checkout_and_nested_repos_keep_the_repo_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        repo_with_worktree(&root, &dir.path().join("wt"));
+        let ctx = detect_context(&root).expect("context");
+        let main_file = root.join("src/lib.rs");
+        assert_eq!(
+            canonicalize_best_effort(&checkout_root_for(&ctx.repo_root, &main_file)),
+            canonicalize_best_effort(&ctx.repo_root)
+        );
+        // An unrelated repository nested inside (a vendored checkout, a
+        // submodule's own repo) is not this repository's worktree.
+        let nested = root.join("vendor/dep");
+        git2::Repository::init(&nested).unwrap();
+        fs::write(nested.join("x.rs"), "").unwrap();
+        let file = nested.join("x.rs");
+        let base = checkout_root_for(&ctx.repo_root, &file);
+        assert_eq!(relative_to_root(&base, &file).unwrap(), "vendor/dep/x.rs");
+    }
+
+    #[test]
+    fn a_worktree_falls_back_to_its_main_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let wt = root.join(".worktrees/wt");
+        repo_with_worktree(&root, &wt);
+        let same = |a: &Path, b: &Path| canonicalize_best_effort(a) == canonicalize_best_effort(b);
+        assert!(same(&main_checkout_of(&wt), &root), "a worktree maps to its main checkout");
+        fs::create_dir_all(wt.join("src")).unwrap();
+        assert!(
+            same(&main_checkout_of(&wt.join("src")), &root.join("src")),
+            "a worktree's subdirectory maps to the same one in the main checkout"
+        );
+        assert!(same(&main_checkout_of(&root), &root));
+        assert!(same(&main_checkout_of(&root.join("src")), &root.join("src")), "kept as is");
+        let plain = tempfile::tempdir().unwrap();
+        assert_eq!(main_checkout_of(plain.path()), plain.path(), "outside a repo: itself");
     }
 
     #[test]

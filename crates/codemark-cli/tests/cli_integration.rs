@@ -176,6 +176,25 @@ impl Codemark {
         }
     }
 
+    /// [`Self::run`] from `dir` instead of the repo, parsing the JSON output.
+    fn run_json_in(&self, dir: &Path, args: &[&str]) -> serde_json::Value {
+        let output = Command::new(&self.binary)
+            .envs(std::env::vars())
+            .arg("--db")
+            .arg(&self.db_path)
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("failed to run codemark");
+        assert!(
+            output.status.success(),
+            "codemark {args:?} failed in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("JSON output")
+    }
+
     /// Run codemark without specifying --db (uses auto-detection + config).
     /// This is used to test config-based multi-database behavior.
     fn run_no_db(&self, args: &[&str]) -> CmdResult {
@@ -3398,4 +3417,31 @@ fn collection_list_with_repo_flag() {
         3,
         "Should list collections from both current repo (2) and specified repo (1)"
     );
+}
+
+/// `add` from a linked worktree stores the same repo-relative path as from
+/// the main checkout, wherever the worktree lives (#395).
+#[test]
+fn add_from_a_worktree_stores_a_repo_relative_path() {
+    let cm = Codemark::with_git_repo();
+    cm.commit("lib/main.dart", "int add(int a, int b) {\n  return a + b;\n}\n", "init");
+    let repo = git2::Repository::open(&cm.work_dir).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let inside_wt = cm.work_dir.join(".worktrees/inside");
+    std::fs::create_dir_all(inside_wt.parent().unwrap()).unwrap();
+    repo.worktree("inside", &inside_wt, None).unwrap();
+    let outside_wt = outside.path().join("outside");
+    repo.worktree("outside", &outside_wt, None).unwrap();
+
+    for (label, dir) in
+        [("main", cm.work_dir.clone()), ("inside", inside_wt), ("outside", outside_wt)]
+    {
+        let json = cm.run_json_in(&dir, &["add", "--file", "lib/main.dart", "--range", "1-3"]);
+        let id = json["data"]["id"].as_str().unwrap().to_string();
+        let shown = cm.run_json_in(&dir, &["show", &id]);
+        let path = shown["data"]["file_path"].as_str().map(str::to_string).unwrap_or_else(|| {
+            shown["data"]["bookmark"]["file_path"].as_str().expect("file_path").to_string()
+        });
+        assert_eq!(path, "lib/main.dart", "from the {label} checkout");
+    }
 }
