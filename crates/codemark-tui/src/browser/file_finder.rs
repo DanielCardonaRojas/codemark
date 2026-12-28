@@ -374,38 +374,67 @@ fn file_details_markdown(file: &FinderFile) -> String {
     md
 }
 
+/// Whether `path` may be opened for the preview: it must resolve (through
+/// any symlink) to a regular file inside `repo_root`. Checked before the open
+/// because opening a FIFO blocks until a writer appears; the open re-checks
+/// the type, so a swap in between still can't be read unbounded.
+fn check_target(repo_root: &Path, path: &Path) -> Result<(), FileContent> {
+    let unreadable = |e: std::io::Error| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            FileContent::NotFound
+        } else {
+            FileContent::Unreadable(e.to_string())
+        }
+    };
+    let target = std::fs::canonicalize(path).map_err(unreadable)?;
+    let root = std::fs::canonicalize(repo_root).map_err(unreadable)?;
+    if !target.starts_with(&root) {
+        return Err(FileContent::Unreadable("it points outside the repository".to_string()));
+    }
+    match std::fs::metadata(&target) {
+        Err(e) => Err(unreadable(e)),
+        Ok(meta) if !meta.is_file() => {
+            Err(FileContent::Unreadable("not a regular file".to_string()))
+        }
+        Ok(_) => Ok(()),
+    }
+}
+
 /// Read `row` for the preview (on a background thread).
 fn read_file(row: FinderRow) -> FinderFile {
     use std::io::Read;
     let path = Path::new(&row.repo_root).join(&row.path);
-    let content = match std::fs::File::open(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileContent::NotFound,
-        Err(e) => FileContent::Unreadable(e.to_string()),
-        Ok(file) => match file.metadata() {
+    let content = match check_target(Path::new(&row.repo_root), &path) {
+        Err(content) => content,
+        Ok(()) => match std::fs::File::open(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileContent::NotFound,
             Err(e) => FileContent::Unreadable(e.to_string()),
-            // A device or FIFO (a tracked symlink to `/dev/zero`, say) may
-            // never end.
-            Ok(meta) if !meta.is_file() => {
-                FileContent::Unreadable("not a regular file".to_string())
-            }
-            Ok(meta) if meta.len() > MAX_PREVIEW_BYTES => FileContent::TooLarge(meta.len()),
-            Ok(_) => {
-                // Bounded too: the file may grow after the size check.
-                let mut bytes = Vec::new();
-                match file.take(MAX_PREVIEW_BYTES + 1).read_to_end(&mut bytes) {
-                    Err(e) => FileContent::Unreadable(e.to_string()),
-                    Ok(_) if bytes.len() as u64 > MAX_PREVIEW_BYTES => {
-                        FileContent::TooLarge(bytes.len() as u64)
-                    }
-                    Ok(_) if bytes.iter().take(BINARY_SNIFF_BYTES).any(|&b| b == 0) => {
-                        FileContent::Binary
-                    }
-                    Ok(_) => match String::from_utf8(bytes) {
-                        Ok(text) => FileContent::Text(text),
-                        Err(_) => FileContent::Binary,
-                    },
+            Ok(file) => match file.metadata() {
+                Err(e) => FileContent::Unreadable(e.to_string()),
+                // A device or FIFO (a tracked symlink to `/dev/zero`, say) may
+                // never end.
+                Ok(meta) if !meta.is_file() => {
+                    FileContent::Unreadable("not a regular file".to_string())
                 }
-            }
+                Ok(meta) if meta.len() > MAX_PREVIEW_BYTES => FileContent::TooLarge(meta.len()),
+                Ok(_) => {
+                    // Bounded too: the file may grow after the size check.
+                    let mut bytes = Vec::new();
+                    match file.take(MAX_PREVIEW_BYTES + 1).read_to_end(&mut bytes) {
+                        Err(e) => FileContent::Unreadable(e.to_string()),
+                        Ok(_) if bytes.len() as u64 > MAX_PREVIEW_BYTES => {
+                            FileContent::TooLarge(bytes.len() as u64)
+                        }
+                        Ok(_) if bytes.iter().take(BINARY_SNIFF_BYTES).any(|&b| b == 0) => {
+                            FileContent::Binary
+                        }
+                        Ok(_) => match String::from_utf8(bytes) {
+                            Ok(text) => FileContent::Text(text),
+                            Err(_) => FileContent::Binary,
+                        },
+                    }
+                }
+            },
         },
     };
     FinderFile { row, content }
@@ -658,6 +687,12 @@ impl BrowserLayout {
         let request_id = self.next_finder_id();
         let Some(finder) = self.finder.as_mut() else { return false };
         let Some((row, _)) = finder.pending_preview.take() else { return false };
+        // A row of a repo unchecked since the listing: its new listing is on
+        // the way, and it can't be bookmarked meanwhile.
+        if !self.workspace.dbs().any(|(root, _)| root.to_string_lossy() == row.repo_root) {
+            tracing::debug!(target: "codemark::finder", path = %row.path, "skipping the preview of an unchecked repo's file");
+            return false;
+        }
         finder.preview_request = request_id;
         let events = self.event_handler.clone();
         tracing::debug!(target: "codemark::finder", path = %row.path, request_id, "reading a file for the preview");
@@ -949,6 +984,20 @@ impl BrowserLayout {
         }
         if let Some(why) = blocker(&file) {
             self.notify(false, why);
+            return;
+        }
+        // The bookmark is cut from the preview: if an editor changed the file
+        // since, it would name code that is no longer there. Show the file as
+        // it is now and let the user pick again.
+        if read_file(file.row.clone()).content != file.content {
+            tracing::debug!(target: "codemark::finder", path = %file.row.path, "file changed since the preview; reloading");
+            if let Some(finder) = self.finder.as_mut() {
+                finder.pending_preview = Some((file.row.clone(), self.tick_count));
+            }
+            self.notify(
+                false,
+                "The file changed on disk: check the reloaded preview, then press `m` again".into(),
+            );
             return;
         }
         let ext = file.row.extension().to_string();
@@ -1320,14 +1369,14 @@ mod tests {
 
     /// Ticks until the queued preview fires, then the read it started.
     async fn wait_previewed(layout: &mut BrowserLayout, path: &str) {
-        let path = path.to_string();
+        wait_shown(layout, |file| file.row.path == path).await;
+    }
+
+    /// Tick and pump until the preview shows a file `done` accepts.
+    async fn wait_shown(layout: &mut BrowserLayout, done: impl Fn(&FinderFile) -> bool) {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                let shown = layout
-                    .finder
-                    .as_ref()
-                    .and_then(|f| f.file.as_ref())
-                    .is_some_and(|file| file.row.path == path);
+                let shown = layout.finder.as_ref().and_then(|f| f.file.as_ref()).is_some_and(&done);
                 if shown {
                     break;
                 }
@@ -1848,8 +1897,86 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink("/dev/zero", dir.path().join("zero.rs")).unwrap();
         let file = read_file(row(&dir.path().to_string_lossy(), "zero.rs"));
-        assert_eq!(file.content, FileContent::Unreadable("not a regular file".into()));
+        assert!(matches!(file.content, FileContent::Unreadable(_)), "{:?}", file.content);
         assert!(blocker(&file).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_refused_without_opening_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(dir.path().join("pipe.rs"))
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        // Opening a FIFO with no writer would block this test forever.
+        let file = read_file(row(&dir.path().to_string_lossy(), "pipe.rs"));
+        assert_eq!(file.content, FileContent::Unreadable("not a regular file".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_read_only_inside_the_repo() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.rs"), "fn secret() {}").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.rs"), "fn f() {}").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret.rs"), dir.path().join("out.rs"))
+            .unwrap();
+        std::os::unix::fs::symlink("real.rs", dir.path().join("in.rs")).unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+
+        let out = read_file(row(&root, "out.rs"));
+        assert_eq!(out.content, FileContent::Unreadable("it points outside the repository".into()));
+        assert_eq!(read_file(row(&root, "in.rs")).content, FileContent::Text("fn f() {}".into()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unchecked_repos_row_is_not_previewed() {
+        let root_a = git_repo();
+        let root_b = git_repo();
+        let mut layout = layout_on(&root_a);
+        key(&mut layout, KeyCode::Char('f'));
+        wait_indexed(&mut layout).await;
+        // A row of B (as a list still on screen before B's listing would
+        // arrive) is queued while B isn't checked.
+        let finder = layout.finder.as_mut().unwrap();
+        finder.preview_request = 0;
+        finder.pending_preview = Some((row(&root_b.to_string_lossy(), "lib/main.dart"), 0));
+        layout.maybe_spawn_file_preview();
+        let finder = layout.finder.as_ref().unwrap();
+        assert!(finder.pending_preview.is_none(), "the queued read is dropped");
+        assert_eq!(finder.preview_request, 0, "no read was started");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m_reloads_a_file_changed_since_the_preview() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        open_file(&mut layout, "main", "lib/main.dart").await;
+        for _ in 0..6 {
+            key(&mut layout, KeyCode::Char('j'));
+        }
+        let edited = format!("// edited\n{DART}");
+        std::fs::write(root.join("lib/main.dart"), &edited).unwrap();
+
+        key(&mut layout, KeyCode::Char('m'));
+        let db = layout.workspace.db_for(Some(&root.to_string_lossy()));
+        assert!(db.list_bookmarks(&Default::default()).unwrap().is_empty(), "nothing written");
+        assert!(layout.is_creating_bookmark(), "still in the mode");
+
+        // The preview reloads the file as it is now; `m` then bookmarks it.
+        wait_shown(&mut layout, |file| file.content == FileContent::Text(edited.clone())).await;
+        for _ in 0..7 {
+            key(&mut layout, KeyCode::Char('j'));
+        }
+        key(&mut layout, KeyCode::Char('m'));
+        assert!(!layout.is_creating_bookmark());
+        let db = layout.workspace.db_for(Some(&root.to_string_lossy()));
+        let bookmarks = db.list_bookmarks(&Default::default()).unwrap();
+        assert_eq!(bookmarks.len(), 1);
+        assert!(bookmarks[0].query.contains("Greeter"), "{}", bookmarks[0].query);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
