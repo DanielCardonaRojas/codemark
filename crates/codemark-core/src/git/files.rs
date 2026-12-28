@@ -22,21 +22,7 @@ const GITLINK_MODE: u32 = 0o160000;
 /// once. Files deleted from the working tree but still staged are included
 /// (the caller decides what to do when it can't read one).
 pub fn tracked_files(repo_root: &Path) -> Result<Vec<String>> {
-    let repo = git2::Repository::discover(repo_root)
-        .map_err(|e| Error::Git(format!("opening {}: {e}", repo_root.display())))?;
-    let workdir = repo
-        .workdir()
-        .ok_or_else(|| Error::Git(format!("{} is a bare repository", repo_root.display())))?;
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    // Index paths use `/` on every platform.
-    let prefix = canonical(repo_root)
-        .strip_prefix(canonical(workdir))
-        .map(|sub| {
-            let sub: Vec<String> =
-                sub.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-            if sub.is_empty() { String::new() } else { format!("{}/", sub.join("/")) }
-        })
-        .unwrap_or_default();
+    let (repo, prefix) = open_with_prefix(repo_root)?;
     let index = repo.index().map_err(|e| Error::Git(format!("reading the index: {e}")))?;
     let mut files: Vec<String> = index
         .iter()
@@ -53,6 +39,35 @@ pub fn tracked_files(repo_root: &Path) -> Result<Vec<String>> {
         "listed tracked files"
     );
     Ok(files)
+}
+
+/// Where the project at `repo_root` sits in its git repository's tree, as
+/// a prefix for its project-relative paths: `"pkg/"` for a project nested
+/// at `pkg/`, `""` at the repository's root. Git trees and the index name
+/// files by this full path, so a project-relative path needs it before
+/// being looked up there (say, to compare a file with HEAD).
+pub fn project_prefix(repo_root: &Path) -> Result<String> {
+    open_with_prefix(repo_root).map(|(_, prefix)| prefix)
+}
+
+/// The repository enclosing `repo_root`, and [`project_prefix`].
+fn open_with_prefix(repo_root: &Path) -> Result<(git2::Repository, String)> {
+    let repo = git2::Repository::discover(repo_root)
+        .map_err(|e| Error::Git(format!("opening {}: {e}", repo_root.display())))?;
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| Error::Git(format!("{} is a bare repository", repo_root.display())))?;
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    // Git paths use `/` on every platform.
+    let prefix = canonical(repo_root)
+        .strip_prefix(canonical(workdir))
+        .map(|sub| {
+            let sub: Vec<String> =
+                sub.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+            if sub.is_empty() { String::new() } else { format!("{}/", sub.join("/")) }
+        })
+        .unwrap_or_default();
+    Ok((repo, prefix))
 }
 
 #[cfg(test)]
@@ -145,6 +160,8 @@ mod tests {
 
         let files = tracked_files(&dir.path().join("pkg")).unwrap();
         assert_eq!(files, vec!["Cargo.toml", "src/lib.rs"]);
+        assert_eq!(project_prefix(&dir.path().join("pkg")).unwrap(), "pkg/");
+        assert_eq!(project_prefix(dir.path()).unwrap(), "");
     }
 
     #[test]

@@ -967,9 +967,14 @@ impl BrowserLayout {
         let db = self.workspace.db_for(Some(&repo_root));
         let commit_hash =
             codemark_core::git::context::detect_context(&root).and_then(|ctx| ctx.head_commit);
-        // Judge the code the user saw, not the file now on disk.
+        // Judge the code the user saw, not the file now on disk. The path is
+        // project-relative; git's tree names it from the repository root,
+        // which is above the project when it is nested (`pkg/.codemark/`).
+        let git_path = codemark_core::git::files::project_prefix(&root)
+            .map(|prefix| format!("{prefix}{}", file.row.path))
+            .unwrap_or_else(|_| file.row.path.clone());
         let is_dirty = commit_hash.as_deref().is_none_or(|commit| {
-            codemark_core::git::context::read_file_at_commit(&root, commit, &file.row.path)
+            codemark_core::git::context::read_file_at_commit(&root, commit, &git_path)
                 .map_or(true, |committed| committed != code)
         });
         let repo_id = db.get_repo_by_root(&repo_root).ok().flatten().map(|r| r.id).or_else(|| {
@@ -1761,5 +1766,38 @@ mod tests {
         key(&mut layout, KeyCode::Esc);
         assert_eq!(layout.right_pane.details.tabs.selected_index(), 1, "Comments again");
         assert_eq!(layout.right_pane.steps.tabs.selected_index(), 1, "Info again");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_nested_project_bookmarks_clean_committed_code() {
+        // `pkg/.codemark/` inside a repo whose `.git` is above it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let top = dir.path().to_path_buf();
+        std::mem::forget(dir);
+        let root = top.join("pkg");
+        Database::create(&root.join(".codemark").join("codemark.db")).expect("init db");
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::write(root.join("lib/main.dart"), DART).unwrap();
+        let repo = git2::Repository::init(&top).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("pkg/lib/main.dart")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("t", "t@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[]).unwrap();
+
+        let mut layout = layout_on(&root);
+        open_file(&mut layout, "main", "lib/main.dart").await;
+        for _ in 0..6 {
+            key(&mut layout, KeyCode::Char('j'));
+        }
+        key(&mut layout, KeyCode::Char('m'));
+
+        let db = Database::open(&root.join(".codemark").join("codemark.db")).unwrap();
+        let bookmarks = db.list_bookmarks(&Default::default()).unwrap();
+        assert_eq!(bookmarks.len(), 1);
+        assert_eq!(bookmarks[0].file_path, "lib/main.dart", "project-relative");
+        let resolutions = db.list_resolutions(&bookmarks[0].id, 1).unwrap();
+        assert!(!resolutions[0].is_dirty, "committed code is clean");
     }
 }
