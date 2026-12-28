@@ -93,7 +93,7 @@ pub struct ReloadOutcome {
 
 /// What the right pane showed, by the `active_*` fields a refresh reloads
 /// it from (see [`RightPane::active_snapshot`]).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone)]
 pub struct ActiveSnapshot {
     bookmark_id: Option<String>,
     tour_name: Option<String>,
@@ -106,6 +106,12 @@ pub struct ActiveSnapshot {
     /// Selected Steps/Info/Query and Details/Comments tabs.
     steps_tab: usize,
     details_tab: usize,
+    /// The code preview as it was (cursor, scroll, selection), with the
+    /// fingerprints of what it showed: a refresh reloading the same code
+    /// then keeps it instead of jumping back to the range.
+    preview: Option<crate::component::CodePreview>,
+    shown_preview: Option<u64>,
+    shown_preview_base: Option<u64>,
 }
 
 pub struct RightPane {
@@ -1611,6 +1617,9 @@ impl RightPane {
             pager_current: self.pager_current,
             steps_tab: self.steps.tabs.selected_index(),
             details_tab: self.details.tabs.selected_index(),
+            preview: self.steps.get_step_preview().cloned(),
+            shown_preview: self.shown_preview,
+            shown_preview_base: self.shown_preview_base,
         }
     }
 
@@ -1627,6 +1636,13 @@ impl RightPane {
         self.pager_current = snapshot.pager_current;
         self.steps.tabs.set_selected(snapshot.steps_tab);
         self.details.tabs.set_selected(snapshot.details_tab);
+        if let Some(saved) = snapshot.preview
+            && let Some(preview) = self.steps.get_step_preview_mut()
+        {
+            *preview = saved;
+            self.shown_preview = snapshot.shown_preview;
+            self.shown_preview_base = snapshot.shown_preview_base;
+        }
     }
 
     /// Show a plain file, belonging to no bookmark: bookmark creation mode's

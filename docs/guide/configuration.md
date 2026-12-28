@@ -179,7 +179,8 @@ finder_exclude = ["*.snap", "fixtures/**"]
 They add to a built-in list that already leaves out images, fonts, audio and
 video, archives, office documents, compiled code, databases, lockfiles and
 `.codemark/`. Patterns are gitignore-style: one without a `/` matches at any
-depth, one with a `/` matches from the repo root. Matching ignores case. The
+depth, one with a `/` matches from the repo root, and a trailing `/` (`build/`)
+excludes everything in that directory. Matching ignores case. The
 global config and each repo's `.codemark/config.toml` both add patterns; the
 repo's apply to that repo's files only.
 

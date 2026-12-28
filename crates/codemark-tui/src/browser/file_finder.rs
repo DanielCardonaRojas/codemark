@@ -139,8 +139,15 @@ fn exclusions(extra: &[String]) -> globset::GlobSet {
         if trimmed.is_empty() {
             continue;
         }
-        // gitignore-style: no `/` means "at any depth".
-        let anchored = if pattern.trim().contains('/') {
+        // gitignore-style: a trailing `/` names a directory (everything in
+        // it), no `/` means "at any depth", any other `/` anchors to the root.
+        let anchored = if let Some(dir) = trimmed.strip_suffix('/') {
+            if dir.contains('/') || pattern.trim().starts_with('/') {
+                format!("{dir}/**")
+            } else {
+                format!("**/{dir}/**")
+            }
+        } else if pattern.trim().contains('/') {
             trimmed.to_string()
         } else {
             format!("**/{trimmed}")
@@ -369,20 +376,37 @@ fn file_details_markdown(file: &FinderFile) -> String {
 
 /// Read `row` for the preview (on a background thread).
 fn read_file(row: FinderRow) -> FinderFile {
+    use std::io::Read;
     let path = Path::new(&row.repo_root).join(&row.path);
-    if let Ok(meta) = std::fs::metadata(&path)
-        && meta.len() > MAX_PREVIEW_BYTES
-    {
-        return FinderFile { row, content: FileContent::TooLarge(meta.len()) };
-    }
-    let content = match std::fs::read(&path) {
-        Ok(bytes) if bytes.iter().take(BINARY_SNIFF_BYTES).any(|&b| b == 0) => FileContent::Binary,
-        Ok(bytes) => match String::from_utf8(bytes) {
-            Ok(text) => FileContent::Text(text),
-            Err(_) => FileContent::Binary,
-        },
+    let content = match std::fs::File::open(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileContent::NotFound,
         Err(e) => FileContent::Unreadable(e.to_string()),
+        Ok(file) => match file.metadata() {
+            Err(e) => FileContent::Unreadable(e.to_string()),
+            // A device or FIFO (a tracked symlink to `/dev/zero`, say) may
+            // never end.
+            Ok(meta) if !meta.is_file() => {
+                FileContent::Unreadable("not a regular file".to_string())
+            }
+            Ok(meta) if meta.len() > MAX_PREVIEW_BYTES => FileContent::TooLarge(meta.len()),
+            Ok(_) => {
+                // Bounded too: the file may grow after the size check.
+                let mut bytes = Vec::new();
+                match file.take(MAX_PREVIEW_BYTES + 1).read_to_end(&mut bytes) {
+                    Err(e) => FileContent::Unreadable(e.to_string()),
+                    Ok(_) if bytes.len() as u64 > MAX_PREVIEW_BYTES => {
+                        FileContent::TooLarge(bytes.len() as u64)
+                    }
+                    Ok(_) if bytes.iter().take(BINARY_SNIFF_BYTES).any(|&b| b == 0) => {
+                        FileContent::Binary
+                    }
+                    Ok(_) => match String::from_utf8(bytes) {
+                        Ok(text) => FileContent::Text(text),
+                        Err(_) => FileContent::Binary,
+                    },
+                }
+            }
+        },
     };
     FinderFile { row, content }
 }
@@ -506,14 +530,15 @@ impl BrowserLayout {
         // A file from a repo that is no longer checked can't be bookmarked:
         // its database isn't open. Drop it, and any read of it.
         let gone = |root: &str| !roots.iter().any(|r| r == root);
-        if finder.file.as_ref().is_some_and(|f| gone(&f.row.repo_root))
-            || finder.pending_preview.as_ref().is_some_and(|(row, _)| gone(&row.repo_root))
-        {
+        // A read already running may be of one: drop whatever is in flight.
+        // The listing re-selects and re-reads what is still checked.
+        finder.preview_request = 0;
+        if finder.pending_preview.as_ref().is_some_and(|(row, _)| gone(&row.repo_root)) {
             finder.pending_preview = None;
-            finder.preview_request = 0;
-            if finder.file.take().is_some() {
-                self.show_no_file();
-            }
+        }
+        if finder.file.as_ref().is_some_and(|f| gone(&f.row.repo_root)) {
+            finder.file = None;
+            self.show_no_file();
         }
         let registry = self.registry_client.clone();
         let events = self.event_handler.clone();
@@ -670,10 +695,14 @@ impl BrowserLayout {
     /// has none.
     pub(super) fn finder_missing_grammar(&self) -> Option<Option<String>> {
         let finder = self.finder.as_ref()?;
-        if finder.pending_preview.is_some() {
+        // Only for the file the list selects, once it is the one shown: while
+        // a newly selected file loads, the preview still shows the old one.
+        let selected = self.selected_file_row();
+        let shown = finder.file.as_ref().filter(|file| selected.as_ref() == Some(&file.row));
+        if finder.pending_preview.is_some() || shown.is_none() {
             return Some(None);
         }
-        Some(finder.file.as_ref().and_then(|file| match &file.row.grammar {
+        Some(shown.and_then(|file| match &file.row.grammar {
             GrammarStatus::Missing { language } => language.clone(),
             GrammarStatus::Installed => None,
         }))
@@ -1799,5 +1828,79 @@ mod tests {
         assert_eq!(bookmarks[0].file_path, "lib/main.dart", "project-relative");
         let resolutions = db.list_resolutions(&bookmarks[0].id, 1).unwrap();
         assert!(!resolutions[0].is_dirty, "committed code is clean");
+    }
+
+    #[test]
+    fn a_trailing_slash_excludes_a_directory() {
+        let set = exclusions(&["build/".into(), "/out/".into(), "docs/gen/".into()]);
+        assert!(set.is_match("build/out.rs"), "no other `/`: at any depth");
+        assert!(set.is_match("crates/x/build/out.rs"));
+        assert!(!set.is_match("builder.rs"));
+        assert!(set.is_match("out/a.rs"), "a leading `/` anchors to the root");
+        assert!(!set.is_match("src/out/a.rs"));
+        assert!(set.is_match("docs/gen/a.md"), "an inner `/` anchors to the root");
+        assert!(!set.is_match("x/docs/gen/a.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_device_is_never_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/dev/zero", dir.path().join("zero.rs")).unwrap();
+        let file = read_file(row(&dir.path().to_string_lossy(), "zero.rs"));
+        assert_eq!(file.content, FileContent::Unreadable("not a regular file".into()));
+        assert!(blocker(&file).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn i_offers_nothing_while_a_new_file_loads() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        key(&mut layout, KeyCode::Char('f'));
+        wait_indexed(&mut layout).await;
+        type_str(&mut layout, "zzz");
+        wait_previewed(&mut layout, "notes.zzz").await;
+        // notes.zzz has no grammar, but nothing names it: no `I` target.
+        assert_eq!(layout.finder_missing_grammar(), Some(None));
+        // A shown file with a named missing grammar answers it...
+        let finder = layout.finder.as_mut().unwrap();
+        let file = finder.file.as_mut().unwrap();
+        file.row.grammar = GrammarStatus::Missing { language: Some("zzlang".into()) };
+        finder.rows.iter_mut().find(|r| r.path == "notes.zzz").unwrap().grammar =
+            file.row.grammar.clone();
+        assert_eq!(layout.finder_missing_grammar(), Some(Some("zzlang".into())));
+        // ...until the selection moves to another file still loading.
+        // (Clearing the query selects the first file, lib/main.dart.)
+        for _ in 0..3 {
+            key(&mut layout, KeyCode::Backspace);
+        }
+        assert_ne!(layout.selected_file_row().unwrap().path, "notes.zzz");
+        layout.finder.as_mut().unwrap().pending_preview = None;
+        assert_eq!(layout.finder_missing_grammar(), Some(None));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn leaving_keeps_the_browse_preview_cursor() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        // A bookmark shown in browse mode, its cursor moved off the range.
+        open_file(&mut layout, "main", "lib/main.dart").await;
+        for _ in 0..6 {
+            key(&mut layout, KeyCode::Char('j'));
+        }
+        key(&mut layout, KeyCode::Char('m'));
+        assert!(!layout.is_creating_bookmark());
+        let cursor = |layout: &BrowserLayout| {
+            layout.right_pane.steps.get_step_preview().and_then(|p| p.cursor_position())
+        };
+        key(&mut layout, KeyCode::Char('j'));
+        key(&mut layout, KeyCode::Char('j'));
+        let before = cursor(&layout);
+
+        key(&mut layout, KeyCode::Char('f'));
+        wait_indexed(&mut layout).await;
+        key(&mut layout, KeyCode::Esc);
+        assert!(!layout.is_creating_bookmark());
+        assert_eq!(cursor(&layout), before, "the cursor is where it was");
     }
 }
