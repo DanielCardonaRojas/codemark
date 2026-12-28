@@ -1333,9 +1333,9 @@ impl BrowserLayout {
                 let checkout = worktrees.checkout_for_collection(c);
                 let provider = checkout.provider();
                 let mut worst: Option<LiveUIStatus> = None;
-                // Any step whose file is only on a branch no worktree has
-                // checked out marks the whole collection: that's the reason
-                // it can't be fully shown, and the first thing to fix.
+                // Whether any step's file is missing from this checkout while
+                // the collection's branch has no worktree. See
+                // [`collection_health`] for how it combines with `worst`.
                 let mut not_checked_out = false;
                 for bm in &bookmarks {
                     if bm.health == codemark_core::engine::bookmark::BookmarkHealth::Archived {
@@ -1387,11 +1387,16 @@ impl BrowserLayout {
                 // (worst = None): the handler clears the cache for those so a
                 // previously cached status doesn't linger after the collection's
                 // bookmarks are removed or archived.
-                let health = if not_checked_out {
-                    Some(HealthStatus::NotCheckedOut)
-                } else {
-                    worst.map(HealthStatus::from)
-                };
+                let health = collection_health(worst, not_checked_out);
+                if not_checked_out {
+                    tracing::debug!(
+                        target: "codemark::git",
+                        collection = %c.name,
+                        branch = ?checkout.branch(),
+                        ?health,
+                        "collection has steps missing from this checkout"
+                    );
+                }
                 batch.push((c.id.clone(), health));
                 if batch.len() >= 5 {
                     let _ = event_handler.send(Event::CollectionHealthBatch {
@@ -2453,5 +2458,59 @@ impl BrowserLayout {
             }
             _ => false,
         }
+    }
+}
+
+/// A collection's health from its live-resolved steps.
+///
+/// `worst` is the worst status among the steps that resolved, and
+/// `not_checked_out` says whether any step's file was missing while the
+/// collection's branch has no worktree.
+///
+/// The collection is only "Not checked out" when *no* step resolved: then the
+/// branch really isn't here. When some steps resolve, the collection's code is
+/// in this checkout (often the branch was merged) and the missing files were
+/// deleted or moved since, so those steps count as `Broken` (what a persisted
+/// `stale` collection shows) instead of striking out the whole collection.
+fn collection_health(worst: Option<LiveUIStatus>, not_checked_out: bool) -> Option<HealthStatus> {
+    match (worst, not_checked_out) {
+        (None, true) => Some(HealthStatus::NotCheckedOut),
+        (Some(w), true) => Some(HealthStatus::from(w.worst(LiveUIStatus::Broken))),
+        (w, false) => w.map(HealthStatus::from),
+    }
+}
+
+#[cfg(test)]
+mod collection_health_tests {
+    use super::*;
+
+    #[test]
+    fn every_step_missing_is_not_checked_out() {
+        assert_eq!(collection_health(None, true), Some(HealthStatus::NotCheckedOut));
+    }
+
+    #[test]
+    fn some_steps_resolving_marks_the_missing_ones_broken_not_the_collection_not_checked_out() {
+        assert_eq!(
+            collection_health(Some(LiveUIStatus::Healthy), true),
+            Some(HealthStatus::Broken)
+        );
+        assert_eq!(
+            collection_health(Some(LiveUIStatus::Drifted), true),
+            Some(HealthStatus::Broken)
+        );
+    }
+
+    #[test]
+    fn nothing_missing_is_the_worst_resolved_status() {
+        assert_eq!(
+            collection_health(Some(LiveUIStatus::Healthy), false),
+            Some(HealthStatus::Healthy)
+        );
+        assert_eq!(
+            collection_health(Some(LiveUIStatus::Drifted), false),
+            Some(HealthStatus::Drifted)
+        );
+        assert_eq!(collection_health(None, false), None);
     }
 }

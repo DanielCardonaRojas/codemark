@@ -125,8 +125,9 @@ pub enum Event {
     /// collection dots and the overview label reflect the worst bookmark status
     /// rather than the stale persisted snapshot. Each entry is (collection_id,
     /// worst live status across the collection's non-archived bookmarks, or
-    /// `NotCheckedOut` when any step's file is only on a branch no worktree has
-    /// checked out).
+    /// `NotCheckedOut` when no step resolves because the files are only on a
+    /// branch no worktree has checked out; when some steps do resolve, the
+    /// missing ones count as `Broken`).
     /// `None` means the collection has no live bookmarks (empty or all-archived):
     /// the handler clears any cached value and shows Unknown so a previously
     /// cached status doesn't linger. `generation` is the health epoch; a batch
