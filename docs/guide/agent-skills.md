@@ -63,19 +63,19 @@ the skill tells the agent not to warn about the difference. Reinstall without
 `--version` to go back to the built-in skill.
 
 The pin is a `PINNED` marker file that this version of the CLI writes next to
-`SKILL.md`. A `--version` install made by an older CLI has no marker, so
-`--update` treats it as stale and replaces it with the built-in skill. To keep
-such an install, re-pin it with the current CLI before running `--update`,
-using the same target as the original install (`--dir`, or `--agent`/`--scope`
-— run from the project for a project install):
+`SKILL.md`, and it is only written when `<tag>` differs from the binary's
+version (a `--version` equal to the binary's installs the built-in skill).
+
+A `--version` install made by an older CLI has no marker, so `--update` treats
+it as stale and replaces it. To keep such an install, re-pin it **after
+upgrading codemark to a different version and before running `--update`**,
+with the same target as the original install: `--dir`, or `--agent`/`--scope`
+run from the directory you originally installed from (for a project install,
+the same directory, not a subdirectory, or a second install is created):
 
 ```bash
 codemark install-skill --agent claude --scope user --version <tag> --force
 ```
-
-Pinning only applies when `<tag>` differs from the binary's version: a
-`--version` equal to the binary's installs the built-in skill, which already
-matches and needs no pin.
 
 ### Sandboxed and custom locations
 
@@ -102,6 +102,11 @@ config directory is often mounted somewhere other than `~/.claude`.
 
 `--dir` replaces `--agent`/`--scope`, and installs only the skill folder (no
 Gemini command shim).
+
+If a skill folder is a symlink (e.g. one agent's skill linked to another's to
+share it), installs and `--update` write to the link's destination and keep
+the link — even when the destination is outside the scope being updated, such
+as a project install linked to a user-scope one.
 
 ### Read-only skill directories and Nix
 

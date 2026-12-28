@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 use crate::cli::output::OutputMode;
 use crate::cli::{Cli, InstallSkillArgs, SkillAgent, SkillScope};
 use codemark_core::error::{Error, Result};
-use codemark_core::process::process_alive;
 use codemark_core::sync::build_sync_http_client;
 
 const SKILL_NAME: &str = "codemark";
@@ -347,49 +346,8 @@ fn install_staged(target: &Path, stage: impl FnOnce(&Path) -> Result<PathBuf>) -
     }
     let _ = std::fs::remove_dir_all(&backup_dir);
     let _ = std::fs::remove_dir_all(&staging_root);
-    if !had_existing {
-        // The target was missing: an earlier run may have died mid-swap and
-        // left its moved-aside install behind. The fresh install replaces it.
-        for leftover in leftover_backups(&target_dir) {
-            tracing::info!(target: "codemark::skill", path = %leftover.display(), "removing backup left by an interrupted install");
-            let _ = std::fs::remove_dir_all(&leftover);
-        }
-    }
-
     tracing::debug!(target: "codemark::skill", target = %target_dir.display(), "skill installed");
     Ok(target_dir)
-}
-
-/// Backups (`.codemark.bak-<pid>`) next to `skill_dir` that still hold a
-/// skill and whose process is gone: what an install killed between its two
-/// renames leaves behind. A backup owned by a running install (another
-/// process mid-swap) is never treated as leftover, so recovery can't delete
-/// a backup that its owner may still need to restore.
-fn leftover_backups(skill_dir: &Path) -> Vec<PathBuf> {
-    let Some(root) = skill_dir.parent() else { return Vec::new() };
-    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
-    let prefix = format!(".{SKILL_NAME}.bak-");
-    entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name();
-            let pid = name.to_str()?.strip_prefix(&prefix)?.parse::<u32>().ok()?;
-            let orphaned = pid != std::process::id() && !process_alive(pid);
-            (orphaned && e.path().join("SKILL.md").is_file()).then(|| e.path())
-        })
-        .collect()
-}
-
-/// Version and status of the skill folder `skill_dir`, or `None` when there
-/// is no install. A missing folder with a leftover backup next to it is an
-/// interrupted install: still reported, so `--update` can repair it.
-fn probe_install(skill_dir: &Path, binary: &str) -> Option<(Option<String>, SkillStatus)> {
-    if skill_dir.join("SKILL.md").is_file() {
-        return Some(classify_install(skill_dir, binary));
-    }
-    let backup = leftover_backups(skill_dir).into_iter().next()?;
-    tracing::debug!(target: "codemark::skill", backup = %backup.display(), "found interrupted install");
-    Some((installed_skill_version(&backup), SkillStatus::Interrupted))
 }
 
 /// Mark a staged skill as deliberately pinned to `version`: a `PINNED`
@@ -517,9 +475,6 @@ enum SkillStatus {
     Pinned,
     /// Skill predates version pinning, so its version is unknown.
     Unversioned,
-    /// An install was killed mid-swap: the skill folder is missing and the
-    /// previous install sits in a leftover backup.
-    Interrupted,
     /// Either side is a development build; comparison skipped.
     Dev,
 }
@@ -531,13 +486,12 @@ impl SkillStatus {
             SkillStatus::Mismatch => "mismatch",
             SkillStatus::Pinned => "pinned",
             SkillStatus::Unversioned => "unversioned",
-            SkillStatus::Interrupted => "interrupted",
             SkillStatus::Dev => "dev",
         }
     }
 
     fn needs_reinstall(&self) -> bool {
-        matches!(self, SkillStatus::Mismatch | SkillStatus::Unversioned | SkillStatus::Interrupted)
+        matches!(self, SkillStatus::Mismatch | SkillStatus::Unversioned)
     }
 }
 
@@ -700,9 +654,9 @@ fn scan_installs(
             };
             for root in roots {
                 let path = root.join(SKILL_NAME);
-                let Some((version, status)) = probe_install(&path, binary) else {
+                if !path.join("SKILL.md").is_file() {
                     continue;
-                };
+                }
                 // User and project roots coincide when run from $HOME; compare
                 // canonical paths so symlinked prefixes (macOS /var ->
                 // /private/var) don't report the same install twice.
@@ -711,6 +665,7 @@ fn scan_installs(
                     continue;
                 }
                 seen.push(key);
+                let (version, status) = classify_install(&path, binary);
                 tracing::debug!(
                     target: "codemark::skill",
                     agent = ?a,
@@ -760,10 +715,11 @@ fn user_scan_needs_home(
 /// Check the skill installed in an explicit skills directory (`--dir`).
 fn scan_dir(skills_root: &Path, binary: &str) -> Vec<SkillInstall> {
     let path = skills_root.join(SKILL_NAME);
-    let Some((version, status)) = probe_install(&path, binary) else {
+    if !path.join("SKILL.md").is_file() {
         tracing::debug!(target: "codemark::skill", path = %path.display(), "no skill in --dir");
         return Vec::new();
-    };
+    }
+    let (version, status) = classify_install(&path, binary);
     tracing::debug!(
         target: "codemark::skill",
         path = %path.display(),
@@ -859,24 +815,52 @@ fn report_check(mode: &OutputMode, installs: &[SkillInstall], dir: Option<&Path>
 
 /// Handle `codemark install-skill --update`: rewrite every stale install from
 /// the embedded skill. Current, pinned, and development installs are left
-/// alone.
+/// alone. A Gemini install whose command file is missing gets it rewritten,
+/// as a fresh `--agent gemini` install would.
+///
+/// A symlinked skill folder is updated at its destination, even when that
+/// lies outside the scanned scope (e.g. a project install linking to a user
+/// one): sharing one skill across agents by linking is intended.
 fn handle_update(mode: &OutputMode, installs: Vec<SkillInstall>, dir: Option<&Path>) -> Result<()> {
     let mut updated = Vec::new();
     let mut failures = Vec::new();
     for install in &installs {
-        if !install.status.needs_reinstall() {
-            continue;
+        if install.status.needs_reinstall() {
+            // Re-check right before replacing: an explicit `--version` install
+            // may have pinned (or refreshed) this folder since the scan.
+            let (_, now) = classify_install(&install.path, BINARY_VERSION);
+            if !now.needs_reinstall() {
+                tracing::info!(
+                    target: "codemark::skill",
+                    path = %install.path.display(),
+                    status = now.as_str(),
+                    "skill changed since the scan; not updating"
+                );
+                continue;
+            }
+            tracing::info!(
+                target: "codemark::skill",
+                path = %install.path.display(),
+                from = ?install.version,
+                to = BINARY_VERSION,
+                "updating installed skill"
+            );
+            match install_staged(&install.path, stage_embedded) {
+                Ok(_) => updated.push(install.path.clone()),
+                Err(e) => {
+                    failures.push(format!("{}: {e}", install.path.display()));
+                    continue;
+                }
+            }
         }
-        tracing::info!(
-            target: "codemark::skill",
-            path = %install.path.display(),
-            from = ?install.version,
-            to = BINARY_VERSION,
-            "updating installed skill"
-        );
-        match install_staged(&install.path, stage_embedded) {
-            Ok(_) => updated.push(install.path.clone()),
-            Err(e) => failures.push(format!("{}: {e}", install.path.display())),
+        if let InstallTarget::Agent { agent: SkillAgent::Gemini, scope } = install.target
+            && let Some(skills_root) = install.path.parent()
+            && !gemini_command_path(skills_root).is_some_and(|p| p.is_file())
+        {
+            tracing::info!(target: "codemark::skill", root = %skills_root.display(), "restoring missing Gemini command");
+            if let Err(e) = write_gemini_shim(skills_root, scope) {
+                failures.push(format!("{}: {e}", install.path.display()));
+            }
         }
     }
     if !failures.is_empty() {
@@ -917,7 +901,7 @@ fn handle_update(mode: &OutputMode, installs: Vec<SkillInstall>, dir: Option<&Pa
                 "installs": items,
             }))?;
         }
-        _ => print!("{}", render_update_report(&installs, BINARY_VERSION, dir)),
+        _ => print!("{}", render_update_report(&installs, &updated, BINARY_VERSION, dir)),
     }
     Ok(())
 }
@@ -933,9 +917,15 @@ fn no_install_message(dir: Option<&Path>) -> String {
     }
 }
 
-/// Human-readable `--update` report (after a successful run, every stale
-/// install was rewritten to `binary`).
-fn render_update_report(installs: &[SkillInstall], binary: &str, dir: Option<&Path>) -> String {
+/// Human-readable `--update` report. `updated` holds the installs that were
+/// rewritten to `binary`; a stale install missing from it changed between the
+/// scan and the update.
+fn render_update_report(
+    installs: &[SkillInstall],
+    updated: &[PathBuf],
+    binary: &str,
+    dir: Option<&Path>,
+) -> String {
     use std::fmt::Write as _;
     if installs.is_empty() {
         return no_install_message(dir);
@@ -945,11 +935,11 @@ fn render_update_report(installs: &[SkillInstall], binary: &str, dir: Option<&Pa
         let label = i.target.label();
         let shown = i.version.as_deref().unwrap_or("unknown");
         let line = match i.status {
-            SkillStatus::Mismatch | SkillStatus::Unversioned => {
+            SkillStatus::Mismatch | SkillStatus::Unversioned if updated.contains(&i.path) => {
                 format!("updated   {label}: skill {shown} -> {binary}")
             }
-            SkillStatus::Interrupted => {
-                format!("repaired  {label}: interrupted install (skill {shown}) -> {binary}")
+            SkillStatus::Mismatch | SkillStatus::Unversioned => {
+                format!("skipped   {label}: changed since the scan (pinned or refreshed meanwhile)")
             }
             SkillStatus::Current => format!("ok        {label}: skill {shown} already current"),
             SkillStatus::Pinned => {
@@ -990,14 +980,10 @@ fn render_check_report(installs: &[SkillInstall], binary: &str, dir: Option<&Pat
                     "pinned    {label}: skill {shown} was installed with --version on purpose (codemark {binary}); --update leaves it alone"
                 );
             }
-            SkillStatus::Mismatch | SkillStatus::Unversioned | SkillStatus::Interrupted => {
+            SkillStatus::Mismatch | SkillStatus::Unversioned => {
                 let summary = if i.status == SkillStatus::Unversioned {
                     format!(
                         "unversioned {label}: your codemark skill's version is unknown (it predates version pinning) and may not match the codemark binary ({binary})"
-                    )
-                } else if i.status == SkillStatus::Interrupted {
-                    format!(
-                        "interrupted {label}: a previous install of the codemark skill was interrupted and the skill folder is missing"
                     )
                 } else {
                     format!(
@@ -1119,6 +1105,12 @@ fn extract_skill_archive(bytes: &[u8], dest: &Path) -> Result<()> {
 /// commands file so the `.gemini/` directory stays portable when committed and
 /// shared with teammates; for user scope an absolute path under the home
 /// directory is fine and unambiguous.
+/// The Gemini command file for a skills root (`<base>/.gemini/skills`):
+/// `<base>/.gemini/commands/codemark.toml`.
+fn gemini_command_path(skills_root: &Path) -> Option<PathBuf> {
+    Some(skills_root.parent()?.join("commands").join(format!("{SKILL_NAME}.toml")))
+}
+
 fn write_gemini_shim(skills_root: &Path, scope: SkillScope) -> Result<()> {
     // skills_root is `<base>/.gemini/skills`; commands live in `<base>/.gemini/commands`.
     let Some(gemini_root) = skills_root.parent() else {
@@ -1630,39 +1622,40 @@ mod tests {
         assert_eq!(read_version_file(&claude.join(SKILL_NAME)).as_deref(), Some(BINARY_VERSION));
     }
 
-    // Off unix, process_alive conservatively says every pid is alive, so no
-    // backup is ever treated as leftover.
-    #[cfg(unix)]
     #[test]
-    fn test_interrupted_install_is_reported_and_repaired() {
-        // An install killed between its renames: codemark/ gone, backup left.
+    fn test_update_rewrites_stale_skill_and_missing_gemini_command() {
         let tmp = tempfile::tempdir().unwrap();
-        install_skill_at(tmp.path(), Some(BINARY_VERSION));
+        let skills = tmp.path().join(".gemini/skills");
+        install_skill_at(&skills, Some("0.0.1"));
+        let installs = scan_installs(
+            Some(SkillAgent::Gemini),
+            Some(SkillScope::User),
+            BINARY_VERSION,
+            Some(tmp.path()),
+            None,
+            None,
+        );
+        assert_eq!(installs[0].status, SkillStatus::Mismatch);
+
+        handle_update(&OutputMode::Line, installs, None).unwrap();
+        let skill = skills.join(SKILL_NAME);
+        assert_eq!(classify_install(&skill, BINARY_VERSION).1, SkillStatus::Current);
+        assert!(gemini_command_path(&skills).unwrap().is_file());
+    }
+
+    #[test]
+    fn test_update_skips_install_pinned_after_the_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        install_skill_at(tmp.path(), Some("0.0.1"));
+        let installs = scan_dir(tmp.path(), BINARY_VERSION);
+        assert_eq!(installs[0].status, SkillStatus::Mismatch);
+
+        // An explicit `--version 0.0.1` lands between the scan and the swap.
         let skill = tmp.path().join(SKILL_NAME);
-        // i32::MAX is above any OS's pid limit, so that process is dead.
-        let backup = tmp.path().join(format!(".{SKILL_NAME}.bak-{}", i32::MAX));
-        std::fs::rename(&skill, &backup).unwrap();
-
-        // A backup owned by a live process (here: this one) is not leftover.
-        let live = tmp.path().join(format!(".{SKILL_NAME}.bak-{}", std::process::id()));
-        std::fs::rename(&backup, &live).unwrap();
-        assert!(scan_dir(tmp.path(), BINARY_VERSION).is_empty());
-        std::fs::rename(&live, &backup).unwrap();
-
-        // Reported as stale even though the backup's version is current.
-        let found = scan_dir(tmp.path(), BINARY_VERSION);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].status, SkillStatus::Interrupted);
-        assert!(found[0].status.needs_reinstall());
-        assert_eq!(found[0].path, skill);
-        let out = render_check_report(&found, BINARY_VERSION, None);
-        assert!(out.starts_with("interrupted dir:"), "{out}");
-
-        // Reinstalling restores the folder and clears the leftover backup.
-        install_staged(&found[0].path, stage_embedded).unwrap();
-        assert!(skill.join("SKILL.md").is_file());
-        assert!(!backup.exists());
-        assert_eq!(scan_dir(tmp.path(), BINARY_VERSION)[0].status, SkillStatus::Current);
+        pin_skill(&skill, "0.0.1").unwrap();
+        handle_update(&OutputMode::Line, installs, None).unwrap();
+        assert_eq!(read_version_file(&skill).as_deref(), Some("0.0.1"));
+        assert!(skill.join(PIN_FILE).is_file());
     }
 
     #[test]
@@ -1720,8 +1713,13 @@ mod tests {
                 status: SkillStatus::Pinned,
             },
         ];
-        let out = render_update_report(&installs, "0.8.0", None);
+        let updated = [PathBuf::from("/h/.claude/skills/codemark")];
+        let out = render_update_report(&installs, &updated, "0.8.0", None);
         assert!(out.contains("updated   claude (user): skill 0.7.30 -> 0.8.0"), "{out}");
         assert!(out.contains("pinned    dir: kept skill 0.7.0"), "{out}");
+
+        // A stale install that wasn't rewritten changed after the scan.
+        let out = render_update_report(&installs, &[], "0.8.0", None);
+        assert!(out.contains("skipped   claude (user): changed since the scan"), "{out}");
     }
 }
