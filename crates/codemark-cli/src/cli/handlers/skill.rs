@@ -582,6 +582,10 @@ struct SkillInstall {
     path: PathBuf,
     version: Option<String>,
     status: SkillStatus,
+    /// Gemini skills roots whose `codemark/` resolves to this same folder
+    /// (shared by symlink) and were folded into this entry by the scan.
+    /// Each still needs its own Gemini command file.
+    gemini_aliases: Vec<(PathBuf, SkillScope)>,
 }
 
 impl SkillInstall {
@@ -637,8 +641,9 @@ fn scan_installs(
     cwd: Option<&Path>,
     claude_config: Option<&Path>,
 ) -> Vec<SkillInstall> {
-    let mut seen: Vec<PathBuf> = Vec::new();
-    let mut found = Vec::new();
+    // Canonical skill folder -> index into `found`.
+    let mut seen: Vec<(PathBuf, usize)> = Vec::new();
+    let mut found: Vec<SkillInstall> = Vec::new();
     for a in ALL_AGENTS.into_iter().filter(|a| agent.is_none_or(|x| x == *a)) {
         for s in ALL_SCOPES.into_iter().filter(|s| scope.is_none_or(|x| x == *s)) {
             let roots: Vec<PathBuf> = match (s, home, cwd) {
@@ -661,10 +666,13 @@ fn scan_installs(
                 // canonical paths so symlinked prefixes (macOS /var ->
                 // /private/var) don't report the same install twice.
                 let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                if seen.contains(&key) {
+                if let Some(&(_, idx)) = seen.iter().find(|(k, _)| *k == key) {
+                    if a == SkillAgent::Gemini && found[idx].target.agent() != Some(a) {
+                        found[idx].gemini_aliases.push((root.clone(), s));
+                    }
                     continue;
                 }
-                seen.push(key);
+                seen.push((key, found.len()));
                 let (version, status) = classify_install(&path, binary);
                 tracing::debug!(
                     target: "codemark::skill",
@@ -681,6 +689,7 @@ fn scan_installs(
                     path,
                     version,
                     status,
+                    gemini_aliases: Vec::new(),
                 });
             }
         }
@@ -733,6 +742,7 @@ fn scan_dir(skills_root: &Path, binary: &str) -> Vec<SkillInstall> {
         path,
         version,
         status,
+        gemini_aliases: Vec::new(),
     }]
 }
 
@@ -853,13 +863,21 @@ fn handle_update(mode: &OutputMode, installs: Vec<SkillInstall>, dir: Option<&Pa
                 }
             }
         }
-        if let InstallTarget::Agent { agent: SkillAgent::Gemini, scope } = install.target
-            && let Some(skills_root) = install.path.parent()
-            && !gemini_command_path(skills_root).is_some_and(|p| p.is_file())
-        {
+        // Every Gemini root that exposes this skill (its own, or one folded
+        // into it as a symlinked duplicate) needs its command file.
+        let own = match (&install.target, install.path.parent()) {
+            (InstallTarget::Agent { agent: SkillAgent::Gemini, scope }, Some(root)) => {
+                Some((root.to_path_buf(), *scope))
+            }
+            _ => None,
+        };
+        for (skills_root, scope) in own.iter().chain(&install.gemini_aliases) {
+            if gemini_command_path(skills_root).is_some_and(|p| p.is_file()) {
+                continue;
+            }
             tracing::info!(target: "codemark::skill", root = %skills_root.display(), "restoring missing Gemini command");
-            if let Err(e) = write_gemini_shim(skills_root, scope) {
-                failures.push(format!("{}: {e}", install.path.display()));
+            if let Err(e) = write_gemini_shim(skills_root, *scope) {
+                failures.push(format!("{}: {e}", skills_root.display()));
             }
         }
     }
@@ -1319,6 +1337,7 @@ mod tests {
                 path: PathBuf::from("/h/.claude/skills/codemark"),
                 version: Some("0.7.30".into()),
                 status: SkillStatus::Mismatch,
+                gemini_aliases: Vec::new(),
             },
             SkillInstall {
                 target: InstallTarget::Agent {
@@ -1328,6 +1347,7 @@ mod tests {
                 path: PathBuf::from("/p/.github/skills/codemark"),
                 version: Some("0.8.0".into()),
                 status: SkillStatus::Current,
+                gemini_aliases: Vec::new(),
             },
         ];
         let out = render_check_report(&installs, "0.8.0", None);
@@ -1341,6 +1361,7 @@ mod tests {
             path: PathBuf::from("/h/.agents/skills/codemark"),
             version: None,
             status: SkillStatus::Unversioned,
+            gemini_aliases: Vec::new(),
         }];
         let out = render_check_report(&unversioned, "0.8.0", None);
         assert!(
@@ -1486,6 +1507,7 @@ mod tests {
             path: PathBuf::from("/sandbox/claude/skills/codemark"),
             version: None,
             status: SkillStatus::Unversioned,
+            gemini_aliases: Vec::new(),
         };
         assert_eq!(
             install.update_command(),
@@ -1643,6 +1665,33 @@ mod tests {
         assert!(gemini_command_path(&skills).unwrap().is_file());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_update_restores_gemini_command_for_shared_skill() {
+        // `.gemini/skills/codemark` -> `.claude/skills/codemark`, no command file.
+        let tmp = tempfile::tempdir().unwrap();
+        let claude = tmp.path().join(".claude/skills");
+        let gemini = tmp.path().join(".gemini/skills");
+        install_skill_at(&claude, Some(BINARY_VERSION));
+        std::fs::create_dir_all(&gemini).unwrap();
+        std::os::unix::fs::symlink(claude.join(SKILL_NAME), gemini.join(SKILL_NAME)).unwrap();
+
+        let installs = scan_installs(
+            None,
+            Some(SkillScope::User),
+            BINARY_VERSION,
+            Some(tmp.path()),
+            None,
+            None,
+        );
+        assert_eq!(installs.len(), 1);
+        assert_eq!(installs[0].target.agent(), Some(SkillAgent::Claude));
+        assert_eq!(installs[0].gemini_aliases, [(gemini.clone(), SkillScope::User)]);
+
+        handle_update(&OutputMode::Line, installs, None).unwrap();
+        assert!(gemini_command_path(&gemini).unwrap().is_file());
+    }
+
     #[test]
     fn test_update_skips_install_pinned_after_the_scan() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1705,12 +1754,14 @@ mod tests {
                 path: PathBuf::from("/h/.claude/skills/codemark"),
                 version: Some("0.7.30".into()),
                 status: SkillStatus::Mismatch,
+                gemini_aliases: Vec::new(),
             },
             SkillInstall {
                 target: InstallTarget::Dir(PathBuf::from("/s")),
                 path: PathBuf::from("/s/codemark"),
                 version: Some("0.7.0".into()),
                 status: SkillStatus::Pinned,
+                gemini_aliases: Vec::new(),
             },
         ];
         let updated = [PathBuf::from("/h/.claude/skills/codemark")];
