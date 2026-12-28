@@ -97,6 +97,19 @@ impl BrowserLayout {
             return handled;
         }
 
+        // Bookmark creation mode owns the search bar, the Files list and the
+        // file preview's bookmark keys; the rest falls through.
+        if self.finder.is_some() {
+            if let Event::Mouse(_) = event {
+                return self.handle_finder_mouse(event);
+            }
+            if let Event::Key(key) = event
+                && let Some(handled) = self.handle_finder_key(key)
+            {
+                return handled;
+            }
+        }
+
         if let Event::Mouse(_) = event {
             self.handle_mouse_focus(event);
         }
@@ -212,6 +225,11 @@ impl BrowserLayout {
 
         // Fire a debounced bookmark preview once the selection has settled.
         if self.maybe_spawn_pending_preview() {
+            dirty = true;
+        }
+
+        // Likewise for a file picked in bookmark creation mode.
+        if self.maybe_spawn_file_preview() {
             dirty = true;
         }
 
@@ -883,6 +901,14 @@ impl BrowserLayout {
                 {
                     self.right_pane.apply_step_markdown((**markdown).clone());
                 }
+                Some(true)
+            }
+            Event::FinderIndexed { generation, rows } => {
+                self.on_finder_indexed(*generation, rows);
+                Some(true)
+            }
+            Event::FilePreviewReady { request_id, file } => {
+                self.on_file_preview_ready(*request_id, file);
                 Some(true)
             }
             Event::CollectionStepsResolved { generation, updates } => {
@@ -1604,7 +1630,7 @@ impl BrowserLayout {
     }
 
     /// Update focus based on mouse click position.
-    fn handle_mouse_focus(&mut self, event: &Event) {
+    pub(super) fn handle_mouse_focus(&mut self, event: &Event) {
         if let Event::Mouse(mouse) = event
             && let ratatui::crossterm::event::MouseEventKind::Down(
                 ratatui::crossterm::event::MouseButton::Left,
@@ -1613,7 +1639,7 @@ impl BrowserLayout {
             let col = mouse.column;
             let row = mouse.row;
 
-            let search_area = self.left_pane.search.last_area();
+            let search_area = self.left_pane.search_bar().last_area();
             if col >= search_area.x
                 && col < search_area.x + search_area.width
                 && row >= search_area.y
@@ -1637,7 +1663,7 @@ impl BrowserLayout {
                     {
                         self.set_focus(FocusArea::FiltersPanel);
                     } else {
-                        let p3_area = self.left_pane.content_panel.last_area();
+                        let p3_area = self.left_pane.content().last_area();
                         if col >= p3_area.x
                             && col < p3_area.x + p3_area.width
                             && row >= p3_area.y
@@ -1698,10 +1724,24 @@ impl BrowserLayout {
                     return Some(true);
                 }
             }
+            // Bookmark creation mode has no Filters panel to jump to.
+            ratatui::crossterm::event::KeyCode::Char('2') if self.left_pane.is_creating() => {
+                return Some(false);
+            }
             ratatui::crossterm::event::KeyCode::Char(c @ '1'..='5')
                 if self.should_handle_keybindings() && self.focus != FocusArea::Search =>
             {
                 return Some(self.handle_number_key(c));
+            }
+            // `f` finds a file to bookmark (bookmark creation mode).
+            ratatui::crossterm::event::KeyCode::Char('f')
+                if key.modifiers.is_empty()
+                    && self.should_handle_keybindings()
+                    && self.focus != FocusArea::Search
+                    && self.finder.is_none() =>
+            {
+                self.enter_creation_mode();
+                return Some(true);
             }
             // `s` jumps focus to the search bar from any other pane. The guard
             // keeps it from firing when search is already focused, so the same

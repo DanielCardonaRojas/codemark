@@ -1,0 +1,1362 @@
+//! Bookmark creation mode: find a tracked file, preview it, bookmark code in
+//! it.
+//!
+//! `f` swaps the left pane into [`LeftMode::CreateBookmark`]: the search bar
+//! becomes a live fuzzy filter over every file in the checked repos' git
+//! indexes, the Tags/Branches panel goes away and the Files list takes the
+//! Content panel's place. Moving through the list previews each file (read
+//! off the UI thread, debounced like bookmark previews). In the preview, `m`
+//! bookmarks the visual selection, or the function or type around the cursor,
+//! in the repo the file belongs to, then leaves the mode on the new bookmark.
+//! `Esc` steps back: preview, then search bar, then out of the mode with
+//! browse mode as it was.
+//!
+//! [`LeftMode::CreateBookmark`]: super::left_pane::LeftMode::CreateBookmark
+
+use super::left_pane::LeftMode;
+use super::right_pane::ActiveSnapshot;
+use super::{BrowserLayout, ContentTab, FocusArea, LeftPaneSize, TabContent};
+use crate::component::{Component, PanelItem};
+use crate::event::Event;
+use codemark_core::parser::languages::Language;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::path::Path;
+
+/// The most rows the Files list holds at once. Ranking covers every file;
+/// only the best matches are turned into list rows, so typing stays cheap in
+/// a large monorepo.
+const MAX_ROWS_SHOWN: usize = 1000;
+
+/// How much of a file is checked for a NUL byte to call it binary (as git
+/// does).
+const BINARY_SNIFF_BYTES: usize = 8000;
+
+/// Whether codemark can parse a file, which a bookmark needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrammarStatus {
+    /// A built-in or installed grammar handles its extension.
+    Installed,
+    /// No installed grammar does. `language` names the registry grammar that
+    /// would, when the cached registry index lists the extension.
+    Missing { language: Option<String> },
+}
+
+/// One file the finder lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinderRow {
+    /// Root of the repo the file is tracked in (a workspace key).
+    pub repo_root: String,
+    /// Repo-relative path.
+    pub path: String,
+    /// Whether it can be bookmarked.
+    pub grammar: GrammarStatus,
+}
+
+impl FinderRow {
+    /// The file's extension, without the dot (empty when it has none).
+    fn extension(&self) -> &str {
+        Path::new(&self.path).extension().and_then(|e| e.to_str()).unwrap_or("")
+    }
+}
+
+/// What reading a finder file produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileContent {
+    /// UTF-8 text, as the preview shows it.
+    Text(String),
+    /// Tracked, but gone from the working tree.
+    NotFound,
+    /// A NUL byte, or not UTF-8.
+    Binary,
+    /// Any other read error.
+    Unreadable(String),
+}
+
+/// A file read for the preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinderFile {
+    pub row: FinderRow,
+    pub content: FileContent,
+}
+
+/// Bookmark creation mode's state, present while the mode is on.
+pub(super) struct FinderState {
+    /// Id of the listing being waited for; others are dropped.
+    generation: u64,
+    /// Every tracked file across the checked repos.
+    rows: Vec<FinderRow>,
+    /// Whether the listing is still running.
+    indexing: bool,
+    /// The query the list was last ranked for.
+    applied_query: String,
+    /// `(repo_root, path)` of the selected row, kept across re-ranks.
+    selected: Option<(String, String)>,
+    /// A preview waiting for the selection to settle: the row and the tick
+    /// it fires on.
+    pending_preview: Option<(FinderRow, usize)>,
+    /// Id of the preview read being waited for; others are dropped.
+    preview_request: u64,
+    /// The file the preview shows.
+    file: Option<FinderFile>,
+    /// What to restore on leaving the mode.
+    saved: SavedBrowse,
+    matcher: nucleo_matcher::Matcher,
+}
+
+/// What browse mode showed when creation mode started.
+struct SavedBrowse {
+    focus: FocusArea,
+    left_pane_size: LeftPaneSize,
+    right: ActiveSnapshot,
+}
+
+/// Indices into `rows` of the files matching `query`, best first, at most
+/// [`MAX_ROWS_SHOWN`]. An empty query keeps every file in path order. With
+/// `multi_repo`, the repo name is matched too (`codemark/src/lib.rs`), so
+/// typing a repo's name narrows to it.
+fn rank(
+    rows: &[FinderRow],
+    query: &str,
+    multi_repo: bool,
+    matcher: &mut nucleo_matcher::Matcher,
+) -> Vec<usize> {
+    use nucleo_matcher::Utf32Str;
+    use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+
+    let haystack = |row: &FinderRow| {
+        if multi_repo {
+            format!("{}/{}", repo_name(&row.repo_root), row.path)
+        } else {
+            row.path.clone()
+        }
+    };
+    if query.trim().is_empty() {
+        return (0..rows.len().min(MAX_ROWS_SHOWN)).collect();
+    }
+    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    let mut buf = Vec::new();
+    let mut scored: Vec<(u32, usize)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| {
+            let text = haystack(row);
+            pattern.score(Utf32Str::new(&text, &mut buf), matcher).map(|score| (score, i))
+        })
+        .collect();
+    // Best score first; among equals the shorter path, then path order.
+    scored.sort_by(|(sa, a), (sb, b)| {
+        sb.cmp(sa)
+            .then(rows[*a].path.len().cmp(&rows[*b].path.len()))
+            .then(rows[*a].path.cmp(&rows[*b].path))
+    });
+    scored.into_iter().take(MAX_ROWS_SHOWN).map(|(_, i)| i).collect()
+}
+
+/// A repo's display name: the last component of its root.
+fn repo_name(root: &str) -> String {
+    super::tabbed_panel::repo_display_name(Path::new(root))
+}
+
+/// The Files list row for `row`. `index` (into the finder's rows) is the
+/// row's user data.
+fn file_item(row: &FinderRow, index: usize, multi_repo: bool) -> PanelItem {
+    let mut item =
+        PanelItem::new(&row.path).compressible_path().no_health().user_data(index.to_string());
+    item = item.repo(repo_name(&row.repo_root), row.repo_root.clone());
+    if multi_repo {
+        item = item.metadata(repo_name(&row.repo_root));
+    }
+    if let GrammarStatus::Missing { language } = &row.grammar {
+        item = item.secondary_text(match language {
+            Some(language) => format!("no {language} grammar"),
+            None => "no grammar".to_string(),
+        });
+    }
+    item
+}
+
+/// The line the preview shows above the code: the path, with the repo name
+/// when several repos are checked.
+fn file_header(row: &FinderRow, multi_repo: bool) -> String {
+    if multi_repo {
+        format!("{} › {}", repo_name(&row.repo_root), row.path)
+    } else {
+        row.path.clone()
+    }
+}
+
+/// What can't be bookmarked about `file`, if anything: the message for the
+/// Details pane and the `m` toast.
+fn blocker(file: &FinderFile) -> Option<String> {
+    match &file.content {
+        FileContent::NotFound => {
+            return Some("This file is tracked but no longer on disk.".to_string());
+        }
+        FileContent::Binary => return Some("Binary file: nothing to bookmark.".to_string()),
+        FileContent::Unreadable(why) => return Some(format!("Can't read this file: {why}")),
+        FileContent::Text(_) => {}
+    }
+    match &file.row.grammar {
+        GrammarStatus::Installed => None,
+        GrammarStatus::Missing { language: Some(language) } => Some(format!(
+            "No {language} grammar installed — press `I` to install it, then bookmark this file."
+        )),
+        GrammarStatus::Missing { language: None } => {
+            let ext = file.row.extension();
+            let what = if ext.is_empty() { "this file".to_string() } else { format!("`.{ext}`") };
+            Some(format!(
+                "No grammar for {what}. To add one by hand, see `codemark languages add --help`."
+            ))
+        }
+    }
+}
+
+/// The Details pane while a file is previewed: what can be done here.
+fn file_details_markdown(file: &FinderFile) -> String {
+    let mut md = format!("## New bookmark\n\n`{}`\n\n", file.row.path);
+    match blocker(file) {
+        Some(why) => md.push_str(&format!("> {why}\n")),
+        None => md.push_str(
+            "Move the cursor into the code to bookmark and press `m` to bookmark the \
+             function or type around it, or select a range with `v` first.\n\n\
+             `Esc` goes back to the file list.\n",
+        ),
+    }
+    md
+}
+
+/// Read `row` for the preview (on a background thread).
+fn read_file(row: FinderRow) -> FinderFile {
+    let path = Path::new(&row.repo_root).join(&row.path);
+    let content = match std::fs::read(&path) {
+        Ok(bytes) if bytes.iter().take(BINARY_SNIFF_BYTES).any(|&b| b == 0) => FileContent::Binary,
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => FileContent::Text(text),
+            Err(_) => FileContent::Binary,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileContent::NotFound,
+        Err(e) => FileContent::Unreadable(e.to_string()),
+    };
+    FinderFile { row, content }
+}
+
+/// List the tracked files of every repo in `roots` (on a background thread).
+/// A repo whose index can't be read is skipped.
+fn index_files(
+    roots: &[String],
+    registry: Option<&codemark_core::grammar::registry_source::RegistryIndex>,
+) -> Vec<FinderRow> {
+    let mut rows = Vec::new();
+    for root in roots {
+        let files = match codemark_core::git::files::tracked_files(Path::new(root)) {
+            Ok(files) => files,
+            Err(e) => {
+                tracing::warn!(target: "codemark::finder", %root, error = %e, "skipping a repo whose files can't be listed");
+                continue;
+            }
+        };
+        for path in files {
+            let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("");
+            let grammar = if !ext.is_empty() && Language::from_extension(ext).is_some() {
+                GrammarStatus::Installed
+            } else {
+                let language = registry.and_then(|index| {
+                    index
+                        .grammars
+                        .iter()
+                        .find(|g| {
+                            !ext.is_empty()
+                                && g.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext))
+                        })
+                        .map(|g| g.name.clone())
+                });
+                GrammarStatus::Missing { language }
+            };
+            rows.push(FinderRow { repo_root: root.clone(), path, grammar });
+        }
+    }
+    rows
+}
+
+impl BrowserLayout {
+    /// Whether bookmark creation mode is on.
+    pub fn is_creating_bookmark(&self) -> bool {
+        self.finder.is_some()
+    }
+
+    /// `f`: start bookmark creation mode with the file filter focused.
+    pub(super) fn enter_creation_mode(&mut self) {
+        if self.finder.is_some() {
+            return;
+        }
+        tracing::debug!(target: "codemark::finder", "entering bookmark creation mode");
+        // A bookmark or step preview still on its way would land on the file
+        // preview.
+        self.cancel_inflight_preview();
+        self.step_preview_dirty = false;
+        let saved = SavedBrowse {
+            focus: self.focus,
+            left_pane_size: self.left_pane_size,
+            right: self.right_pane.active_snapshot(),
+        };
+        self.finder = Some(FinderState {
+            generation: 0,
+            rows: Vec::new(),
+            indexing: true,
+            applied_query: String::new(),
+            selected: None,
+            pending_preview: None,
+            preview_request: 0,
+            file: None,
+            saved,
+            matcher: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT.match_paths()),
+        });
+        self.left_pane.mode = LeftMode::CreateBookmark;
+        self.left_pane.file_search.clear();
+        self.left_pane_size = LeftPaneSize::Regular;
+        self.show_files(Vec::new());
+        self.right_pane.show_file(
+            self.workspace.focus_db(),
+            String::new(),
+            String::new(),
+            "No file selected".to_string(),
+            "## New bookmark\n\nType to find a file, then press `Enter` to move into it.\n"
+                .to_string(),
+        );
+        self.spawn_finder_index();
+        self.set_focus(FocusArea::Search);
+    }
+
+    /// The next id for a finder listing or preview read: unique across
+    /// visits to the mode, so a result from an earlier visit never matches.
+    fn next_finder_id(&mut self) -> u64 {
+        self.finder_seq = self.finder_seq.wrapping_add(1);
+        self.finder_seq
+    }
+
+    /// List the checked repos' tracked files on a background task.
+    pub(super) fn spawn_finder_index(&mut self) {
+        let generation = self.next_finder_id();
+        let Some(finder) = self.finder.as_mut() else { return };
+        finder.generation = generation;
+        finder.indexing = true;
+        let roots: Vec<String> =
+            self.workspace.dbs().map(|(root, _)| root.to_string_lossy().to_string()).collect();
+        let registry = self.registry_client.clone();
+        let events = self.event_handler.clone();
+        tracing::debug!(target: "codemark::finder", generation, ?roots, "listing tracked files");
+        tokio::task::spawn_blocking(move || {
+            let index = registry.as_ref().and_then(|client| client.cached_index());
+            let rows = index_files(&roots, index.as_ref());
+            let _ = events.send(Event::FinderIndexed { generation, rows });
+        });
+    }
+
+    /// A listing arrived: keep it if it is the one being waited for.
+    pub(super) fn on_finder_indexed(&mut self, generation: u64, rows: &[FinderRow]) {
+        let Some(finder) = self.finder.as_mut() else { return };
+        if finder.generation != generation {
+            tracing::debug!(target: "codemark::finder", generation, "dropping a stale file listing");
+            return;
+        }
+        tracing::debug!(target: "codemark::finder", generation, count = rows.len(), "file listing arrived");
+        finder.rows = rows.to_vec();
+        finder.indexing = false;
+        self.refilter_files(true);
+    }
+
+    /// Re-rank the Files list for the filter's query. `force` re-ranks even
+    /// when the query hasn't changed (new rows).
+    fn refilter_files(&mut self, force: bool) {
+        let query = self.left_pane.file_search.query().to_string();
+        let multi_repo = self.workspace.is_multi();
+        let Some(finder) = self.finder.as_mut() else { return };
+        if !force && finder.applied_query == query {
+            return;
+        }
+        finder.applied_query = query.clone();
+        let ranked = rank(&finder.rows, &query, multi_repo, &mut finder.matcher);
+        let items: Vec<PanelItem> =
+            ranked.iter().map(|&i| file_item(&finder.rows[i], i, multi_repo)).collect();
+        let keep = finder.selected.clone();
+        let rows: Vec<FinderRow> = finder.rows.clone();
+        tracing::debug!(target: "codemark::finder", %query, shown = items.len(), total = rows.len(), "ranked files");
+        self.show_files(items);
+        // A new query puts the best match first; new rows keep the selection.
+        if force
+            && let Some((root, path)) = keep
+            && let Some(index) = rows.iter().position(|r| r.repo_root == root && r.path == path)
+            && let Some(list) = self.files_list_mut()
+        {
+            list.select_by_user_data(&index.to_string());
+        }
+        self.on_file_selection_moved();
+    }
+
+    /// Replace the Files list's rows, selecting the first.
+    fn show_files(&mut self, items: Vec<PanelItem>) {
+        if let Some(list) = self.files_list_mut() {
+            list.set_items(items);
+            list.set_selected(0);
+        }
+    }
+
+    /// The Files list.
+    fn files_list_mut(&mut self) -> Option<&mut crate::component::Panel> {
+        match self.left_pane.files_panel.panels.first_mut() {
+            Some(TabContent::List(panel)) => Some(panel),
+            _ => None,
+        }
+    }
+
+    /// The row the Files list has selected.
+    fn selected_file_row(&self) -> Option<FinderRow> {
+        let finder = self.finder.as_ref()?;
+        let list = match self.left_pane.files_panel.panels.first()? {
+            TabContent::List(panel) => panel,
+            _ => return None,
+        };
+        let index: usize = list.selected()?.user_data.as_deref()?.parse().ok()?;
+        finder.rows.get(index).cloned()
+    }
+
+    /// The selection moved: queue a preview of the new row once it settles.
+    fn on_file_selection_moved(&mut self) {
+        let row = self.selected_file_row();
+        let fire_at = self.tick_count + super::PREVIEW_DEBOUNCE_TICKS;
+        let Some(finder) = self.finder.as_mut() else { return };
+        finder.selected = row.as_ref().map(|r| (r.repo_root.clone(), r.path.clone()));
+        let Some(row) = row else {
+            finder.pending_preview = None;
+            return;
+        };
+        // Already shown, or already queued.
+        if finder.file.as_ref().is_some_and(|f| f.row == row) {
+            finder.pending_preview = None;
+            return;
+        }
+        finder.pending_preview = Some((row, fire_at));
+    }
+
+    /// Tick: read the queued file once the selection has settled. Returns
+    /// whether anything changed on screen.
+    pub(super) fn maybe_spawn_file_preview(&mut self) -> bool {
+        let tick = self.tick_count;
+        let ready = self
+            .finder
+            .as_ref()
+            .and_then(|f| f.pending_preview.as_ref())
+            .is_some_and(|(_, fire_at)| tick >= *fire_at);
+        if !ready {
+            return false;
+        }
+        let request_id = self.next_finder_id();
+        let Some(finder) = self.finder.as_mut() else { return false };
+        let Some((row, _)) = finder.pending_preview.take() else { return false };
+        finder.preview_request = request_id;
+        let events = self.event_handler.clone();
+        tracing::debug!(target: "codemark::finder", path = %row.path, request_id, "reading a file for the preview");
+        tokio::task::spawn_blocking(move || {
+            let file = read_file(row);
+            let _ = events.send(Event::FilePreviewReady { request_id, file: Box::new(file) });
+        });
+        false
+    }
+
+    /// A file was read: show it if it is still the one being waited for.
+    pub(super) fn on_file_preview_ready(&mut self, request_id: u64, file: &FinderFile) {
+        let multi_repo = self.workspace.is_multi();
+        let Some(finder) = self.finder.as_mut() else { return };
+        if finder.preview_request != request_id {
+            tracing::debug!(target: "codemark::finder", request_id, "dropping a stale file preview");
+            return;
+        }
+        finder.file = Some(file.clone());
+        let code = match &file.content {
+            FileContent::Text(text) => text.clone(),
+            _ => String::new(),
+        };
+        let header = file_header(&file.row, multi_repo);
+        let details = file_details_markdown(file);
+        let db = self.workspace.db_for(Some(&file.row.repo_root));
+        self.right_pane.show_file(db, code, file.row.extension().to_string(), header, details);
+    }
+
+    /// The grammar `I` should offer to install: the previewed file's, when it
+    /// has none.
+    pub(super) fn finder_missing_grammar(&self) -> Option<Option<String>> {
+        let finder = self.finder.as_ref()?;
+        if finder.pending_preview.is_some() {
+            return Some(None);
+        }
+        Some(finder.file.as_ref().and_then(|file| match &file.row.grammar {
+            GrammarStatus::Missing { language } => language.clone(),
+            GrammarStatus::Installed => None,
+        }))
+    }
+
+    /// Grammars changed (one was installed): re-list, so the `no grammar`
+    /// tags and the preview catch up.
+    pub(super) fn finder_grammars_changed(&mut self) {
+        if let Some(finder) = self.finder.as_mut() {
+            // The preview is re-read once the listing re-selects the file.
+            finder.file = None;
+        }
+        self.spawn_finder_index();
+    }
+
+    /// `Esc` past the search bar: back to browse mode as it was.
+    pub(super) fn exit_creation_mode(&mut self) {
+        let Some(finder) = self.leave_creation_mode() else { return };
+        tracing::debug!(target: "codemark::finder", "leaving bookmark creation mode");
+        self.right_pane.restore_active(finder.saved.right);
+        self.left_pane_size = finder.saved.left_pane_size;
+        // Reopens what the right pane showed (see `refresh_all_panels`).
+        self.refresh_all_panels();
+        self.set_focus(finder.saved.focus);
+    }
+
+    /// Switch the left pane back to browse mode and drop the finder.
+    fn leave_creation_mode(&mut self) -> Option<FinderState> {
+        let finder = self.finder.take()?;
+        self.left_pane.mode = LeftMode::Browse;
+        self.left_pane.file_search.clear();
+        self.left_pane.file_search.set_focus(false);
+        self.left_pane.files_panel.set_focus(false);
+        if let Some(list) = self.files_list_mut() {
+            list.set_items(Vec::new());
+        }
+        Some(finder)
+    }
+
+    /// Keys while creation mode is on. `None` lets the key through to the
+    /// normal handling (Tab, pane numbers, the Context panel, the preview's
+    /// own motions...).
+    pub(super) fn handle_finder_key(&mut self, key: &KeyEvent) -> Option<bool> {
+        if !self.should_handle_keybindings() {
+            return None;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match self.focus {
+            FocusArea::Search => match key.code {
+                KeyCode::Esc => {
+                    self.exit_creation_mode();
+                    Some(true)
+                }
+                KeyCode::Enter => Some(self.focus_file_preview()),
+                KeyCode::Tab => {
+                    self.set_focus(FocusArea::ContentPanel);
+                    Some(true)
+                }
+                KeyCode::Down => Some(self.move_file_selection(true)),
+                KeyCode::Up => Some(self.move_file_selection(false)),
+                KeyCode::Char('n') if ctrl => Some(self.move_file_selection(true)),
+                KeyCode::Char('p') if ctrl => Some(self.move_file_selection(false)),
+                // Other chords (Ctrl+C quits upstream) aren't typed in.
+                KeyCode::Char(_) if ctrl => Some(false),
+                _ => {
+                    let handled = self.left_pane.file_search.handle_event(&Event::Key(*key));
+                    self.refilter_files(false);
+                    Some(handled)
+                }
+            },
+            FocusArea::ContentPanel => match key.code {
+                KeyCode::Esc => {
+                    self.exit_creation_mode();
+                    Some(true)
+                }
+                KeyCode::Enter => Some(self.focus_file_preview()),
+                // The list is narrowed by the file filter, not `/`.
+                KeyCode::Char('/' | 's') => {
+                    self.set_focus(FocusArea::Search);
+                    Some(true)
+                }
+                KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Char('1'..='5' | 'J' | 'K' | '+' | '=' | '-' | '_') => None,
+                _ => {
+                    let handled = self.left_pane.files_panel.handle_event(&Event::Key(*key));
+                    if self.left_pane.files_panel.take_selection_change().is_some() || handled {
+                        self.on_file_selection_moved();
+                    }
+                    Some(handled)
+                }
+            },
+            FocusArea::Main => match key.code {
+                KeyCode::Char('m') if key.modifiers.is_empty() => {
+                    self.create_bookmark_here();
+                    Some(true)
+                }
+                // Visual mode, the column cursor and a `/` search go first.
+                KeyCode::Esc if !self.preview_wants_esc() && !self.right_pane.search_active() => {
+                    self.set_focus(FocusArea::Search);
+                    Some(true)
+                }
+                // Keys that act on a bookmark, a thread or the Content list:
+                // there is none of those here.
+                KeyCode::Char('c' | 'r' | 'a' | 'E' | 'd' | 'H' | 'o' | 'p' | 'P' | 'S') => {
+                    Some(true)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The `?` help while creation mode is on.
+    pub(super) fn finder_help_bindings(&self) -> Vec<(&'static str, &'static str)> {
+        let mut bindings = vec![("q", "Quit"), ("?", "Keybindings"), (",", "Settings")];
+        match self.focus {
+            FocusArea::Search => bindings.extend([
+                ("type", "Find a file"),
+                ("↑/↓", "Select file"),
+                ("Ctrl+N/P", "Select file"),
+                ("Tab", "Focus the Files list"),
+                ("Enter", "Move into the file"),
+                ("Esc", "Leave (back to browsing)"),
+            ]),
+            FocusArea::ContentPanel => bindings.extend([
+                ("j/k", "Select file"),
+                ("s or /", "Back to the file filter"),
+                ("Enter", "Move into the file"),
+                ("Esc", "Leave (back to browsing)"),
+            ]),
+            FocusArea::Main => bindings.extend([
+                ("j/k", "Move the cursor"),
+                ("Enter", "Column cursor"),
+                ("v", "Select a range"),
+                ("m", "Bookmark the selection / enclosing function or type"),
+                ("/", "Find in the file"),
+                ("Esc", "Back to the file filter"),
+            ]),
+            _ => bindings.push(("Esc", "Back")),
+        }
+        if self.missing_grammar_language().is_some() {
+            bindings.push(("I", "Install grammar"));
+        }
+        bindings
+    }
+
+    /// The status bar while creation mode is on.
+    pub(super) fn finder_context_bindings(&self) -> Vec<crate::ui::KeyBinding> {
+        use crate::ui::KeyBinding;
+        let mut bindings = Vec::new();
+        match self.focus {
+            FocusArea::Search | FocusArea::ContentPanel => {
+                bindings.push(KeyBinding::new("Enter", "Open file").with_priority(95));
+                bindings.push(KeyBinding::new("↑/↓", "Select").with_priority(90));
+                bindings.push(KeyBinding::new("Esc", "Leave").with_priority(85));
+            }
+            FocusArea::Main => {
+                bindings.push(KeyBinding::new("m", "Bookmark").with_priority(98));
+                bindings.push(KeyBinding::new("v", "Select range").with_priority(90));
+                bindings.push(KeyBinding::new("Esc", "Back").with_priority(85));
+                bindings.push(KeyBinding::new("/", "Find").with_priority(60));
+            }
+            _ => bindings.push(KeyBinding::new("Esc", "Back").with_priority(85)),
+        }
+        if self.missing_grammar_language().is_some() {
+            bindings.push(KeyBinding::new("I", "Install grammar").with_priority(97));
+        }
+        bindings.push(KeyBinding::new("?", "Help").pinned());
+        bindings.push(KeyBinding::new(",", "Settings").pinned());
+        bindings
+    }
+
+    /// Mouse input while creation mode is on: focus follows clicks, the
+    /// panes scroll, and a click on a file previews it.
+    pub(super) fn handle_finder_mouse(&mut self, event: &Event) -> bool {
+        self.handle_mouse_focus(event);
+        let left = self.left_pane.handle_event(event);
+        let right = self.right_pane.handle_event(event);
+        if self.left_pane.files_panel.take_selection_change().is_some() {
+            self.on_file_selection_moved();
+        }
+        left || right
+    }
+
+    /// Move the Files list selection from the search bar (`↑`/`↓`).
+    fn move_file_selection(&mut self, down: bool) -> bool {
+        let Some(list) = self.files_list_mut() else { return false };
+        let moved = if down { list.select_next() } else { list.select_previous() };
+        // The list tracks its own selection change; drop it, we act now.
+        let _ = list.take_selection_change();
+        if moved {
+            self.on_file_selection_moved();
+        }
+        true
+    }
+
+    /// `Enter`: move into the previewed file. Shows the selected file first
+    /// when its read hasn't fired yet.
+    fn focus_file_preview(&mut self) -> bool {
+        if self.selected_file_row().is_none() {
+            return true;
+        }
+        if let Some(finder) = self.finder.as_mut()
+            && let Some((_, fire_at)) = finder.pending_preview.as_mut()
+        {
+            *fire_at = 0;
+        }
+        self.maybe_spawn_file_preview();
+        self.right_pane.focus_steps();
+        self.set_focus(FocusArea::Main);
+        true
+    }
+
+    /// `m` in the preview: bookmark the visual selection, or the function or
+    /// type around the cursor, then open the new bookmark.
+    fn create_bookmark_here(&mut self) {
+        use codemark_core::engine::comment_anchor::bookmark_range_for_comment;
+        use codemark_core::engine::new_bookmark::{NewBookmark, create_from_source};
+
+        let Some(file) = self.finder.as_ref().and_then(|f| f.file.clone()) else {
+            self.notify(false, "Pick a file first".into());
+            return;
+        };
+        // The preview may still show the previous file.
+        if self.finder.as_ref().is_some_and(|f| f.pending_preview.is_some()) {
+            self.notify(false, "The file is still loading".into());
+            return;
+        }
+        if let Some(why) = blocker(&file) {
+            self.notify(false, why);
+            return;
+        }
+        let ext = file.row.extension().to_string();
+        let Some(language) = Language::from_extension(&ext) else {
+            self.notify(false, format!("No grammar for `.{ext}`"));
+            return;
+        };
+        let Some(preview) = self.right_pane.steps.get_step_preview_mut() else { return };
+        let code = preview.code().to_string();
+        let Some((line, col)) = preview.cursor_position() else {
+            self.notify(false, "Move the cursor into the code to bookmark".into());
+            return;
+        };
+        let visual = preview.visual_selection();
+
+        // A selection is bookmarked as is (the query widens it to the node it
+        // can name); the cursor alone takes its function or type.
+        let range = match visual {
+            Some((start, end)) => super::comment_draft::selection_span(&code, start, end)
+                .ok_or_else(|| "The selection is outside the code".to_string()),
+            None => {
+                let at = match col.and_then(|c| super::comment_draft::point_offset(&code, line, c))
+                {
+                    Some(offset) => Some((offset, offset)),
+                    None => super::inline_threads::trimmed_line_span(&code, line, line),
+                };
+                match at {
+                    Some(at) => bookmark_range_for_comment(&code, &language, at)
+                        .map_err(|e| e.to_string()),
+                    None => Err("The cursor line is blank: move into a function or type, or select a range with `v`".to_string()),
+                }
+            }
+        };
+        let range = match range {
+            Ok(range) => range,
+            Err(why) => {
+                tracing::debug!(target: "codemark::finder", %why, "nothing to bookmark at the cursor");
+                self.notify(false, format!("Nothing to bookmark here: {why}"));
+                return;
+            }
+        };
+
+        let repo_root = file.row.repo_root.clone();
+        let root = std::path::PathBuf::from(&repo_root);
+        let db = self.workspace.db_for(Some(&repo_root));
+        let commit_hash =
+            codemark_core::git::context::detect_context(&root).and_then(|ctx| ctx.head_commit);
+        // Judge the code the user saw, not the file now on disk.
+        let is_dirty = commit_hash.as_deref().is_none_or(|commit| {
+            codemark_core::git::context::read_file_at_commit(&root, commit, &file.row.path)
+                .map_or(true, |committed| committed != code)
+        });
+        let repo_id = db.get_repo_by_root(&repo_root).ok().flatten().map(|r| r.id).or_else(|| {
+            db.list_repos().ok().filter(|repos| repos.len() == 1).map(|mut r| r.remove(0).id)
+        });
+        let author = super::comment_draft::comment_author();
+        let created = create_from_source(
+            db,
+            &NewBookmark {
+                source: &code,
+                language: &language,
+                file_path: &file.row.path,
+                byte_range: range,
+                created_by: &author,
+                repo_id,
+                commit_hash,
+                is_dirty,
+                branch: None,
+                collection: None,
+            },
+        );
+        let created = match created {
+            Ok(created) => created,
+            Err(codemark_core::error::Error::AmbiguousQuery { .. }) => {
+                self.notify(
+                    false,
+                    "Can't tell this code apart from a look-alike: select a narrower range with `v`"
+                        .into(),
+                );
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(target: "codemark::finder", error = %e, path = %file.row.path, "creating a bookmark failed");
+                self.notify(false, format!("Could not bookmark the code: {e}"));
+                return;
+            }
+        };
+        tracing::info!(
+            target: "codemark::finder",
+            id = %created.id,
+            is_new = created.is_new,
+            path = %file.row.path,
+            lines = ?created.lines,
+            "bookmark created from the file finder"
+        );
+        // The write is ours: don't let the external-write poll rebuild again.
+        self.absorb_own_writes();
+        let message = format!(
+            "{} {}:{}-{}",
+            if created.is_new { "Bookmarked" } else { "Already bookmarked:" },
+            file.row.path,
+            created.lines.0 + 1,
+            created.lines.1 + 1
+        );
+        self.open_created_bookmark(&created.id, &repo_root);
+        self.notify(true, message);
+    }
+
+    /// Leave creation mode onto bookmark `id`: the Bookmarks tab, with any
+    /// search or filter that would hide it cleared, and the preview focused
+    /// on its code so `c` comments right away.
+    fn open_created_bookmark(&mut self, id: &str, repo_root: &str) {
+        let Some(finder) = self.leave_creation_mode() else { return };
+        self.left_pane_size = finder.saved.left_pane_size;
+
+        // Nothing may hide the new row: the search, the tag filters and the
+        // list's `/` filter (a tab change clears the stored one).
+        self.left_pane.search.clear();
+        self.clear_search_requests();
+        for panel in &mut self.left_pane.filters_panel.panels {
+            if let TabContent::List(list) = panel {
+                list.deactivate_all();
+            }
+        }
+        let bookmarks = self.tab_position(ContentTab::Bookmarks);
+        self.left_pane.content_panel.tabs.set_selected(bookmarks);
+        self.left_pane.content_panel.tab_changed.set(true);
+        if let Some(list) = self.left_pane.content_panel.get_list_panel_mut(bookmarks) {
+            list.set_filter("");
+        }
+        self.refresh_tags();
+        self.sync_steps_tab_label();
+
+        // The refresh reopens the right pane from these.
+        let db = self.workspace.db_for(Some(repo_root));
+        self.right_pane.restore_active(ActiveSnapshot::default());
+        self.right_pane.active_bookmark_id = Some(id.to_string());
+        self.right_pane.active_repo_root = super::RightPane::repo_root_of(db);
+        self.refresh_all_panels();
+        if let Some(list) = self.left_pane.content_panel.get_list_panel_mut(bookmarks) {
+            let root = repo_root.to_string();
+            if !list.select_by_identity(id, Some(&root)) {
+                list.select_by_user_data(id);
+            }
+            let _ = list.take_selection_change();
+        }
+        self.previewed_selection = Some((ContentTab::Bookmarks, id.to_string()));
+        self.right_pane.focus_steps();
+        self.set_focus(FocusArea::Main);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(root: &str, path: &str) -> FinderRow {
+        FinderRow { repo_root: root.into(), path: path.into(), grammar: GrammarStatus::Installed }
+    }
+
+    fn matcher() -> nucleo_matcher::Matcher {
+        nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT.match_paths())
+    }
+
+    fn ranked_paths(rows: &[FinderRow], query: &str, multi: bool) -> Vec<String> {
+        rank(rows, query, multi, &mut matcher()).into_iter().map(|i| rows[i].path.clone()).collect()
+    }
+
+    #[test]
+    fn an_empty_query_lists_every_file_in_order() {
+        let rows = vec![row("/r", "a.rs"), row("/r", "b/c.rs"), row("/r", "d.rs")];
+        assert_eq!(ranked_paths(&rows, "", false), vec!["a.rs", "b/c.rs", "d.rs"]);
+        assert_eq!(ranked_paths(&rows, "   ", false).len(), 3);
+    }
+
+    #[test]
+    fn a_query_keeps_fuzzy_matches_best_first() {
+        let rows = vec![
+            row("/r", "crates/core/src/query/generator.rs"),
+            row("/r", "crates/tui/src/browser/left_pane.rs"),
+            row("/r", "README.md"),
+        ];
+        let ranked = ranked_paths(&rows, "lftpane", false);
+        assert_eq!(ranked, vec!["crates/tui/src/browser/left_pane.rs"]);
+        assert_eq!(
+            ranked_paths(&rows, "generator", false)[0],
+            "crates/core/src/query/generator.rs"
+        );
+        assert!(ranked_paths(&rows, "zzzz", false).is_empty());
+    }
+
+    #[test]
+    fn equal_scores_prefer_the_shorter_path() {
+        let rows = vec![row("/r", "deep/nested/lib.rs"), row("/r", "lib.rs")];
+        assert_eq!(ranked_paths(&rows, "lib.rs", false), vec!["lib.rs", "deep/nested/lib.rs"]);
+    }
+
+    #[test]
+    fn multi_repo_matches_the_repo_name() {
+        let rows = vec![row("/x/alpha", "src/main.rs"), row("/x/beta", "src/main.rs")];
+        let ranked = rank(&rows, "beta main", true, &mut matcher());
+        assert_eq!(ranked, vec![1]);
+        // Single-repo mode doesn't see repo names.
+        assert!(rank(&rows, "beta main", false, &mut matcher()).is_empty());
+    }
+
+    #[test]
+    fn ranking_is_capped() {
+        let rows: Vec<FinderRow> =
+            (0..MAX_ROWS_SHOWN + 10).map(|i| row("/r", &format!("f{i}.rs"))).collect();
+        assert_eq!(rank(&rows, "", false, &mut matcher()).len(), MAX_ROWS_SHOWN);
+        assert_eq!(rank(&rows, "f", false, &mut matcher()).len(), MAX_ROWS_SHOWN);
+    }
+
+    #[test]
+    fn rows_tag_missing_grammars_and_repos() {
+        let mut swift = row("/x/app", "Sources/App.swift");
+        swift.grammar = GrammarStatus::Missing { language: Some("swift".into()) };
+        let item = file_item(&swift, 3, true);
+        assert_eq!(item.get_secondary_text(), Some("no swift grammar"));
+        assert_eq!(item.get_metadata(), Some("app"));
+        assert_eq!(item.user_data.as_deref(), Some("3"));
+        assert_eq!(item.repo_root(), Some("/x/app"));
+
+        let plain = file_item(&row("/x/app", "a.rs"), 0, false);
+        assert_eq!(plain.get_secondary_text(), None);
+        assert_eq!(plain.get_metadata(), None);
+    }
+
+    #[test]
+    fn blockers_explain_what_cant_be_bookmarked() {
+        let file = |row: FinderRow, content| FinderFile { row, content };
+        let text = || FileContent::Text("fn f() {}".into());
+        assert_eq!(blocker(&file(row("/r", "a.rs"), text())), None);
+        assert!(
+            blocker(&file(row("/r", "a.rs"), FileContent::NotFound))
+                .unwrap()
+                .contains("no longer on disk")
+        );
+        assert!(
+            blocker(&file(row("/r", "a.png"), FileContent::Binary)).unwrap().contains("Binary")
+        );
+
+        let mut swift = row("/r", "a.swift");
+        swift.grammar = GrammarStatus::Missing { language: Some("swift".into()) };
+        assert!(blocker(&file(swift, text())).unwrap().contains("press `I`"));
+        let mut unknown = row("/r", "a.zzz");
+        unknown.grammar = GrammarStatus::Missing { language: None };
+        let why = blocker(&file(unknown, text())).unwrap();
+        assert!(why.contains("`.zzz`") && why.contains("codemark languages add"));
+    }
+
+    #[test]
+    fn reading_tells_text_binary_and_missing_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        std::fs::write(dir.path().join("a.rs"), "fn f() {}").unwrap();
+        std::fs::write(dir.path().join("b.bin"), [0x89, 0x50, 0x00, 0x01]).unwrap();
+        std::fs::write(dir.path().join("c.txt"), [0xff, 0xfe, 0x41]).unwrap();
+
+        assert_eq!(read_file(row(&root, "a.rs")).content, FileContent::Text("fn f() {}".into()));
+        assert_eq!(read_file(row(&root, "b.bin")).content, FileContent::Binary);
+        assert_eq!(read_file(row(&root, "c.txt")).content, FileContent::Binary);
+        assert_eq!(read_file(row(&root, "gone.rs")).content, FileContent::NotFound);
+    }
+
+    #[test]
+    fn indexing_tags_grammars_from_the_registry() {
+        use codemark_core::grammar::registry_source::RegistryIndex;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        std::fs::write(dir.path().join("main.dart"), "void main() {}").unwrap();
+        std::fs::write(dir.path().join("App.zzlang"), "x").unwrap();
+        std::fs::write(dir.path().join("notes.qqq"), "x").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None).unwrap();
+        index.write().unwrap();
+
+        let registry: RegistryIndex = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "grammars": [{ "name": "zzlang", "extensions": ["zzlang"], "profile_url": "p" }]
+        }))
+        .unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let rows = index_files(std::slice::from_ref(&root), Some(&registry));
+        let status = |path: &str| rows.iter().find(|r| r.path == path).unwrap().grammar.clone();
+        // Dart is built in.
+        assert_eq!(status("main.dart"), GrammarStatus::Installed);
+        assert_eq!(
+            status("App.zzlang"),
+            GrammarStatus::Missing { language: Some("zzlang".into()) }
+        );
+        assert_eq!(status("notes.qqq"), GrammarStatus::Missing { language: None });
+
+        // A path that isn't a repo is skipped, not an error.
+        let not_a_repo = tempfile::tempdir().unwrap();
+        assert!(index_files(&[not_a_repo.path().to_string_lossy().to_string()], None).is_empty());
+    }
+
+    // ── Bookmark creation mode, end to end ─────────────────────────────────
+
+    use crate::event::{EventHandler, EventHandlerConfig};
+    use codemark_core::storage::db::Database;
+
+    const DART: &str = "int add(int a, int b) {\n  return a + b;\n}\n\nclass Greeter {\n  String greet(String name) {\n    return 'Hello $name';\n  }\n}\n";
+
+    /// A git repo with a `.codemark` database and committed files: a Dart
+    /// file (the built-in grammar), one no grammar parses and a binary.
+    fn git_repo() -> std::path::PathBuf {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        std::mem::forget(dir);
+        Database::create(&root.join(".codemark").join("codemark.db")).expect("init db");
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::write(root.join("lib/main.dart"), DART).unwrap();
+        std::fs::write(root.join("notes.zzz"), "plain words\n").unwrap();
+        std::fs::write(root.join("logo.bin"), [0u8, 1, 2]).unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        let mut index = repo.index().unwrap();
+        for path in ["lib/main.dart", "notes.zzz", "logo.bin"] {
+            index.add_path(Path::new(path)).unwrap();
+        }
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("t", "t@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[]).unwrap();
+        root
+    }
+
+    fn layout_on(root: &Path) -> BrowserLayout {
+        let db = Database::open(&root.join(".codemark").join("codemark.db")).expect("open db");
+        let handler = EventHandler::new(EventHandlerConfig::default()).expect("event handler");
+        BrowserLayout::new(db, handler)
+    }
+
+    fn key(layout: &mut BrowserLayout, code: KeyCode) {
+        layout.handle_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    fn type_str(layout: &mut BrowserLayout, text: &str) {
+        for c in text.chars() {
+            key(layout, KeyCode::Char(c));
+        }
+    }
+
+    /// Handle background events until `done` holds (10s at most).
+    async fn pump_until(layout: &mut BrowserLayout, done: impl Fn(&BrowserLayout) -> bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !done(layout) {
+                let event = layout.event_handler.next().await.expect("event");
+                layout.handle_event(&event);
+            }
+        })
+        .await
+        .expect("background work finished");
+    }
+
+    async fn wait_indexed(layout: &mut BrowserLayout) {
+        pump_until(layout, |l| l.finder.as_ref().is_some_and(|f| !f.indexing)).await;
+    }
+
+    /// Ticks until the queued preview fires, then the read it started.
+    async fn wait_previewed(layout: &mut BrowserLayout, path: &str) {
+        let path = path.to_string();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let shown = layout
+                    .finder
+                    .as_ref()
+                    .and_then(|f| f.file.as_ref())
+                    .is_some_and(|file| file.row.path == path);
+                if shown {
+                    break;
+                }
+                layout.handle_event(&Event::Tick);
+                if let Ok(Ok(event)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    layout.event_handler.next(),
+                )
+                .await
+                {
+                    layout.handle_event(&event);
+                }
+            }
+        })
+        .await
+        .expect("file previewed");
+    }
+
+    fn listed_files(layout: &BrowserLayout) -> Vec<String> {
+        match layout.left_pane.files_panel.panels.first() {
+            Some(TabContent::List(list)) => {
+                list.all_items().iter().map(|i| i.text().to_string()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn render(layout: &BrowserLayout) -> String {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|f| Component::render(layout, f.area(), f.buffer_mut())).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..40)
+            .map(|y| (0..140).map(|x| buffer[(x, y)].symbol()).collect::<String>() + "\n")
+            .collect()
+    }
+
+    /// Open the finder on `query`'s best match and move into its preview.
+    async fn open_file(layout: &mut BrowserLayout, query: &str, path: &str) {
+        key(layout, KeyCode::Char('f'));
+        wait_indexed(layout).await;
+        type_str(layout, query);
+        key(layout, KeyCode::Enter);
+        wait_previewed(layout, path).await;
+        assert_eq!(layout.focus, FocusArea::Main);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f_swaps_the_left_pane_and_esc_restores_it() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        layout.set_focus(FocusArea::ContentPanel);
+        let before = render(&layout);
+        assert!(before.contains("Tags"), "browse mode shows the filters:\n{before}");
+
+        key(&mut layout, KeyCode::Char('f'));
+        assert!(layout.is_creating_bookmark());
+        assert_eq!(layout.focus, FocusArea::Search);
+        wait_indexed(&mut layout).await;
+        assert_eq!(listed_files(&layout), vec!["lib/main.dart", "logo.bin", "notes.zzz"]);
+        let screen = render(&layout);
+        assert!(screen.contains("Files"), "the Files list is shown:\n{screen}");
+        assert!(!screen.contains("Tags"), "the filters are hidden:\n{screen}");
+        assert!(!screen.contains("FTS"), "the file filter has no modes:\n{screen}");
+        assert!(screen.contains("no grammar"), "notes.zzz is tagged:\n{screen}");
+
+        // Typing narrows the list live; `2` is typed, not a pane jump.
+        type_str(&mut layout, "dart");
+        assert_eq!(listed_files(&layout), vec!["lib/main.dart"]);
+        assert_eq!(layout.left_pane.file_search.query(), "dart");
+        assert!(layout.left_pane.search.query().is_empty(), "browse search untouched");
+
+        // A listing for another generation is dropped.
+        layout.on_finder_indexed(0, &[]);
+        assert_eq!(listed_files(&layout), vec!["lib/main.dart"]);
+
+        // Esc from the bar leaves the mode, back where browse mode was.
+        key(&mut layout, KeyCode::Esc);
+        assert!(!layout.is_creating_bookmark());
+        assert_eq!(layout.focus, FocusArea::ContentPanel);
+        let after = render(&layout);
+        assert!(after.contains("Tags"), "browse mode is back:\n{after}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn arrows_in_the_bar_move_the_selection_and_esc_steps_back() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        key(&mut layout, KeyCode::Char('f'));
+        wait_indexed(&mut layout).await;
+        key(&mut layout, KeyCode::Down);
+        assert_eq!(layout.selected_file_row().unwrap().path, "logo.bin");
+        assert_eq!(layout.focus, FocusArea::Search, "the bar keeps focus");
+        wait_previewed(&mut layout, "logo.bin").await;
+
+        key(&mut layout, KeyCode::Up);
+        assert_eq!(layout.selected_file_row().unwrap().path, "lib/main.dart");
+        key(&mut layout, KeyCode::Enter);
+        assert_eq!(layout.focus, FocusArea::Main);
+        // Esc in the preview goes back to the bar, then out of the mode.
+        key(&mut layout, KeyCode::Esc);
+        assert_eq!(layout.focus, FocusArea::Search);
+        assert!(layout.is_creating_bookmark());
+        key(&mut layout, KeyCode::Esc);
+        assert!(!layout.is_creating_bookmark());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m_bookmarks_the_function_at_the_cursor_and_opens_it() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        open_file(&mut layout, "main", "lib/main.dart").await;
+
+        // Line 7 (`return 'Hello $name';`): the landmark around it is the
+        // `Greeter` class. (A top-level Dart function's body is a sibling of
+        // its signature, not inside it, so no landmark encloses `add`'s body.)
+        for _ in 0..6 {
+            key(&mut layout, KeyCode::Char('j'));
+        }
+        key(&mut layout, KeyCode::Char('m'));
+
+        assert!(!layout.is_creating_bookmark(), "creating leaves the mode");
+        let db = layout.workspace.db_for(Some(&root.to_string_lossy()));
+        let bookmarks = db.list_bookmarks(&Default::default()).unwrap();
+        assert_eq!(bookmarks.len(), 1, "one bookmark created");
+        let bookmark = &bookmarks[0];
+        assert_eq!(bookmark.file_path, "lib/main.dart");
+        assert!(bookmark.query.contains("Greeter"), "the enclosing type: {}", bookmark.query);
+        assert!(db.list_collections().unwrap().is_empty(), "standalone");
+
+        // On the new bookmark, in the Bookmarks tab, with the preview focused.
+        assert_eq!(layout.focus, FocusArea::Main);
+        assert_eq!(layout.right_pane.active_bookmark_id.as_deref(), Some(bookmark.id.as_str()));
+        assert_eq!(layout.active_content_tab(), Some(ContentTab::Bookmarks));
+        let selected = layout
+            .left_pane
+            .content_panel
+            .active_panel()
+            .and_then(|p| p.selected())
+            .and_then(|i| i.user_data.clone());
+        assert_eq!(selected.as_deref(), Some(bookmark.id.as_str()));
+        let toast = layout.take_pending_notification().expect("toast");
+        assert!(
+            toast.success && toast.message.starts_with("Bookmarked lib/main.dart:5-9"),
+            "{}",
+            toast.message
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m_with_a_visual_selection_bookmarks_the_selected_code() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        open_file(&mut layout, "main", "lib/main.dart").await;
+
+        // `String greet(...)` through `return ...;`, inside `Greeter`.
+        for _ in 0..5 {
+            key(&mut layout, KeyCode::Char('j'));
+        }
+        key(&mut layout, KeyCode::Char('v'));
+        key(&mut layout, KeyCode::Char('j'));
+        key(&mut layout, KeyCode::Char('m'));
+
+        let db = layout.workspace.db_for(Some(&root.to_string_lossy()));
+        let bookmarks = db.list_bookmarks(&Default::default()).unwrap();
+        assert_eq!(bookmarks.len(), 1);
+        assert!(bookmarks[0].query.contains("greet"), "{}", bookmarks[0].query);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m_is_blocked_without_a_grammar_and_on_binaries() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        open_file(&mut layout, "zzz", "notes.zzz").await;
+        key(&mut layout, KeyCode::Char('m'));
+        assert!(layout.is_creating_bookmark(), "still in the mode");
+        let toast = layout.take_pending_notification().expect("toast");
+        assert!(
+            !toast.success && toast.message.contains("No grammar for `.zzz`"),
+            "{}",
+            toast.message
+        );
+
+        key(&mut layout, KeyCode::Esc);
+        layout.left_pane.file_search.clear();
+        type_str(&mut layout, "logo");
+        key(&mut layout, KeyCode::Enter);
+        wait_previewed(&mut layout, "logo.bin").await;
+        key(&mut layout, KeyCode::Char('m'));
+        let toast = layout.take_pending_notification().expect("toast");
+        assert!(toast.message.contains("Binary"), "{}", toast.message);
+
+        let db = layout.workspace.db_for(Some(&root.to_string_lossy()));
+        assert!(db.list_bookmarks(&Default::default()).unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_bookmark_lands_in_the_repo_the_file_is_from() {
+        let root_a = git_repo();
+        let root_b = git_repo();
+        let mut layout = layout_on(&root_a);
+        layout.workspace.set_scope(&[root_a.clone(), root_b.clone()]).unwrap();
+        layout.after_scope_change();
+
+        key(&mut layout, KeyCode::Char('f'));
+        wait_indexed(&mut layout).await;
+        assert_eq!(listed_files(&layout).len(), 6, "both repos' files");
+        let name_b = root_b.file_name().unwrap().to_string_lossy().to_string();
+        type_str(&mut layout, &format!("{name_b} main"));
+        let picked = layout.selected_file_row().expect("a match");
+        assert_eq!(picked.repo_root, root_b.to_string_lossy());
+        key(&mut layout, KeyCode::Enter);
+        wait_previewed(&mut layout, "lib/main.dart").await;
+        key(&mut layout, KeyCode::Char('j'));
+        key(&mut layout, KeyCode::Char('m'));
+
+        let count = |root: &Path| {
+            layout
+                .workspace
+                .db_for(Some(&root.to_string_lossy()))
+                .list_bookmarks(&Default::default())
+                .unwrap()
+                .len()
+        };
+        assert_eq!(count(&root_b), 1, "in repo B");
+        assert_eq!(count(&root_a), 0, "not in repo A");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_stacked_layout_drops_the_filters_too() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        layout.layout_mode = super::super::LayoutMode::Portrait;
+        key(&mut layout, KeyCode::Char('f'));
+        wait_indexed(&mut layout).await;
+        let screen = render(&layout);
+        assert!(screen.contains("Files"), "{screen}");
+        assert!(!screen.contains("Tags"), "{screen}");
+        // Tab walks search, Context and Files, never the hidden Filters.
+        for _ in 0..6 {
+            key(&mut layout, KeyCode::Tab);
+            assert_ne!(layout.focus, FocusArea::FiltersPanel);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_browse_search_that_would_hide_the_bookmark_is_cleared() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        layout.left_pane.search.set_query("nothing matches this");
+        open_file(&mut layout, "main", "lib/main.dart").await;
+        for _ in 0..6 {
+            key(&mut layout, KeyCode::Char('j'));
+        }
+        key(&mut layout, KeyCode::Char('m'));
+        assert!(layout.left_pane.search.query().is_empty());
+        let listed = layout
+            .left_pane
+            .content_panel
+            .active_panel()
+            .map(|p| p.all_items().len())
+            .unwrap_or_default();
+        assert_eq!(listed, 1, "the new bookmark is listed");
+    }
+}

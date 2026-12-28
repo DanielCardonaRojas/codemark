@@ -27,6 +27,11 @@ pub struct SearchBar {
     placeholder: String,
     /// Whether the search bar is focused
     focused: bool,
+    /// Whether the FTS/Sem mode control (and its Ctrl+S toggle) is hidden:
+    /// the file filter of bookmark creation mode has no modes. Only semantic
+    /// builds have the control to hide.
+    #[cfg_attr(not(feature = "semantic"), allow(dead_code))]
+    modes_hidden: bool,
     /// Cursor position
     cursor: usize,
     /// Current filter mode
@@ -59,6 +64,7 @@ impl SearchBar {
             focused: false,
             cursor: 0,
             mode: SearchMode::Fts,
+            modes_hidden: false,
             last_area: std::cell::Cell::new(Rect::default()),
             error_message: None,
             loading: false,
@@ -67,6 +73,12 @@ impl SearchBar {
     }
 
     /// Get the last rendered area.
+    /// A search bar without the FTS/Sem control, showing `placeholder` while
+    /// empty: the live filter of bookmark creation mode.
+    pub fn filter_only(placeholder: impl Into<String>) -> Self {
+        Self { placeholder: placeholder.into(), modes_hidden: true, ..Self::new() }
+    }
+
     pub fn last_area(&self) -> Rect {
         self.last_area.get()
     }
@@ -196,7 +208,7 @@ impl SearchBar {
         // is compiled in. Without it there is nothing to switch between, so the
         // control is not drawn and the query takes the full width.
         #[cfg(feature = "semantic")]
-        let control_width = 13usize; // "[ FTS | Sem ]".len()
+        let control_width = if self.modes_hidden { 0usize } else { 13usize }; // "[ FTS | Sem ]".len()
         #[cfg(not(feature = "semantic"))]
         let control_width = 0usize;
 
@@ -232,7 +244,7 @@ impl SearchBar {
         // Render the segmented control right-aligned (semantic builds only).
         let control_x = area.right().saturating_sub(control_width as u16 + 1);
         #[cfg(feature = "semantic")]
-        {
+        if !self.modes_hidden {
             let normal_style = Style::default().fg(crate::theme::palette().dim);
             let active_style = if self.focused {
                 Style::default().fg(crate::theme::palette().accent).add_modifier(Modifier::BOLD)
@@ -349,7 +361,8 @@ impl Component for SearchBar {
                 #[cfg(feature = "semantic")]
                 ratatui::crossterm::event::KeyCode::Char('s')
                 | ratatui::crossterm::event::KeyCode::Char('S')
-                    if key.modifiers.contains(ratatui::crossterm::event::KeyModifiers::CONTROL) =>
+                    if key.modifiers.contains(ratatui::crossterm::event::KeyModifiers::CONTROL)
+                        && !self.modes_hidden =>
                 {
                     self.cycle_mode();
                     true

@@ -1,6 +1,7 @@
 pub mod branches;
 pub mod checkout;
 pub mod context;
+pub mod files;
 pub mod forge;
 pub mod remote;
 

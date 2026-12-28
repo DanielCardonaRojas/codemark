@@ -341,6 +341,13 @@ impl RegistryClient {
         Ok(index)
     }
 
+    /// The index last cached on disk, however old, without touching the
+    /// network. `None` when nothing was ever cached. For hints that may be
+    /// stale, such as naming the grammar a file's extension needs.
+    pub fn cached_index(&self) -> Option<RegistryIndex> {
+        self.read_cached_index(Duration::MAX)
+    }
+
     fn read_cached_index(&self, max_age: Duration) -> Option<RegistryIndex> {
         let path = self.index_cache_path();
         let meta = std::fs::metadata(&path).ok()?;

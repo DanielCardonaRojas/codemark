@@ -91,6 +91,20 @@ pub struct ReloadOutcome {
     pub redraw: bool,
 }
 
+/// What the right pane showed, by the `active_*` fields a refresh reloads
+/// it from (see [`RightPane::active_snapshot`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ActiveSnapshot {
+    bookmark_id: Option<String>,
+    tour_name: Option<String>,
+    remote_tour_id: Option<String>,
+    repo_root: Option<String>,
+    overview_active: bool,
+    collection_id: Option<String>,
+    collection_source: Option<String>,
+    pager_current: usize,
+}
+
 pub struct RightPane {
     /// Steps tabbed panel (Steps/Info)
     pub steps: TabbedPanel,
@@ -1577,6 +1591,58 @@ impl RightPane {
 
         // Still call update_preview for any additional side effects
         self.update_preview(db);
+    }
+
+    /// What the pane shows, as the `active_*` fields a panel refresh reloads it
+    /// from. Bookmark creation mode takes this on entry and puts it back on
+    /// leaving, so the refresh that follows reopens what was on screen.
+    pub fn active_snapshot(&self) -> ActiveSnapshot {
+        ActiveSnapshot {
+            bookmark_id: self.active_bookmark_id.clone(),
+            tour_name: self.active_tour_name.clone(),
+            remote_tour_id: self.active_remote_tour_id.clone(),
+            repo_root: self.active_repo_root.clone(),
+            overview_active: self.overview_active,
+            collection_id: self.active_collection_id.clone(),
+            collection_source: self.active_collection_source.clone(),
+            pager_current: self.pager_current,
+        }
+    }
+
+    /// Put back an [`ActiveSnapshot`]. Only the fields: the caller refreshes
+    /// the panels to load what they name.
+    pub fn restore_active(&mut self, snapshot: ActiveSnapshot) {
+        self.active_bookmark_id = snapshot.bookmark_id;
+        self.active_tour_name = snapshot.tour_name;
+        self.active_remote_tour_id = snapshot.remote_tour_id;
+        self.active_repo_root = snapshot.repo_root;
+        self.overview_active = snapshot.overview_active;
+        self.active_collection_id = snapshot.collection_id;
+        self.active_collection_source = snapshot.collection_source;
+        self.pager_current = snapshot.pager_current;
+    }
+
+    /// Show a plain file, belonging to no bookmark: bookmark creation mode's
+    /// preview. Clears whatever was shown (bookmark, steps, overview) and puts
+    /// the cursor on the first line, with `details_markdown` in the Details
+    /// pane.
+    pub fn show_file(
+        &mut self,
+        db: &Database,
+        code: String,
+        extension: String,
+        header: String,
+        details_markdown: String,
+    ) {
+        self.clear_preview_state(db);
+        self.steps.tabs.set_selected(0);
+        if let Some(preview) = self.steps.get_step_preview_mut() {
+            preview.set_code_keyed(code, extension);
+            preview.set_file_header(Some(header));
+            preview.jump_to_line(0);
+        }
+        self.set_details_and_comments(details_markdown, String::new());
+        self.show_details_tab();
     }
 
     /// Load a live collection overview for the given collection ID.

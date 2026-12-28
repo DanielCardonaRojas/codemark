@@ -772,6 +772,24 @@ impl TabbedPanel {
         }
     }
 
+    /// The Files list of bookmark creation mode, drawn in place of the Content
+    /// panel (and answering to its `3` key) while the mode is on. Filled by
+    /// the file finder.
+    pub fn new_files() -> Self {
+        Self {
+            tabs: TabSelection::new(vec![Tab::new("Files")]),
+            panels: vec![TabContent::List(Panel::new("").bordered(false))],
+            focused: false,
+            last_area: std::cell::Cell::new(Rect::default()),
+            pending_selection_change: std::cell::Cell::new(None),
+            tab_changed: std::cell::Cell::new(false),
+            sort_changed: std::cell::Cell::new(false),
+            pane_number: Some(3),
+            health_label: std::cell::Cell::new(None),
+            linked: false,
+        }
+    }
+
     /// Create steps/info/query tabs for right pane.
     pub fn new_steps_info(_db: &Database) -> Self {
         use crate::component::CodePreview;

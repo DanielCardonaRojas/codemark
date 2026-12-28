@@ -1,0 +1,119 @@
+//! Listing the files a repository tracks.
+//!
+//! Front ends that let the user pick a file to bookmark (the TUI's bookmark
+//! creation mode) list what `git ls-files` would: the entries of the index.
+//! Reading the index through `git2` avoids spawning a subprocess per repo.
+
+use crate::error::{Error, Result};
+use std::path::Path;
+
+/// The file mode git records for a submodule (a "gitlink").
+const GITLINK_MODE: u32 = 0o160000;
+
+/// Repo-relative paths of the files in `repo_root`'s git index, sorted.
+///
+/// Submodules are skipped: their entry is a commit, not a file. A path can
+/// appear once per merge stage while a conflict is unresolved; it is listed
+/// once. Files deleted from the working tree but still staged are included
+/// (the caller decides what to do when it can't read one).
+pub fn tracked_files(repo_root: &Path) -> Result<Vec<String>> {
+    let repo = git2::Repository::open(repo_root)
+        .map_err(|e| Error::Git(format!("opening {}: {e}", repo_root.display())))?;
+    let index = repo.index().map_err(|e| Error::Git(format!("reading the index: {e}")))?;
+    let mut files: Vec<String> = index
+        .iter()
+        .filter(|entry| entry.mode != GITLINK_MODE)
+        .filter_map(|entry| String::from_utf8(entry.path).ok())
+        .collect();
+    files.sort();
+    files.dedup();
+    tracing::debug!(
+        target: "codemark::git",
+        repo = %repo_root.display(),
+        count = files.len(),
+        "listed tracked files"
+    );
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn commit_all(repo: &git2::Repository) {
+        let mut index = repo.index().unwrap();
+        index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("t", "t@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[]).unwrap();
+    }
+
+    #[test]
+    fn lists_tracked_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(dir.path().join("README.md"), "hi").unwrap();
+        fs::write(dir.path().join(".gitignore"), "target/\n").unwrap();
+        commit_all(&repo);
+
+        // Untracked and ignored files are not listed.
+        fs::write(dir.path().join("notes.txt"), "untracked").unwrap();
+        fs::create_dir_all(dir.path().join("target")).unwrap();
+        fs::write(dir.path().join("target/out.rs"), "ignored").unwrap();
+
+        let files = tracked_files(dir.path()).unwrap();
+        assert_eq!(files, vec![".gitignore", "README.md", "src/main.rs"]);
+    }
+
+    #[test]
+    fn keeps_a_staged_file_deleted_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        fs::write(dir.path().join("gone.rs"), "fn f() {}").unwrap();
+        commit_all(&repo);
+        fs::remove_file(dir.path().join("gone.rs")).unwrap();
+
+        assert_eq!(tracked_files(dir.path()).unwrap(), vec!["gone.rs"]);
+    }
+
+    #[test]
+    fn skips_submodule_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        fs::write(dir.path().join("lib.rs"), "").unwrap();
+        commit_all(&repo);
+        // A gitlink entry, as `git submodule add` stages.
+        let mut index = repo.index().unwrap();
+        let head = repo.head().unwrap().target().unwrap();
+        index
+            .add(&git2::IndexEntry {
+                ctime: git2::IndexTime::new(0, 0),
+                mtime: git2::IndexTime::new(0, 0),
+                dev: 0,
+                ino: 0,
+                mode: GITLINK_MODE,
+                uid: 0,
+                gid: 0,
+                file_size: 0,
+                id: head,
+                flags: 0,
+                flags_extended: 0,
+                path: b"vendor/dep".to_vec(),
+            })
+            .unwrap();
+        index.write().unwrap();
+
+        assert_eq!(tracked_files(dir.path()).unwrap(), vec!["lib.rs"]);
+    }
+
+    #[test]
+    fn errors_outside_a_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(tracked_files(dir.path()).is_err());
+    }
+}

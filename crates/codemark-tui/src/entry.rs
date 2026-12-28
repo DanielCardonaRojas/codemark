@@ -225,6 +225,10 @@ async fn run_app(startup: crate::startup::StartupOptions) -> Result<Option<i32>>
 
     // Create the browser layout
     let mut layout = BrowserLayout::new(db, event_handler);
+    // Bookmark creation mode names missing grammars from the cached index.
+    if let Ok(client) = &registry_client {
+        layout.set_registry_client(client.clone());
+    }
 
     // Notification state (message, type, when it was shown)
     let mut notification: Option<(String, NotificationType, Instant)> = None;

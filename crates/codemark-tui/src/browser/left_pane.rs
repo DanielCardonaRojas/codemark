@@ -34,6 +34,19 @@ fn render_section(panel: &TabbedPanel, area: Rect, buf: &mut Buffer) {
     }
 }
 
+/// What the left pane is for: browsing bookmarks and collections, or picking
+/// a file to bookmark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LeftMode {
+    /// Search, Context, Filters and Content (Bookmarks/Collections/Tours).
+    #[default]
+    Browse,
+    /// Bookmark creation mode: the file filter, Context, and the Files list.
+    /// The browse-mode search bar and panels are kept untouched underneath so
+    /// leaving the mode shows them exactly as they were.
+    CreateBookmark,
+}
+
 /// Left sidebar containing search and three tabbed panels.
 pub struct LeftPane {
     /// Search bar component
@@ -44,6 +57,13 @@ pub struct LeftPane {
     pub filters_panel: TabbedPanel,
     /// Content panel (Bookmarks/Collections/Tours)
     pub content_panel: TabbedPanel,
+    /// Browsing, or creating a bookmark (see [`LeftMode`]).
+    pub mode: LeftMode,
+    /// The file filter shown in place of [`Self::search`] in creation mode.
+    pub file_search: SearchBar,
+    /// The Files list shown in place of [`Self::content_panel`] in creation
+    /// mode.
+    pub files_panel: TabbedPanel,
     /// Section height configurations
     pub context_config: SectionConfig,
     pub filters_config: SectionConfig,
@@ -64,11 +84,39 @@ impl LeftPane {
             context_panel: TabbedPanel::new_repos_accounts(db, registry),
             filters_panel: TabbedPanel::new_tags_branches(db, initial_tab),
             content_panel: TabbedPanel::new_tours_collections_bookmarks(db, order),
+            mode: LeftMode::Browse,
+            file_search: SearchBar::filter_only("Find a file to bookmark…"),
+            files_panel: TabbedPanel::new_files(),
             context_config: SectionConfig::new(7, 9),
             filters_config: SectionConfig::new(7, 9),
             resize_mode: LeftPaneSize::Regular,
             last_resizable_focus: FocusArea::ContentPanel,
         }
+    }
+
+    /// Whether bookmark creation mode is on.
+    pub fn is_creating(&self) -> bool {
+        self.mode == LeftMode::CreateBookmark
+    }
+
+    /// The search bar on screen: the file filter in creation mode.
+    pub fn search_bar(&self) -> &SearchBar {
+        if self.is_creating() { &self.file_search } else { &self.search }
+    }
+
+    /// The search bar on screen, mutably.
+    pub fn search_bar_mut(&mut self) -> &mut SearchBar {
+        if self.is_creating() { &mut self.file_search } else { &mut self.search }
+    }
+
+    /// The list under the Context panel: the Files list in creation mode.
+    pub fn content(&self) -> &TabbedPanel {
+        if self.is_creating() { &self.files_panel } else { &self.content_panel }
+    }
+
+    /// The list under the Context panel, mutably.
+    pub fn content_mut(&mut self) -> &mut TabbedPanel {
+        if self.is_creating() { &mut self.files_panel } else { &mut self.content_panel }
     }
 
     /// Set the resize mode for the left pane.
@@ -107,6 +155,8 @@ impl LeftPane {
         self.context_panel.invalidate_area();
         self.filters_panel.invalidate_area();
         self.content_panel.invalidate_area();
+        self.file_search.invalidate_area();
+        self.files_panel.invalidate_area();
     }
 
     /// Render the left pane.
@@ -135,7 +185,7 @@ impl LeftPane {
                         // bar is hidden and the panel takes the full height.
                         self.context_panel.render(area, buf);
                     }
-                    FocusArea::FiltersPanel => {
+                    FocusArea::FiltersPanel if !self.is_creating() => {
                         // Tags/Branches are filtered, not searched, so the search bar
                         // is hidden and the panel takes the full height.
                         self.filters_panel.render(area, buf);
@@ -146,8 +196,8 @@ impl LeftPane {
                             .direction(Direction::Vertical)
                             .constraints([Constraint::Length(3), Constraint::Min(0)])
                             .split(area);
-                        self.search.render(chunks[0], buf);
-                        self.content_panel.render(chunks[1], buf);
+                        self.search_bar().render(chunks[0], buf);
+                        self.content().render(chunks[1], buf);
                     }
                     _ => {
                         // Fallback: render everything normally
@@ -171,8 +221,9 @@ impl LeftPane {
     /// in the portrait layout; in a too-short landscape pane it collapses too
     /// while it isn't focused.
     fn render_all(&self, area: Rect, buf: &mut Buffer, force_squash: bool) {
-        let regular_height =
-            SEARCH_ROWS + self.context_config.min + self.filters_config.min + MIN_CONTENT_ROWS;
+        // Creation mode has no Filters panel.
+        let filters_min = if self.is_creating() { 0 } else { self.filters_config.min };
+        let regular_height = SEARCH_ROWS + self.context_config.min + filters_min + MIN_CONTENT_ROWS;
         if force_squash {
             self.render_squashed(area, buf, Some(STACKED_SECTION_ROWS));
             return;
@@ -189,7 +240,9 @@ impl LeftPane {
             self.context_config.min
         };
 
-        let p2_height = if self.filters_panel.focused {
+        let p2_height = if self.is_creating() {
+            0
+        } else if self.filters_panel.focused {
             self.filters_config.max
         } else {
             self.filters_config.min
@@ -206,10 +259,12 @@ impl LeftPane {
             ])
             .split(area);
 
-        self.search.render(chunks[0], buf);
+        self.search_bar().render(chunks[0], buf);
         self.context_panel.render(chunks[1], buf);
-        self.filters_panel.render(chunks[2], buf);
-        self.content_panel.render(chunks[3], buf);
+        if !self.is_creating() {
+            self.filters_panel.render(chunks[2], buf);
+        }
+        self.content().render(chunks[3], buf);
     }
 
     /// Height of the lists column in the stacked (portrait) layout: the framed
@@ -220,14 +275,16 @@ impl LeftPane {
     /// rows, collapsing it saved little, and it keeps search prominent. It
     /// also keeps the column a constant height as focus moves.
     pub fn stacked_height(&self) -> u16 {
-        SEARCH_ROWS + STACKED_SECTION_ROWS + 2
+        // One title bar fewer in creation mode: there is no Filters panel.
+        let title_bars = if self.is_creating() { 1 } else { 2 };
+        SEARCH_ROWS + STACKED_SECTION_ROWS + title_bars
     }
 
     /// The search bar's height in the squashed layout: always framed in the
     /// portrait layout (`active_rows` fixed), otherwise a title bar unless it
     /// has focus.
     fn search_rows_squashed(&self, active_rows: Option<u16>) -> u16 {
-        if active_rows.is_some() || self.search.is_focused() { SEARCH_ROWS } else { 1 }
+        if active_rows.is_some() || self.search_bar().is_focused() { SEARCH_ROWS } else { 1 }
     }
 
     /// The squashed layout of [`Self::render_all`].
@@ -237,13 +294,16 @@ impl LeftPane {
     /// every section, where the column is the full terminal height.
     fn render_squashed(&self, area: Rect, buf: &mut Buffer, active_rows: Option<u16>) {
         // The search bar drives the Content list, so typing a query shows it.
+        let creating = self.is_creating();
         let active = match self.last_resizable_focus {
-            _ if self.search.is_focused() => FocusArea::ContentPanel,
+            _ if self.search_bar().is_focused() => FocusArea::ContentPanel,
             FocusArea::ContextPanel => FocusArea::ContextPanel,
-            FocusArea::FiltersPanel => FocusArea::FiltersPanel,
+            FocusArea::FiltersPanel if !creating => FocusArea::FiltersPanel,
             _ => FocusArea::ContentPanel,
         };
         let height = |section: FocusArea| match (section == active, active_rows) {
+            // Creation mode has no Filters panel, not even a title bar.
+            _ if creating && section == FocusArea::FiltersPanel => Constraint::Length(0),
             (true, Some(rows)) => Constraint::Length(rows),
             (true, None) => Constraint::Min(0),
             (false, _) => Constraint::Length(1),
@@ -264,13 +324,15 @@ impl LeftPane {
             .split(area);
 
         if search_rows < SEARCH_ROWS {
-            self.search.render_collapsed(chunks[0], buf);
+            self.search_bar().render_collapsed(chunks[0], buf);
         } else {
-            self.search.render(chunks[0], buf);
+            self.search_bar().render(chunks[0], buf);
         }
         render_section(&self.context_panel, chunks[1], buf);
-        render_section(&self.filters_panel, chunks[2], buf);
-        render_section(&self.content_panel, chunks[3], buf);
+        if !creating {
+            render_section(&self.filters_panel, chunks[2], buf);
+        }
+        render_section(self.content(), chunks[3], buf);
     }
 
     /// Handle an event.
@@ -278,11 +340,21 @@ impl LeftPane {
         if matches!(event, Event::Mouse(_)) {
             // For mouse events, check ALL panels to allow scrolling any hovered pane.
             // Use bitwise OR to avoid short-circuiting.
+            if self.is_creating() {
+                let h1 = self.file_search.handle_event(event);
+                let h2 = self.context_panel.handle_event(event);
+                let h4 = self.files_panel.handle_event(event);
+                return h1 || h2 || h4;
+            }
             let h1 = self.search.handle_event(event);
             let h2 = self.context_panel.handle_event(event);
             let h3 = self.filters_panel.handle_event(event);
             let h4 = self.content_panel.handle_event(event);
             h1 || h2 || h3 || h4
+        } else if self.is_creating() {
+            self.file_search.handle_event(event)
+                || self.context_panel.handle_event(event)
+                || self.files_panel.handle_event(event)
         } else {
             // Keyboard events can short-circuit for efficiency.
             self.search.handle_event(event)

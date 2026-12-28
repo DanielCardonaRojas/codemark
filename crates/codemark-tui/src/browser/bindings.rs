@@ -26,6 +26,9 @@ impl BrowserLayout {
         if self.has_active_dialog() {
             return vec![("←/→", "Select button"), ("Enter", "Activate"), ("Esc", "Cancel")];
         }
+        if self.finder.is_some() {
+            return self.finder_help_bindings();
+        }
 
         let mut bindings = vec![
             ("q", "Quit"),
@@ -34,6 +37,7 @@ impl BrowserLayout {
             ("Tab", "Cycle focus"),
             ("Esc", "Back/Cancel"),
             ("s", "Focus search"),
+            ("f", "New bookmark (find a file)"),
             ("/", "Filter list / search preview"),
             ("[", "Previous tab"),
             ("]", "Next tab"),
@@ -266,6 +270,9 @@ impl BrowserLayout {
                 KeyBinding::new("Esc", "Cancel"),
             ];
         }
+        if self.finder.is_some() {
+            return self.finder_context_bindings();
+        }
 
         // Context-specific bindings first (most relevant), then globals.
         let mut bindings: Vec<KeyBinding> = Vec::new();
@@ -423,6 +430,7 @@ impl BrowserLayout {
         // `s` Search is omitted while the bar is focused, where the key types.
         if self.focus != FocusArea::Search {
             bindings.push(KeyBinding::new("s", "Search").with_priority(58));
+            bindings.push(KeyBinding::new("f", "New bookmark").with_priority(57));
         }
         let slash = if self.focus == FocusArea::Main { "Find" } else { "Filter" };
         bindings.push(KeyBinding::new("/", slash).with_priority(60));

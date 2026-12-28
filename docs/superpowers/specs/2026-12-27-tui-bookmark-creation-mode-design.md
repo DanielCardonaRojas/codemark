@@ -1,7 +1,13 @@
 # TUI bookmark creation mode and collection-membership marker
 
 Date: 2026-12-27
-Status: approved design, not yet implemented
+Status: Part 2 implemented (#393); Part 1 (#392) not yet.
+
+> **Key change while implementing Part 2:** the bookmark key is **`m`**, not `b`.
+> In the code preview `b` is already the vim back-a-word motion while the
+> column cursor or a visual selection is active, which is exactly when a
+> range is being picked. `m` (vim's "set mark") is free there. Read every `b`
+> below as `m`.
 
 ## Problem
 
@@ -172,11 +178,14 @@ type for a cursor.
 3. **Preview (background).** Read `<repo_root>/<path>` from the working tree.
    Check for binary content (a NUL byte in the first 8 KB). Resolve the
    language. Results that are no longer the active request are dropped.
-4. **`b` (background).** Call `create_from_source` on
+4. **`b` (on the UI thread, like the comment flow's offer-bookmark).** One
+   parse and one insert: call `create_from_source` on
    `workspace.db_for(repo_root)` with `source` = the displayed text,
-   `commit_hash` = HEAD, `is_dirty` from that file's git status,
-   `branch: None`, `collection: None`, `created_by: "user"`. Return
-   `BookmarkCreated { repo_root, id, is_new }` and handle it as in "After `b`".
+   `commit_hash` = HEAD, `is_dirty` = whether the displayed text differs from
+   the file at HEAD, `branch: None`, `collection: None`, `created_by` = the
+   comment author (`CODEMARK_IDENTITY_NAME`, else git `user.name`, else
+   `user`), and `repo_id` from the DB's repo row for that root. Then handle
+   it as in "After `b`".
 5. **Repo set changes while in mode.** Bump the generation and re-index.
 
 ### Errors
