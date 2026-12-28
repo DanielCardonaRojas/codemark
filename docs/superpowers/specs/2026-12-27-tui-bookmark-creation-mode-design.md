@@ -87,7 +87,7 @@ creation mode**:
 | Repos panel | Repos / Owners / Auth | Kept. Checking or unchecking repos re-indexes the file list |
 | Tags / Branches | shown | Hidden; its rows go to the file list |
 | Content panel | Bookmarks / Collections / Tours | **Files** list |
-| Right pane | bookmark or step preview | Live preview of the selected file |
+| Right pane | bookmark or step preview | Live preview of the selected file: one "File" tab, no Info/Query tabs, no Details pane |
 
 The Files list holds every file in the git index of every checked repo,
 except a built-in exclusion list (images, fonts, audio/video, archives, office

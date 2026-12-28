@@ -137,7 +137,9 @@ nobody bookmarks: images, fonts, media, archives, office documents, compiled
 code, databases, lockfiles and `.codemark/`. Add your own patterns with
 `[tui] finder_exclude` (see [Configuration](./configuration.md#tui)). With more than one
 repo checked, each row shows its repo, and typing a repo's name narrows the
-list to it. The right pane previews the selected file as you move.
+list to it. The right pane previews the selected file as you move, showing
+only its code: a single **File** tab, without the Info and Query tabs or the
+Details pane. If you had the preview full screen, `Esc` brings that back.
 
 | Key | Where | Action |
 |-----|-------|--------|
@@ -158,7 +160,7 @@ search or filter that would hide the new bookmark. Pressing `f` again starts
 the next bookmark. If an identical bookmark already exists, it is reused.
 
 A file with no installed grammar is still listed, tagged `no grammar` (or `no
-<language> grammar` when the grammar registry knows its extension). Its preview
+<language> grammar` when the grammar registry knows its extension). The preview's header
 says how to install the grammar, and `m` stays blocked until you do. Binary
 files and files that are tracked but deleted on disk can't be bookmarked
 either.

@@ -219,6 +219,21 @@ pub enum FileContent {
 pub struct FinderFile {
     pub row: FinderRow,
     pub content: FileContent,
+    /// The file as of the read, for `m` to tell it changed since.
+    pub stamp: Option<FileStamp>,
+}
+
+/// What `stat` says of a file: enough to tell it was written to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self { len: meta.len(), modified: meta.modified().ok() }
+    }
 }
 
 /// Bookmark creation mode's state, present while the mode is on.
@@ -248,8 +263,16 @@ pub(super) struct FinderState {
 /// What browse mode showed when creation mode started.
 struct SavedBrowse {
     focus: FocusArea,
-    left_pane_size: LeftPaneSize,
+    sizes: PaneSizes,
     right: ActiveSnapshot,
+}
+
+/// The `+`/`-` pane sizes. Focusing the search bar resets the preview's.
+#[derive(Clone, Copy)]
+struct PaneSizes {
+    left: LeftPaneSize,
+    right: super::RightPaneSize,
+    details: super::DetailsPaneSize,
 }
 
 /// Indices into `rows` of the files matching `query`, best first, at most
@@ -319,16 +342,22 @@ fn file_item(row: &FinderRow, index: usize, multi_repo: bool) -> PanelItem {
 
 /// The line the preview shows above the code: the path, with the repo name
 /// when several repos are checked.
-fn file_header(row: &FinderRow, multi_repo: bool) -> String {
-    if multi_repo {
+fn file_header(file: &FinderFile, multi_repo: bool) -> String {
+    let row = &file.row;
+    let name = if multi_repo {
         format!("{} › {}", repo_name(&row.repo_root), row.path)
     } else {
         row.path.clone()
+    };
+    // With no Details pane in the mode, what can't be bookmarked shows here.
+    match blocker(file) {
+        Some(why) => format!("{name} · {why}"),
+        None => name,
     }
 }
 
 /// What can't be bookmarked about `file`, if anything: the message for the
-/// Details pane and the `m` toast.
+/// preview's header and the `m` toast.
 fn blocker(file: &FinderFile) -> Option<String> {
     match &file.content {
         FileContent::NotFound => {
@@ -358,20 +387,6 @@ fn blocker(file: &FinderFile) -> Option<String> {
             ))
         }
     }
-}
-
-/// The Details pane while a file is previewed: what can be done here.
-fn file_details_markdown(file: &FinderFile) -> String {
-    let mut md = format!("## New bookmark\n\n`{}`\n\n", file.row.path);
-    match blocker(file) {
-        Some(why) => md.push_str(&format!("> {why}\n")),
-        None => md.push_str(
-            "Move the cursor into the code to bookmark and press `m` to bookmark the \
-             function or type around it, or select a range with `v` first.\n\n\
-             `Esc` goes back to the file list.\n",
-        ),
-    }
-    md
 }
 
 /// Whether `path` may be opened for the preview: it must resolve (through
@@ -404,6 +419,7 @@ fn check_target(repo_root: &Path, path: &Path) -> Result<(), FileContent> {
 fn read_file(row: FinderRow) -> FinderFile {
     use std::io::Read;
     let path = Path::new(&row.repo_root).join(&row.path);
+    let mut stamp = None;
     let content = match check_target(Path::new(&row.repo_root), &path) {
         Err(content) => content,
         Ok(()) => match std::fs::File::open(&path) {
@@ -417,7 +433,8 @@ fn read_file(row: FinderRow) -> FinderFile {
                     FileContent::Unreadable("not a regular file".to_string())
                 }
                 Ok(meta) if meta.len() > MAX_PREVIEW_BYTES => FileContent::TooLarge(meta.len()),
-                Ok(_) => {
+                Ok(meta) => {
+                    stamp = Some(FileStamp::of(&meta));
                     // Bounded too: the file may grow after the size check.
                     let mut bytes = Vec::new();
                     match file.take(MAX_PREVIEW_BYTES + 1).read_to_end(&mut bytes) {
@@ -437,7 +454,7 @@ fn read_file(row: FinderRow) -> FinderFile {
             },
         },
     };
-    FinderFile { row, content }
+    FinderFile { row, content, stamp }
 }
 
 /// List the tracked files of every repo in `roots` (on a background thread),
@@ -505,7 +522,11 @@ impl BrowserLayout {
         self.step_preview_dirty = false;
         let saved = SavedBrowse {
             focus: self.focus,
-            left_pane_size: self.left_pane_size,
+            sizes: PaneSizes {
+                left: self.left_pane_size,
+                right: self.right_pane_size,
+                details: self.details_pane_size,
+            },
             right: self.right_pane.active_snapshot(),
         };
         self.finder = Some(FinderState {
@@ -524,6 +545,7 @@ impl BrowserLayout {
         self.left_pane.file_search.clear();
         self.left_pane_size = LeftPaneSize::Regular;
         self.show_files(Vec::new());
+        self.right_pane.set_file_only(true);
         self.show_no_file();
         self.spawn_finder_index();
         self.set_focus(FocusArea::Search);
@@ -535,9 +557,7 @@ impl BrowserLayout {
             self.workspace.focus_db(),
             String::new(),
             String::new(),
-            "No file selected".to_string(),
-            "## New bookmark\n\nType to find a file, then press `Enter` to move into it.\n"
-                .to_string(),
+            "No file selected: type to find one".to_string(),
         );
     }
 
@@ -720,10 +740,9 @@ impl BrowserLayout {
             FileContent::Text(text) => text.clone(),
             _ => String::new(),
         };
-        let header = file_header(&file.row, multi_repo);
-        let details = file_details_markdown(file);
+        let header = file_header(file, multi_repo);
         let db = self.workspace.db_for(Some(&file.row.repo_root));
-        self.right_pane.show_file(db, code, file.row.extension().to_string(), header, details);
+        self.right_pane.show_file(db, code, file.row.extension().to_string(), header);
     }
 
     /// The grammar `I` should offer to install: the previewed file's, when it
@@ -758,18 +777,34 @@ impl BrowserLayout {
         let Some(finder) = self.leave_creation_mode() else { return };
         tracing::debug!(target: "codemark::finder", "leaving bookmark creation mode");
         self.right_pane.restore_active(finder.saved.right);
-        self.left_pane_size = finder.saved.left_pane_size;
         // Reopens what the right pane showed (see `refresh_all_panels`),
         // keeping a browse search's narrowed lists.
         self.refresh_all_panels_preserving_search();
         self.reconcile_preserved_search_rows();
         self.set_focus(finder.saved.focus);
+        self.restore_pane_sizes(finder.saved.sizes);
+    }
+
+    /// Put back the pane sizes browse mode had (a full-screen preview, say),
+    /// after focus moves, which resets the side that loses it. Only the
+    /// focused side's: the other keeps its default (see `update_focus_state`).
+    fn restore_pane_sizes(&mut self, sizes: PaneSizes) {
+        if self.focus == FocusArea::Main {
+            self.right_pane_size = sizes.right;
+            self.details_pane_size = sizes.details;
+        } else {
+            self.left_pane_size = sizes.left;
+            self.left_pane.set_resize_mode(self.left_pane_size);
+        }
     }
 
     /// Switch the left pane back to browse mode and drop the finder.
     fn leave_creation_mode(&mut self) -> Option<FinderState> {
         let finder = self.finder.take()?;
         self.left_pane.mode = LeftMode::Browse;
+        // Before the browse tabs are restored: a hidden tab can't be selected.
+        self.right_pane.set_file_only(false);
+        self.sync_steps_tab_label();
         self.left_pane.file_search.clear();
         self.left_pane.file_search.set_focus(false);
         self.left_pane.files_panel.set_focus(false);
@@ -988,8 +1023,11 @@ impl BrowserLayout {
         }
         // The bookmark is cut from the preview: if an editor changed the file
         // since, it would name code that is no longer there. Show the file as
-        // it is now and let the user pick again.
-        if read_file(file.row.clone()).content != file.content {
+        // it is now and let the user pick again. (A `stat`, not a re-read: the
+        // read stays off the UI thread.)
+        let path = Path::new(&file.row.repo_root).join(&file.row.path);
+        let now = std::fs::metadata(&path).ok().map(|meta| FileStamp::of(&meta));
+        if now.is_none() || now != file.stamp {
             tracing::debug!(target: "codemark::finder", path = %file.row.path, "file changed since the preview; reloading");
             if let Some(finder) = self.finder.as_mut() {
                 finder.pending_preview = Some((file.row.clone(), self.tick_count));
@@ -1116,7 +1154,6 @@ impl BrowserLayout {
     /// on its code so `c` comments right away.
     fn open_created_bookmark(&mut self, id: &str, repo_root: &str) {
         let Some(finder) = self.leave_creation_mode() else { return };
-        self.left_pane_size = finder.saved.left_pane_size;
 
         // Nothing may hide the new row: the search, the tag filters and the
         // list's `/` filter (a tab change clears the stored one).
@@ -1152,6 +1189,7 @@ impl BrowserLayout {
         self.previewed_selection = Some((ContentTab::Bookmarks, id.to_string()));
         self.right_pane.focus_steps();
         self.set_focus(FocusArea::Main);
+        self.restore_pane_sizes(finder.saved.sizes);
     }
 }
 
@@ -1234,7 +1272,7 @@ mod tests {
 
     #[test]
     fn blockers_explain_what_cant_be_bookmarked() {
-        let file = |row: FinderRow, content| FinderFile { row, content };
+        let file = |row: FinderRow, content| FinderFile { row, content, stamp: None };
         let text = || FileContent::Text("fn f() {}".into());
         assert_eq!(blocker(&file(row("/r", "a.rs"), text())), None);
         assert!(
@@ -1304,6 +1342,7 @@ mod tests {
 
     // ── Bookmark creation mode, end to end ─────────────────────────────────
 
+    use super::super::{RightPaneFocus, RightPaneSize};
     use crate::event::{EventHandler, EventHandlerConfig};
     use codemark_core::storage::db::Database;
 
@@ -1460,6 +1499,59 @@ mod tests {
         assert_eq!(layout.focus, FocusArea::ContentPanel);
         let after = render(&layout);
         assert!(after.contains("Tags"), "browse mode is back:\n{after}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_mode_previews_the_code_alone() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        layout.set_focus(FocusArea::Main);
+        layout.right_pane.focus_details();
+        let before = render(&layout);
+        assert!(before.contains("Info") && before.contains("Details"), "{before}");
+
+        // One "File" tab, no Info/Query, no Details: what blocks the file is
+        // in the header instead.
+        key(&mut layout, KeyCode::Char('f'));
+        assert_eq!(layout.right_pane.focused, RightPaneFocus::Steps);
+        wait_indexed(&mut layout).await;
+        type_str(&mut layout, "notes");
+        key(&mut layout, KeyCode::Enter);
+        wait_previewed(&mut layout, "notes.zzz").await;
+        let screen = render(&layout);
+        assert!(screen.contains("File"), "{screen}");
+        for hidden in ["Steps", "Content", "Info", "Query", "Details", "Comments"] {
+            assert!(!screen.contains(hidden), "{hidden} is hidden:\n{screen}");
+        }
+        assert!(screen.contains("notes.zzz · "), "the blocker is in the header:\n{screen}");
+        layout.right_pane.cycle_internal_focus(true);
+        assert_eq!(layout.right_pane.focused, RightPaneFocus::Steps, "Details can't take focus");
+
+        // Back to browse: the usual tabs, and the Details focus.
+        key(&mut layout, KeyCode::Esc);
+        key(&mut layout, KeyCode::Esc);
+        assert!(!layout.is_creating_bookmark());
+        let after = render(&layout);
+        assert!(after.contains("Info") && after.contains("Details"), "{after}");
+        assert_eq!(layout.right_pane.focused, RightPaneFocus::Details);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn leaving_restores_a_full_screen_preview() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        layout.set_focus(FocusArea::Main);
+        layout.right_pane_size = RightPaneSize::PreviewOnly;
+        key(&mut layout, KeyCode::Char('f'));
+        wait_indexed(&mut layout).await;
+        assert_eq!(
+            layout.right_pane_size,
+            RightPaneSize::Regular,
+            "the finder needs the left pane"
+        );
+        key(&mut layout, KeyCode::Esc);
+        assert_eq!(layout.focus, FocusArea::Main);
+        assert_eq!(layout.right_pane_size, RightPaneSize::PreviewOnly);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

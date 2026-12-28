@@ -51,8 +51,9 @@ fn render_border_hint(area: Rect, buf: &mut Buffer, hint: &str) {
 }
 
 /// Focus areas within the right pane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RightPaneFocus {
+    #[default]
     Steps,
     Details,
     /// The comment list beside the code (side-by-side layout only).
@@ -106,6 +107,9 @@ pub struct ActiveSnapshot {
     /// Selected Steps/Info/Query and Details/Comments tabs.
     steps_tab: usize,
     details_tab: usize,
+    /// Code or Details (the comment list beside the code comes back as the
+    /// code: it is only there in some layouts).
+    focused: RightPaneFocus,
     /// The code preview as it was (cursor, scroll, selection), with the
     /// fingerprints of what it showed: a refresh reloading the same code
     /// then keeps it instead of jumping back to the range.
@@ -143,6 +147,9 @@ pub struct RightPane {
     pub overview: MarkdownPanel,
     /// When true, the overview panel replaces the steps panel in the main area.
     pub overview_active: bool,
+    /// Bookmark creation mode: the code alone, in one "File" tab, with no
+    /// Info/Query tabs and no Details pane.
+    file_only: bool,
     /// Cached health of the collection whose overview is shown, so the border
     /// health label can reflect it while browsing a collection (before entering
     /// its steps). `None` when no collection overview is active.
@@ -297,6 +304,7 @@ impl RightPane {
             steps: TabbedPanel::new_steps_info(db),
             overview: MarkdownPanel::new(),
             overview_active: false,
+            file_only: false,
             overview_health: None,
             active_collection_id: None,
             active_collection_source: None,
@@ -1617,6 +1625,7 @@ impl RightPane {
             pager_current: self.pager_current,
             steps_tab: self.steps.tabs.selected_index(),
             details_tab: self.details.tabs.selected_index(),
+            focused: self.focused,
             preview: self.steps.get_step_preview().cloned(),
             shown_preview: self.shown_preview,
             shown_preview_base: self.shown_preview_base,
@@ -1636,6 +1645,10 @@ impl RightPane {
         self.pager_current = snapshot.pager_current;
         self.steps.tabs.set_selected(snapshot.steps_tab);
         self.details.tabs.set_selected(snapshot.details_tab);
+        match snapshot.focused {
+            RightPaneFocus::Details => self.focus_details(),
+            RightPaneFocus::Steps | RightPaneFocus::Comments => self.focus_steps(),
+        }
         if let Some(mut saved) = snapshot.preview
             && let Some(preview) = self.steps.get_step_preview_mut()
         {
@@ -1652,16 +1665,8 @@ impl RightPane {
 
     /// Show a plain file, belonging to no bookmark: bookmark creation mode's
     /// preview. Clears whatever was shown (bookmark, steps, overview) and puts
-    /// the cursor on the first line, with `details_markdown` in the Details
-    /// pane.
-    pub fn show_file(
-        &mut self,
-        db: &Database,
-        code: String,
-        extension: String,
-        header: String,
-        details_markdown: String,
-    ) {
+    /// the cursor on the first line under `header`.
+    pub fn show_file(&mut self, db: &Database, code: String, extension: String, header: String) {
         self.clear_preview_state(db);
         self.steps.tabs.set_selected(0);
         if let Some(preview) = self.steps.get_step_preview_mut() {
@@ -1669,8 +1674,27 @@ impl RightPane {
             preview.set_file_header(Some(header));
             preview.jump_to_line(0);
         }
-        self.set_details_and_comments(details_markdown, String::new());
-        self.show_details_tab();
+        self.set_details_and_comments(String::new(), String::new());
+    }
+
+    /// Show only the code, in a single "File" tab with no Details pane
+    /// (bookmark creation mode), or go back to the usual tabs. The first
+    /// tab's browse label is the caller's to restore.
+    pub fn set_file_only(&mut self, on: bool) {
+        self.file_only = on;
+        if on {
+            self.steps.tabs.set_visible_count(1);
+            self.steps.tabs.set_tab_label(0, "File");
+            self.focus_steps();
+        } else {
+            self.steps.tabs.set_visible_count(self.steps.tabs.len());
+        }
+    }
+
+    /// Whether the Details pane is hidden whatever its size: collections
+    /// have no notes or comments, and creation mode shows the code alone.
+    fn details_hidden(&self) -> bool {
+        self.overview_active || self.file_only
     }
 
     /// Load a live collection overview for the given collection ID.
@@ -1928,7 +1952,7 @@ impl RightPane {
         // Collections have no notes or comments, so the details pane (Details /
         // Comments tabs) is meaningless while previewing a collection overview.
         // Hide it until the collection is entered and per-bookmark previews load.
-        let hide_details = size.hides_details() || self.overview_active;
+        let hide_details = size.hides_details() || self.details_hidden();
         let beside = size.details_beside() && !hide_details;
         self.side_comments.set(beside);
         if let Some(preview) = self.steps.get_step_preview() {
@@ -2709,7 +2733,7 @@ impl RightPane {
         // The details pane is hidden while previewing a collection overview
         // (collections have no notes or comments), so keep focus on the
         // overview instead of landing on an invisible pane.
-        if self.overview_active {
+        if self.details_hidden() {
             self.focus_steps();
             return;
         }
