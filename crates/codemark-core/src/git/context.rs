@@ -556,28 +556,7 @@ pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
 ///
 /// Falls back to the git repo around the database (for a database in a
 /// non-standard location, e.g. a temp dir in tests) and finally to the current
-/// directory, mapped out of a linked worktree (see [`main_checkout_of`]).
-/// Always absolute.
-/// `dir`, or, inside a linked worktree, the same directory in the main
-/// checkout (`<main>/.worktrees/x/crates/a` → `<main>/crates/a`).
-///
-/// A linked worktree is not a root bookmark paths are measured from: handed
-/// to [`Worktrees::discover`](crate::git::checkout::Worktrees::discover), a
-/// worktree inside the main checkout reads as a nested project at
-/// `.worktrees/x/`, and every path gets that prefix (#395). Anything else
-/// (the main checkout or a subdirectory of it, a directory outside any
-/// repository) is returned as is.
-pub fn main_checkout_of(dir: &Path) -> PathBuf {
-    let mapped = (|| {
-        let repo = git2::Repository::discover(dir).ok().filter(git2::Repository::is_worktree)?;
-        let worktree = canonicalize_best_effort(repo.workdir()?);
-        let inside = canonicalize_best_effort(dir).strip_prefix(&worktree).ok()?.to_path_buf();
-        let main = detect_context(dir)?.repo_root;
-        Some(main.join(inside))
-    })();
-    mapped.unwrap_or_else(|| dir.to_path_buf())
-}
-
+/// directory. Always absolute.
 pub fn repo_root_for_db(db_path: &Path) -> Result<PathBuf> {
     // Try to determine the repo root from the database path
     // The database is typically at `<repo_root>/.codemark/codemark.db`
@@ -601,8 +580,8 @@ pub fn repo_root_for_db(db_path: &Path) -> Result<PathBuf> {
         if let Some(ctx) = detect_context(db_path.parent().unwrap_or(db_path)) {
             ctx.repo_root
         } else {
-            // Last resort: the current directory's main checkout.
-            main_checkout_of(&std::env::current_dir()?)
+            // Last resort: use current directory
+            std::env::current_dir()?
         }
     };
 
@@ -727,25 +706,6 @@ mod tests {
         let file = nested.join("x.rs");
         let base = checkout_root_for(&ctx.repo_root, &file);
         assert_eq!(relative_to_root(&base, &file).unwrap(), "vendor/dep/x.rs");
-    }
-
-    #[test]
-    fn a_worktree_falls_back_to_its_main_checkout() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("repo");
-        let wt = root.join(".worktrees/wt");
-        repo_with_worktree(&root, &wt);
-        let same = |a: &Path, b: &Path| canonicalize_best_effort(a) == canonicalize_best_effort(b);
-        assert!(same(&main_checkout_of(&wt), &root), "a worktree maps to its main checkout");
-        fs::create_dir_all(wt.join("src")).unwrap();
-        assert!(
-            same(&main_checkout_of(&wt.join("src")), &root.join("src")),
-            "a worktree's subdirectory maps to the same one in the main checkout"
-        );
-        assert!(same(&main_checkout_of(&root), &root));
-        assert!(same(&main_checkout_of(&root.join("src")), &root.join("src")), "kept as is");
-        let plain = tempfile::tempdir().unwrap();
-        assert_eq!(main_checkout_of(plain.path()), plain.path(), "outside a repo: itself");
     }
 
     #[test]

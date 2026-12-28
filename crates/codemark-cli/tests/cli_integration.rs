@@ -3444,4 +3444,15 @@ fn add_from_a_worktree_stores_a_repo_relative_path() {
         });
         assert_eq!(path, "lib/main.dart", "from the {label} checkout");
     }
+
+    // Dirty in the worktree, clean in the main checkout: the bookmark records
+    // the state of the copy it was read from.
+    let edited = outside.path().join("outside");
+    std::fs::write(edited.join("lib/main.dart"), "int add(int a, int b) {\n  return b + a;\n}\n")
+        .unwrap();
+    let json = cm.run_json_in(&edited, &["add", "--file", "lib/main.dart", "--range", "1-3"]);
+    let id = json["data"]["id"].as_str().unwrap().to_string();
+    let shown = cm.run_json_in(&edited, &["show", &id]);
+    let dirty = shown["data"]["resolutions"][0]["is_dirty"].clone();
+    assert_eq!(dirty, serde_json::Value::Bool(true), "uncommitted in the worktree: {shown}");
 }

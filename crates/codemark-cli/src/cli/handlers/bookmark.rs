@@ -41,7 +41,7 @@ fn build_comments(bookmark_id: &str, bodies: &[String], author: &str) -> Vec<Boo
 /// Add a new bookmark from a file range or git hunk.
 pub async fn handle_add(cli: &Cli, mode: &OutputMode, args: &AddArgsOriginal) -> Result<()> {
     let lang = resolve_language(args.lang.as_deref(), &args.file)?;
-    let (abs_path, rel_path) = resolve_file_path(&args.file)?;
+    let (abs_path, rel_path, checkout_root) = resolve_file_path(&args.file)?;
 
     let mut parser = codemark_core::parser::languages::Parser::new(lang.clone())?;
     // `Parser::new` may fall back to the built-in when a dynamic override fails
@@ -232,12 +232,8 @@ pub async fn handle_add(cli: &Cli, mode: &OutputMode, args: &AddArgsOriginal) ->
         let breadcrumbs_json =
             if breadcrumbs.is_empty() { None } else { serde_json::to_string(&breadcrumbs).ok() };
 
-        let repo_root = if let Some(ref ctx) = git_context::detect_context(&cwd) {
-            ctx.repo_root.clone()
-        } else {
-            cwd.clone()
-        };
-        let is_dirty = !git_context::is_file_clean(&repo_root, &rel_path).unwrap_or(false);
+        // In the checkout the file was read from (`rel_path` is relative to it).
+        let is_dirty = !git_context::is_file_clean(&checkout_root, &rel_path).unwrap_or(false);
 
         let initial_res = Resolution {
             is_dirty,
@@ -310,7 +306,7 @@ pub async fn handle_add_from_snippet(
     args: &AddFromSnippetArgs,
 ) -> Result<()> {
     let lang = resolve_language(args.lang.as_deref(), &args.file)?;
-    let (abs_path, rel_path) = resolve_file_path(&args.file)?;
+    let (abs_path, rel_path, checkout_root) = resolve_file_path(&args.file)?;
 
     // Read snippet from stdin
     let mut snippet = String::new();
@@ -496,12 +492,8 @@ pub async fn handle_add_from_snippet(
         let breadcrumbs_json =
             if breadcrumbs.is_empty() { None } else { serde_json::to_string(&breadcrumbs).ok() };
 
-        let repo_root = if let Some(ref ctx) = git_context::detect_context(&cwd) {
-            ctx.repo_root.clone()
-        } else {
-            cwd.clone()
-        };
-        let is_dirty = !git_context::is_file_clean(&repo_root, &rel_path).unwrap_or(false);
+        // In the checkout the file was read from (`rel_path` is relative to it).
+        let is_dirty = !git_context::is_file_clean(&checkout_root, &rel_path).unwrap_or(false);
 
         let initial_res = Resolution {
             is_dirty,
@@ -570,7 +562,7 @@ pub async fn handle_add_from_query(
     args: &AddFromQueryArgs,
 ) -> Result<()> {
     let lang = resolve_language(args.lang.as_deref(), &args.file)?;
-    let (abs_path, rel_path) = resolve_file_path(&args.file)?;
+    let (abs_path, rel_path, checkout_root) = resolve_file_path(&args.file)?;
 
     let mut parser = codemark_core::parser::languages::Parser::new(lang.clone())?;
     // The parser's grammar, not the requested one — see `handle_add`. The query
@@ -757,12 +749,8 @@ pub async fn handle_add_from_query(
         let breadcrumbs_json =
             if breadcrumbs.is_empty() { None } else { serde_json::to_string(&breadcrumbs).ok() };
 
-        let repo_root = if let Some(ref ctx) = git_context::detect_context(&cwd) {
-            ctx.repo_root.clone()
-        } else {
-            cwd.clone()
-        };
-        let is_dirty = !git_context::is_file_clean(&repo_root, &rel_path).unwrap_or(false);
+        // In the checkout the file was read from (`rel_path` is relative to it).
+        let is_dirty = !git_context::is_file_clean(&checkout_root, &rel_path).unwrap_or(false);
 
         let initial_res = Resolution {
             is_dirty,
@@ -1385,22 +1373,27 @@ fn resolve_language(lang_flag: Option<&str>, file: &std::path::Path) -> Result<L
     })
 }
 
-fn resolve_file_path(file: &std::path::Path) -> Result<(std::path::PathBuf, String)> {
+/// The file's absolute path, its repo-relative path, and the checkout that
+/// path is relative to (the linked worktree the file is in, else the main
+/// checkout; the current directory outside git).
+fn resolve_file_path(
+    file: &std::path::Path,
+) -> Result<(std::path::PathBuf, String, std::path::PathBuf)> {
     let abs =
         if file.is_absolute() { file.to_path_buf() } else { std::env::current_dir()?.join(file) };
     if !abs.exists() {
         return Err(Error::Input(format!("file not found: {}", file.display())));
     }
     let cwd = std::env::current_dir()?;
-    let rel = if let Some(ctx) = git_context::detect_context(&cwd) {
+    let (rel, base) = if let Some(ctx) = git_context::detect_context(&cwd) {
         // From the checkout the file is in: `ctx.repo_root` is the main
         // checkout (it holds the shared database), so a file in a linked
         // worktree measured from there gained a `.worktrees/<name>/` prefix,
         // or wasn't "under the repo root" at all (#395).
         let base = git_context::checkout_root_for(&ctx.repo_root, &abs);
-        git_context::relative_to_root(&base, &abs)?
+        (git_context::relative_to_root(&base, &abs)?, base)
     } else {
-        file.to_string_lossy().to_string()
+        (file.to_string_lossy().to_string(), cwd)
     };
-    Ok((abs, rel))
+    Ok((abs, rel, base))
 }
