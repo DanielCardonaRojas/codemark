@@ -5434,6 +5434,39 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clicking_an_overview_step_link_opens_that_step() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut layout = routing_layout();
+        let area = Rect::new(0, 0, 160, 40);
+        let mut buf = Buffer::empty(area);
+        layout.render(area, &mut buf);
+        // The second `start.rs` drawn in the overview is step 2's link.
+        let overview = layout.right_pane.overview.last_area();
+        let (column, row) = (overview.top()..overview.bottom())
+            .filter_map(|y| {
+                let line: String = (overview.left()..overview.right())
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect();
+                line.find("start.rs").map(|x| (overview.left() + x as u16, y))
+            })
+            .nth(1)
+            .expect("second step link drawn");
+        for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)]
+        {
+            layout.handle_event(&Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
+
+        assert!(!layout.right_pane.overview_active, "entered the collection");
+        assert_eq!(layout.right_pane.active_tour_name.as_deref(), Some("StartupTour"));
+        assert_eq!(layout.right_pane.pager_current, 1, "opened on the linked step");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_route_to_a_bookmark_outside_the_collection_opens_it_alone() {
         let mut layout = routing_layout();
         layout.navigate(&crate::route::Route::Bookmark("bm-loner".into()));

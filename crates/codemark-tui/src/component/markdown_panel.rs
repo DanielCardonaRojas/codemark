@@ -6,8 +6,8 @@ use crate::event::Event;
 use pulldown_cmark::{Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::{
     buffer::Buffer,
-    layout::Rect,
-    style::{Modifier, Style},
+    layout::{Position, Rect},
+    style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{
         Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget, Widget, Wrap,
@@ -118,6 +118,12 @@ impl MarkdownPanel {
         &self.content
     }
 
+    /// Where the panel was last drawn.
+    #[cfg(test)]
+    pub(crate) fn last_area(&self) -> Rect {
+        self.last_area.get()
+    }
+
     /// Invalidate the cached hit-test area.
     ///
     /// Mouse handling treats an empty area as "not hovered", so clearing it when
@@ -196,6 +202,63 @@ impl MarkdownPanel {
             }
             None => false,
         }
+    }
+
+    /// Index of the link drawn at screen cell `pos` in the last rendered
+    /// frame, if any.
+    ///
+    /// Re-renders the cached text into a scratch buffer with the same wrap
+    /// and scroll, each link's spans tagged with its index in the foreground
+    /// color, then reads the tag back from the clicked cell. Wrapping
+    /// depends only on the text, so this lands exactly where the frame drew
+    /// the link, wrapped lines included, without tracking link geometry on
+    /// every frame.
+    fn link_at(&self, pos: Position) -> Option<usize> {
+        let area = self.last_area.get();
+        if !area.contains(pos) {
+            return None;
+        }
+        self.refresh_cache();
+        let links = self.links.borrow();
+        if links.is_empty() {
+            return None;
+        }
+        let mut text = self.cached_text.borrow().clone();
+        text.style = Style::default();
+        for line in &mut text.lines {
+            line.style = Style::default();
+            for span in &mut line.spans {
+                span.style = Style::default();
+            }
+        }
+        for (idx, link) in links.iter().enumerate() {
+            let Ok(tag) = u32::try_from(idx) else { break };
+            let [_, r, g, b] = tag.to_be_bytes();
+            if let Some(line) = text.lines.get_mut(link.line_idx) {
+                for span in line.spans.get_mut(link.span_range.clone()).into_iter().flatten() {
+                    span.style = Style::default().fg(Color::Rgb(r, g, b));
+                }
+            }
+        }
+        let mut scratch = Buffer::empty(area);
+        Paragraph::new(text)
+            .wrap(Wrap { trim: false })
+            .scroll((self.scroll_offset, 0))
+            .render(area, &mut scratch);
+        match scratch.cell(pos)?.fg {
+            Color::Rgb(r, g, b) => Some(u32::from_be_bytes([0, r, g, b]) as usize),
+            _ => None,
+        }
+    }
+
+    /// Follow the link under a left click at `pos`, focusing it as `n` / `N`
+    /// would. Returns whether the click landed on a link.
+    fn click_link(&mut self, pos: Position) -> bool {
+        let Some(idx) = self.link_at(pos) else { return false };
+        tracing::debug!(target: "codemark::ui", idx, "link clicked");
+        self.focused_link_index = Some(idx);
+        self.open_focused_link();
+        true
     }
 
     /// Take the `codemark://` URL of the internal link last followed with
@@ -905,10 +968,14 @@ impl Component for MarkdownPanel {
             }
             Event::Mouse(mouse) => {
                 let area = self.last_area.get();
-                let is_hovered =
-                    area.contains(ratatui::layout::Position::from((mouse.column, mouse.row)));
+                let pos = Position::new(mouse.column, mouse.row);
+                let is_hovered = area.contains(pos);
 
                 match mouse.kind {
+                    // A click on a link follows it, like `n` / `N` then `Enter`.
+                    ratatui::crossterm::event::MouseEventKind::Down(
+                        ratatui::crossterm::event::MouseButton::Left,
+                    ) if is_hovered => self.click_link(pos),
                     ratatui::crossterm::event::MouseEventKind::ScrollDown if is_hovered => {
                         let height = area.height as usize;
                         let line_count = self.line_count();
@@ -1360,6 +1427,73 @@ mod tests {
         assert_eq!(panel.take_route().as_deref(), Some("codemark://bookmark/1a2b3c4d"));
         // Taking it consumes it.
         assert_eq!(panel.take_route(), None);
+    }
+
+    fn click(panel: &mut MarkdownPanel, x: u16, y: u16) -> bool {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        panel.handle_event(&Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }))
+    }
+
+    /// Render `panel` into `area`, as a frame would before a click.
+    fn draw(panel: &MarkdownPanel, area: Rect) {
+        let mut buf = Buffer::empty(area);
+        panel.render(area, &mut buf);
+    }
+
+    #[test]
+    fn clicking_a_link_opens_it_and_focuses_it() {
+        let mut panel = link_panel("go to [home](https://home.test) or [away](https://away.test)");
+        let area = Rect::new(2, 1, 60, 5);
+        draw(&panel, area);
+        // "go to " is 6 cells, so "home" spans columns 8..12.
+        assert!(!click(&mut panel, 7, 1), "a click before the link opens nothing");
+        OPENED.with(|o| assert!(o.borrow().is_empty()));
+
+        assert!(click(&mut panel, 9, 1));
+        OPENED.with(|o| assert_eq!(o.borrow().as_slice(), ["https://home.test".to_string()]));
+        assert_eq!(panel.focused_link_index, Some(0));
+    }
+
+    #[test]
+    fn clicking_an_internal_link_holds_it_as_a_route() {
+        let mut panel = link_panel("[step](codemark://bookmark/1a2b3c4d)");
+        draw(&panel, Rect::new(0, 0, 40, 3));
+        assert!(click(&mut panel, 1, 0));
+        OPENED.with(|o| assert!(o.borrow().is_empty(), "internal link reached the browser"));
+        assert_eq!(panel.take_route().as_deref(), Some("codemark://bookmark/1a2b3c4d"));
+    }
+
+    #[test]
+    fn clicks_hit_wrapped_and_scrolled_links() {
+        // Narrow enough that the link wraps onto the second row.
+        let mut panel = link_panel("some words then [a wrapped link](https://wrap.test)\n\nend");
+        let area = Rect::new(0, 0, 20, 2);
+        let mut buf = Buffer::empty(area);
+        panel.render(area, &mut buf);
+        let row1: String = (0..20).map(|x| buf[(x, 1)].symbol().to_string()).collect();
+        let col = row1.find("link").expect("link wrapped onto row 1") as u16;
+        assert!(click(&mut panel, col, 1));
+        OPENED.with(|o| assert_eq!(o.borrow().as_slice(), ["https://wrap.test".to_string()]));
+
+        // Scrolled one row down, the wrapped half sits on the top row.
+        OPENED.with(|o| o.borrow_mut().clear());
+        panel.scroll_offset = 1;
+        draw(&panel, area);
+        assert!(click(&mut panel, col, 0));
+        OPENED.with(|o| assert_eq!(o.borrow().as_slice(), ["https://wrap.test".to_string()]));
+    }
+
+    #[test]
+    fn clicks_outside_the_panel_are_ignored() {
+        let mut panel = link_panel("[a](https://a.test)");
+        draw(&panel, Rect::new(10, 10, 20, 2));
+        assert!(!click(&mut panel, 0, 0));
+        OPENED.with(|o| assert!(o.borrow().is_empty()));
     }
 
     #[test]

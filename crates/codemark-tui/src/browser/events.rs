@@ -2369,7 +2369,9 @@ impl BrowserLayout {
                 let left_handled = self.left_pane.handle_event(event);
                 let right_handled = self.right_pane.handle_event(event);
                 self.debounce_step_preview();
-                let handled = left_handled || right_handled;
+                // A click on a `codemark://` link navigates inside the TUI.
+                let followed = self.follow_pending_route();
+                let handled = left_handled || right_handled || followed;
 
                 let new_tab = self.left_pane.content_panel.tabs.selected_index();
                 if new_tab != old_tab {
