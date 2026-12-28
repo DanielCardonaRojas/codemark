@@ -73,6 +73,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
 nucleo-matcher = "0.3.1"
+globset = "0.4"
 
 [dev-dependencies]
 tempfile = { workspace = true }

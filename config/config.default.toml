@@ -159,3 +159,11 @@ enabled = true
 # Commenting this out (or deleting it) restores the original layout:
 #   ["bookmarks", "collections", "tours"]
 content_tab_order = ["collections", "bookmarks", "tours"]
+
+# Extra files bookmark creation mode (`f`) never lists, as glob patterns. They
+# add to a built-in list that already leaves out images, fonts, audio and
+# video, archives, office documents, compiled code, databases, lockfiles and
+# .codemark/. gitignore-style: a pattern without a `/` matches at any depth,
+# one with a `/` from the repo root. Matched case-insensitively. A project's
+# .codemark/config.toml adds its own patterns to these.
+# finder_exclude = ["*.snap", "fixtures/**"]

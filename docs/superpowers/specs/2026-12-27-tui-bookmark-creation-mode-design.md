@@ -89,8 +89,12 @@ creation mode**:
 | Content panel | Bookmarks / Collections / Tours | **Files** list |
 | Right pane | bookmark or step preview | Live preview of the selected file |
 
-The Files list holds every file in the git index of every checked repo. Each
-row shows:
+The Files list holds every file in the git index of every checked repo,
+except a built-in exclusion list (images, fonts, audio/video, archives, office
+documents, compiled code, databases, lockfiles, `.codemark/`) and the glob
+patterns of `[tui] finder_exclude`, which the global config and each repo's
+`.codemark/config.toml` add to (gitignore-style, case-insensitive). Each row
+shows:
 
 - the repo-relative path,
 - a repo tag when more than one repo is checked,
@@ -105,7 +109,7 @@ row shows:
 | `f` | browse mode | Enter creation mode, focus the search bar |
 | typing | search bar | Re-rank the list live (empty query lists files sorted by path) |
 | `↑` / `↓`, `Ctrl+N` / `Ctrl+P` | search bar | Move the list selection without leaving the bar |
-| `Tab` | search bar | Focus the Files list (`j` / `k` move there) |
+| `Tab` / `Shift+Tab` | left pane | Cycle the search bar, Repos and the Files list, as in browse mode (`j` / `k` move in the list) |
 | `Enter` | search bar or list | Focus the preview |
 | `v`, cursor keys, `/` | preview | Same as today: visual range, cursor, find |
 | `b` | preview | Create the bookmark (see below) |

@@ -632,6 +632,7 @@ dependencies = [
  "crossterm 0.28.1",
  "futures",
  "git2",
+ "globset",
  "insta",
  "nucleo-matcher",
  "open",

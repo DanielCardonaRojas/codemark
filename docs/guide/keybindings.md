@@ -132,7 +132,10 @@ list navigation.
 Press `f` to bookmark code in any file. The left pane switches to bookmark
 creation mode: the search bar becomes a file filter (it has no FTS/Sem modes),
 the Tags/Branches panel goes away and the content list becomes a **Files** list.
-The list holds every file git tracks in the checked repos. With more than one
+The list holds every file git tracks in the checked repos, except files
+nobody bookmarks: images, fonts, media, archives, office documents, compiled
+code, databases, lockfiles and `.codemark/`. Add your own patterns with
+`[tui] finder_exclude` (see [Configuration](./configuration.md#tui)). With more than one
 repo checked, each row shows its repo, and typing a repo's name narrows the
 list to it. The right pane previews the selected file as you move.
 
@@ -140,7 +143,7 @@ list to it. The right pane previews the selected file as you move.
 |-----|-------|--------|
 | type | search bar | Narrow the Files list (fuzzy, as you type) |
 | `↑` / `↓`, `Ctrl+N` / `Ctrl+P` | search bar | Move the Files list selection without leaving the bar |
-| `Tab` | search bar | Focus the Files list (`j` / `k` move there; `s` or `/` go back to the bar) |
+| `Tab` / `Shift+Tab` | anywhere in the left pane | Cycle the search bar, Repos and the Files list (`j` / `k` move in the list; `s` or `/` go back to the bar) |
 | `Enter` | search bar or Files list | Move into the previewed file |
 | `v`, `Enter`, cursor keys, `/` | preview | Select a range, toggle the column cursor, find, as when commenting |
 | `m` | preview | Bookmark the selected range, or the function or type around the cursor |

@@ -31,6 +31,135 @@ const MAX_ROWS_SHOWN: usize = 1000;
 /// does).
 const BINARY_SNIFF_BYTES: usize = 8000;
 
+/// Files the finder never lists: nothing in them can be bookmarked (binary
+/// formats), or nobody would (lockfiles, codemark's own database). Matched
+/// like `[tui] finder_exclude` patterns, which add to this list: case
+/// insensitive, and a pattern without a `/` at any depth.
+const DEFAULT_EXCLUDES: &[&str] = &[
+    // Images
+    "*.png",
+    "*.jpg",
+    "*.jpeg",
+    "*.gif",
+    "*.bmp",
+    "*.ico",
+    "*.icns",
+    "*.webp",
+    "*.tif",
+    "*.tiff",
+    "*.psd",
+    "*.heic",
+    "*.avif",
+    // Fonts
+    "*.ttf",
+    "*.otf",
+    "*.woff",
+    "*.woff2",
+    "*.eot",
+    // Audio and video
+    "*.mp3",
+    "*.wav",
+    "*.flac",
+    "*.ogg",
+    "*.m4a",
+    "*.mp4",
+    "*.mov",
+    "*.avi",
+    "*.mkv",
+    "*.webm",
+    // Archives
+    "*.zip",
+    "*.tar",
+    "*.gz",
+    "*.tgz",
+    "*.bz2",
+    "*.xz",
+    "*.7z",
+    "*.rar",
+    "*.jar",
+    "*.war",
+    // Office documents
+    "*.pdf",
+    "*.doc",
+    "*.docx",
+    "*.xls",
+    "*.xlsx",
+    "*.ppt",
+    "*.pptx",
+    "*.key",
+    "*.numbers",
+    "*.pages",
+    // Compiled code
+    "*.exe",
+    "*.dll",
+    "*.so",
+    "*.dylib",
+    "*.a",
+    "*.o",
+    "*.obj",
+    "*.lib",
+    "*.class",
+    "*.pyc",
+    "*.pyo",
+    "*.wasm",
+    "*.bin",
+    // Databases
+    "*.db",
+    "*.db-shm",
+    "*.db-wal",
+    "*.sqlite",
+    "*.sqlite3",
+    // Lockfiles
+    "Cargo.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "Gemfile.lock",
+    "poetry.lock",
+    "composer.lock",
+    "Podfile.lock",
+    "pubspec.lock",
+    "go.sum",
+    // Editors and tools
+    ".DS_Store",
+    ".codemark/**",
+];
+
+/// Compile the built-in exclusions plus `extra` (from the config). A pattern
+/// that isn't a valid glob is logged and skipped.
+fn exclusions(extra: &[String]) -> globset::GlobSet {
+    let mut set = globset::GlobSetBuilder::new();
+    let patterns = DEFAULT_EXCLUDES.iter().copied().chain(extra.iter().map(String::as_str));
+    for pattern in patterns {
+        let trimmed = pattern.trim().trim_start_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        // gitignore-style: no `/` means "at any depth".
+        let anchored = if pattern.trim().contains('/') {
+            trimmed.to_string()
+        } else {
+            format!("**/{trimmed}")
+        };
+        match globset::GlobBuilder::new(&anchored)
+            .case_insensitive(true)
+            .literal_separator(true)
+            .build()
+        {
+            Ok(glob) => {
+                set.add(glob);
+            }
+            Err(e) => {
+                tracing::warn!(target: "codemark::finder", %pattern, error = %e, "ignoring an invalid finder_exclude pattern");
+            }
+        }
+    }
+    set.build().unwrap_or_else(|e| {
+        tracing::warn!(target: "codemark::finder", error = %e, "finder exclusions failed to compile; listing every file");
+        globset::GlobSet::empty()
+    })
+}
+
 /// Whether codemark can parse a file, which a bookmark needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrammarStatus {
@@ -240,8 +369,10 @@ fn read_file(row: FinderRow) -> FinderFile {
     FinderFile { row, content }
 }
 
-/// List the tracked files of every repo in `roots` (on a background thread).
-/// A repo whose index can't be read is skipped.
+/// List the tracked files of every repo in `roots` (on a background thread),
+/// leaving out the built-in exclusions and each repo's `[tui]
+/// finder_exclude` patterns (global config plus its own). A repo whose index
+/// can't be read is skipped.
 fn index_files(
     roots: &[String],
     registry: Option<&codemark_core::grammar::registry_source::RegistryIndex>,
@@ -255,6 +386,13 @@ fn index_files(
                 continue;
             }
         };
+        let excludes = exclusions(&codemark_core::config::Config::finder_excludes(
+            &Path::new(root).join(".codemark"),
+        ));
+        let before = files.len();
+        let files: Vec<String> =
+            files.into_iter().filter(|path| !excludes.is_match(path)).collect();
+        tracing::debug!(target: "codemark::finder", %root, listed = files.len(), excluded = before - files.len(), "listed a repo's files");
         for path in files {
             let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("");
             let grammar = if !ext.is_empty() && Language::from_extension(ext).is_some() {
@@ -544,10 +682,8 @@ impl BrowserLayout {
                     Some(true)
                 }
                 KeyCode::Enter => Some(self.focus_file_preview()),
-                KeyCode::Tab => {
-                    self.set_focus(FocusArea::ContentPanel);
-                    Some(true)
-                }
+                // Tab / Shift+Tab cycle the panels as in browse mode.
+                KeyCode::Tab | KeyCode::BackTab => None,
                 KeyCode::Down => Some(self.move_file_selection(true)),
                 KeyCode::Up => Some(self.move_file_selection(false)),
                 KeyCode::Char('n') if ctrl => Some(self.move_file_selection(true)),
@@ -613,7 +749,7 @@ impl BrowserLayout {
                 ("type", "Find a file"),
                 ("↑/↓", "Select file"),
                 ("Ctrl+N/P", "Select file"),
-                ("Tab", "Focus the Files list"),
+                ("Tab", "Next panel (Repos, Files)"),
                 ("Enter", "Move into the file"),
                 ("Esc", "Leave (back to browsing)"),
             ]),
@@ -1030,7 +1166,8 @@ mod tests {
     const DART: &str = "int add(int a, int b) {\n  return a + b;\n}\n\nclass Greeter {\n  String greet(String name) {\n    return 'Hello $name';\n  }\n}\n";
 
     /// A git repo with a `.codemark` database and committed files: a Dart
-    /// file (the built-in grammar), one no grammar parses and a binary.
+    /// file (the built-in grammar), one no grammar parses, a binary in no
+    /// excluded format, and an image and a lockfile the finder leaves out.
     fn git_repo() -> std::path::PathBuf {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
@@ -1039,10 +1176,12 @@ mod tests {
         std::fs::create_dir_all(root.join("lib")).unwrap();
         std::fs::write(root.join("lib/main.dart"), DART).unwrap();
         std::fs::write(root.join("notes.zzz"), "plain words\n").unwrap();
-        std::fs::write(root.join("logo.bin"), [0u8, 1, 2]).unwrap();
+        std::fs::write(root.join("logo.dat"), [0u8, 1, 2]).unwrap();
+        std::fs::write(root.join("lib/icon.PNG"), [0x89u8, 0x50]).unwrap();
+        std::fs::write(root.join("Cargo.lock"), "# lock\n").unwrap();
         let repo = git2::Repository::init(&root).unwrap();
         let mut index = repo.index().unwrap();
-        for path in ["lib/main.dart", "notes.zzz", "logo.bin"] {
+        for path in ["lib/main.dart", "notes.zzz", "logo.dat", "lib/icon.PNG", "Cargo.lock"] {
             index.add_path(Path::new(path)).unwrap();
         }
         index.write().unwrap();
@@ -1154,7 +1293,7 @@ mod tests {
         assert!(layout.is_creating_bookmark());
         assert_eq!(layout.focus, FocusArea::Search);
         wait_indexed(&mut layout).await;
-        assert_eq!(listed_files(&layout), vec!["lib/main.dart", "logo.bin", "notes.zzz"]);
+        assert_eq!(listed_files(&layout), vec!["lib/main.dart", "logo.dat", "notes.zzz"]);
         let screen = render(&layout);
         assert!(screen.contains("Files"), "the Files list is shown:\n{screen}");
         assert!(!screen.contains("Tags"), "the filters are hidden:\n{screen}");
@@ -1180,15 +1319,91 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tab_cycles_the_bar_the_repos_and_the_files() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        key(&mut layout, KeyCode::Char('f'));
+        wait_indexed(&mut layout).await;
+        assert_eq!(layout.focus, FocusArea::Search);
+        key(&mut layout, KeyCode::Tab);
+        assert_eq!(layout.focus, FocusArea::ContextPanel, "Repos come after the bar");
+        key(&mut layout, KeyCode::Tab);
+        assert_eq!(layout.focus, FocusArea::ContentPanel, "then the Files list");
+        key(&mut layout, KeyCode::Tab);
+        assert_eq!(layout.focus, FocusArea::Search, "and back around, skipping Filters");
+        key(&mut layout, KeyCode::BackTab);
+        assert_eq!(layout.focus, FocusArea::ContentPanel);
+        assert!(layout.is_creating_bookmark(), "Tab never types into the filter");
+        assert!(layout.left_pane.file_search.query().is_empty());
+    }
+
+    #[test]
+    fn default_exclusions_cover_binary_formats_and_lockfiles() {
+        let set = exclusions(&[]);
+        for path in [
+            "logo.png",
+            "assets/img/Photo.JPG",
+            "fonts/Inter.woff2",
+            "dist/app.tar.gz",
+            "docs/spec.pdf",
+            "target/lib.so",
+            "Cargo.lock",
+            "web/package-lock.json",
+            ".codemark/codemark.db",
+            "sub/.DS_Store",
+        ] {
+            assert!(set.is_match(path), "{path} is excluded");
+        }
+        for path in ["src/main.rs", "README.md", "icon.svg", "locks/Cargo.lock.rs", "docs/png.md"] {
+            assert!(!set.is_match(path), "{path} is listed");
+        }
+    }
+
+    #[test]
+    fn config_patterns_add_to_the_defaults() {
+        let set =
+            exclusions(&["*.snap".into(), "fixtures/**".into(), "/gen/*.rs".into(), "[".into()]);
+        assert!(set.is_match("crates/tui/src/snapshots/a.snap"), "no slash: any depth");
+        assert!(set.is_match("fixtures/deep/x.rs"), "a slash: from the root");
+        assert!(!set.is_match("tests/fixtures/x.rs"), "anchored to the root");
+        assert!(set.is_match("gen/out.rs"));
+        assert!(!set.is_match("src/gen/out.rs"));
+        assert!(set.is_match("a.png"), "the defaults still apply; the bad `[` is skipped");
+    }
+
+    #[test]
+    fn indexing_applies_the_project_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        std::fs::create_dir_all(dir.path().join(".codemark")).unwrap();
+        std::fs::write(
+            dir.path().join(".codemark/config.toml"),
+            "[tui]\nfinder_exclude = [\"*.gen.dart\"]\n",
+        )
+        .unwrap();
+        for (path, body) in
+            [("a.dart", "void a() {}"), ("b.gen.dart", "void b() {}"), ("c.png", "x")]
+        {
+            std::fs::write(dir.path().join(path), body).unwrap();
+        }
+        let mut index = repo.index().unwrap();
+        index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None).unwrap();
+        index.write().unwrap();
+        let rows = index_files(&[dir.path().to_string_lossy().to_string()], None);
+        let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, vec!["a.dart"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn arrows_in_the_bar_move_the_selection_and_esc_steps_back() {
         let root = git_repo();
         let mut layout = layout_on(&root);
         key(&mut layout, KeyCode::Char('f'));
         wait_indexed(&mut layout).await;
         key(&mut layout, KeyCode::Down);
-        assert_eq!(layout.selected_file_row().unwrap().path, "logo.bin");
+        assert_eq!(layout.selected_file_row().unwrap().path, "logo.dat");
         assert_eq!(layout.focus, FocusArea::Search, "the bar keeps focus");
-        wait_previewed(&mut layout, "logo.bin").await;
+        wait_previewed(&mut layout, "logo.dat").await;
 
         key(&mut layout, KeyCode::Up);
         assert_eq!(layout.selected_file_row().unwrap().path, "lib/main.dart");
@@ -1282,7 +1497,7 @@ mod tests {
         layout.left_pane.file_search.clear();
         type_str(&mut layout, "logo");
         key(&mut layout, KeyCode::Enter);
-        wait_previewed(&mut layout, "logo.bin").await;
+        wait_previewed(&mut layout, "logo.dat").await;
         key(&mut layout, KeyCode::Char('m'));
         let toast = layout.take_pending_notification().expect("toast");
         assert!(toast.message.contains("Binary"), "{}", toast.message);

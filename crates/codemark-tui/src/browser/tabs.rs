@@ -797,6 +797,7 @@ mod tests {
             theme: None,
             content_tab_order: order.map(|names| names.iter().map(|s| s.to_string()).collect()),
             layout: None,
+            finder_exclude: Vec::new(),
         }
     }
 

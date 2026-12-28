@@ -168,6 +168,21 @@ cohesive base16 schemes **Catppuccin Mocha** and **Everforest Dark**. Drop your
 own `.tmTheme` or base16 `.yaml` files into the `themes/` config subdirectory and
 reference them by filename. See [Keybindings & the Dashboard](./keybindings).
 
+`finder_exclude` lists extra files the `f` file finder (bookmark creation mode)
+never shows, as glob patterns:
+
+```toml
+[tui]
+finder_exclude = ["*.snap", "fixtures/**"]
+```
+
+They add to a built-in list that already leaves out images, fonts, audio and
+video, archives, office documents, compiled code, databases, lockfiles and
+`.codemark/`. Patterns are gitignore-style: one without a `/` matches at any
+depth, one with a `/` matches from the repo root. Matching ignores case. The
+global config and each repo's `.codemark/config.toml` both add patterns; the
+repo's apply to that repo's files only.
+
 ### `[codetours]` / `[[codetours.servers]]`
 
 Sync server configuration (merged by name).
