@@ -158,6 +158,14 @@ pub async fn handle_add(cli: &Cli, mode: &OutputMode, args: &AddArgsOriginal) ->
     let is_new = actual_bookmark_id == bookmark_id;
     if !is_new {
         refuse_hash_collision(&db, &actual_bookmark_id, &content_hash, match_count)?;
+        // Nothing is written yet: reusing a bookmark that opens in another
+        // checkout would attach these notes to that checkout's code (#395).
+        codemark_core::engine::new_bookmark::refuse_other_checkout(
+            &db,
+            &actual_bookmark_id,
+            checkout.worktree_branch.as_deref(),
+            args.collection.is_some(),
+        )?;
     }
 
     // Insert annotations with notes and context if provided
@@ -420,6 +428,14 @@ pub async fn handle_add_from_snippet(
     let is_new = actual_bookmark_id == bookmark_id;
     if !is_new {
         refuse_hash_collision(&db, &actual_bookmark_id, &content_hash, match_count)?;
+        // Nothing is written yet: reusing a bookmark that opens in another
+        // checkout would attach these notes to that checkout's code (#395).
+        codemark_core::engine::new_bookmark::refuse_other_checkout(
+            &db,
+            &actual_bookmark_id,
+            checkout.worktree_branch.as_deref(),
+            args.collection.is_some(),
+        )?;
     }
 
     // Insert annotations with notes and context if provided
@@ -680,6 +696,16 @@ pub async fn handle_add_from_query(
         None => db.insert_bookmark(&bookmark)?,
     };
     let is_new = actual_bookmark_id == bookmark_id;
+    if !is_new {
+        // Nothing is written yet: reusing a bookmark that opens in another
+        // checkout would attach these notes to that checkout's code (#395).
+        codemark_core::engine::new_bookmark::refuse_other_checkout(
+            &db,
+            &actual_bookmark_id,
+            checkout.worktree_branch.as_deref(),
+            args.collection.is_some(),
+        )?;
+    }
 
     // Insert annotations with notes and context if provided
     if !args.note.is_empty() || args.context.is_some() {
@@ -933,6 +959,7 @@ pub async fn handle_resolve(cli: &Cli, mode: &OutputMode, args: &ResolveArgs) ->
                 &bm,
                 &result,
                 db.path(),
+                &checkout,
                 config.health.stale_days(),
             );
         }
@@ -1004,7 +1031,14 @@ pub async fn handle_resolve(cli: &Cli, mode: &OutputMode, args: &ResolveArgs) ->
             db.update_bookmark_resolution_id(&bm.id, &res_id)?;
         }
 
-        write_resolution_output(mode, &bm, &result, db.path(), config.health.stale_days())?;
+        write_resolution_output(
+            mode,
+            &bm,
+            &result,
+            db.path(),
+            &checkout,
+            config.health.stale_days(),
+        )?;
     } else {
         // Batch resolution — fan out across all DBs
         let health_input = args.health.as_deref().or(args.status.as_deref());
