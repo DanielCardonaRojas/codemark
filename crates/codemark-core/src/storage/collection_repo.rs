@@ -350,11 +350,31 @@ impl Database {
                  VALUES (?1, ?2, ?3, ?4)",
                 rusqlite::params![collection_id, bm_id, now, (insert_pos + i) as i64],
             );
-            if let Ok(n) = result {
-                added += n;
-            }
+            // A duplicate is ignored (0 rows), so an error is a real failure.
+            added += result?;
         }
         Ok(added)
+    }
+
+    /// The stored position of `bookmark_id` in the collection, if it is in it.
+    /// Positions can have gaps (removals don't renumber), so this is not the
+    /// bookmark's index among the collection's steps.
+    pub fn collection_position(
+        &self,
+        collection_id: &str,
+        bookmark_id: &str,
+    ) -> Result<Option<usize>> {
+        use rusqlite::OptionalExtension;
+        let position: Option<i64> = self
+            .conn()
+            .query_row(
+                "SELECT position FROM collection_bookmarks
+                 WHERE collection_id = ?1 AND bookmark_id = ?2",
+                rusqlite::params![collection_id, bookmark_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(position.map(|p| p.max(0) as usize))
     }
 
     /// Reorder bookmarks in a collection. The `ordered_ids` list defines the new order.
@@ -985,5 +1005,20 @@ mod tests {
             [&col.id],
         );
         assert!(bogus.is_err(), "CHECK constraint must still reject unknown kinds");
+    }
+
+    #[test]
+    fn collection_position_is_the_stored_one_despite_gaps() {
+        let db = Database::open_in_memory().unwrap();
+        let coll = test_collection("gaps");
+        db.insert_collection(&coll).unwrap();
+        let ids: Vec<String> = ["a", "b", "c"]
+            .iter()
+            .map(|n| db.insert_bookmark(&test_bookmark(n)).unwrap())
+            .collect();
+        db.add_to_collection(&coll.id, &ids).unwrap();
+        db.remove_from_collection(&coll.id, &ids[..1]).unwrap();
+        assert_eq!(db.collection_position(&coll.id, &ids[1]).unwrap(), Some(1));
+        assert_eq!(db.collection_position(&coll.id, &ids[0]).unwrap(), None);
     }
 }

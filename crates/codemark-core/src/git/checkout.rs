@@ -511,6 +511,45 @@ mod tests {
         assert_eq!(Worktrees::discover(&r.root).checkout_for_bookmark(&db, &bm), Checkout::Main);
     }
 
+    /// Commenting from a worktree reuses a branch-less bookmark that opens
+    /// there through its collection (what `add --collection` creates), and
+    /// refuses one that opens in the main checkout.
+    #[test]
+    #[cfg_attr(not(feature = "wasm"), ignore = "needs the wasm feature to load registry grammars")]
+    fn a_worktree_reuses_a_bookmark_its_collection_opens_there() {
+        use crate::engine::new_bookmark::{NewBookmark, create_from_source};
+        let r = Repo::new();
+        r.add_worktree("feature");
+        let db = Database::create(&r.root.join(".codemark").join("codemark.db")).unwrap();
+        let rust = crate::testing::grammar("rust");
+        let source = "fn shared() {}\n";
+        let new = |branch: Option<&str>| NewBookmark {
+            source,
+            language: &rust,
+            file_path: "shared.rs",
+            byte_range: (0, source.len() - 1),
+            created_by: "tester",
+            repo_id: None,
+            commit_hash: None,
+            is_dirty: false,
+            branch: branch.map(str::to_string),
+            collection: None,
+        };
+        let existing = create_from_source(&db, &new(None)).unwrap();
+        // Opens in the main checkout: not this worktree's bookmark.
+        assert!(create_from_source(&db, &new(Some("feature"))).is_err());
+
+        collection(
+            &db,
+            "on-feature",
+            "feature",
+            "2026-12-02T00:00:00Z",
+            std::slice::from_ref(&existing.id),
+        );
+        let reused = create_from_source(&db, &new(Some("feature"))).unwrap();
+        assert_eq!(reused.id, existing.id);
+    }
+
     /// A `.codemark/` nested below the repo's top level: paths are relative to
     /// that subdirectory, so the worktree root maps to the same subdirectory.
     #[tokio::test]

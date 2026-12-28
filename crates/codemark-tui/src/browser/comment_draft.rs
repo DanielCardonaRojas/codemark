@@ -4,8 +4,9 @@
 //! (after a confirmation).
 //!
 //! The anchor is generated when the draft opens, so a cursor outside the
-//! bookmark's deepest landmark is refused right away (with the landmark's
-//! lines) instead of after the user has typed a comment.
+//! bookmark's deepest landmark is caught right away instead of after the user
+//! has typed a comment. It offers to bookmark that code (its own enclosing
+//! landmark, added to the entered collection) and comment there instead.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -44,6 +45,30 @@ pub(crate) enum DraftTab {
     Body,
     /// The generated anchor query, read-only.
     Query,
+}
+
+/// A comment `c` couldn't anchor because the code was outside the shown
+/// bookmark's scope, waiting for the user to accept bookmarking that code.
+#[derive(Debug, Clone)]
+pub struct OutOfScopeComment {
+    /// The repo whose database the bookmark goes into (`None` → focused).
+    repo_root: Option<String>,
+    /// The bookmark shown, whose step the new one is inserted after.
+    source_bookmark_id: String,
+    /// Repo-relative path of the file shown.
+    file_path: String,
+    /// The shown bookmark's repo, so the new one dedups against its siblings.
+    repo_id: Option<String>,
+    language: codemark_core::parser::languages::Language,
+    /// The file as the preview showed it, so the bookmark targets what the
+    /// user saw (possibly a linked worktree's copy).
+    code: String,
+    /// Byte range to bookmark: the comment's enclosing landmark.
+    scope: (usize, usize),
+    /// Byte range the comment targets.
+    comment_range: (usize, usize),
+    /// The entered collection to add the bookmark to.
+    collection: Option<String>,
 }
 
 /// A comment being typed in the modal.
@@ -211,22 +236,20 @@ impl BrowserLayout {
         let bookmark_bytes =
             super::inline_threads::trusted_range(&code, bookmark_bytes, bookmark_bytes_source);
 
+        let comment_range = if let Some(((l1, c1), (l2, c2))) = visual {
+            selection_span(&code, (l1, c1), (l2, c2)).ok_or("the selection is outside the code")
+        } else {
+            match col.and_then(|c| point_offset(&code, line, c)) {
+                Some(offset) => Ok((offset, offset)),
+                None => trimmed_line_span(&code, line, line).ok_or("the cursor line is blank"),
+            }
+        };
         let anchor = (|| {
             let language = bookmark.grammar()?;
             let bookmark_range = bookmark_span(&code, bookmark_lines, bookmark_bytes)
                 .ok_or_else(|| codemark_core::error::Error::Input("empty bookmark range".into()))?;
-            let comment_range = if let Some(((l1, c1), (l2, c2))) = visual {
-                selection_span(&code, (l1, c1), (l2, c2)).ok_or_else(|| {
-                    codemark_core::error::Error::Input("the selection is outside the code".into())
-                })?
-            } else {
-                match col.and_then(|c| point_offset(&code, line, c)) {
-                    Some(offset) => (offset, offset),
-                    None => trimmed_line_span(&code, line, line).ok_or_else(|| {
-                        codemark_core::error::Error::Input("the cursor line is blank".into())
-                    })?,
-                }
-            };
+            let comment_range =
+                comment_range.map_err(|e| codemark_core::error::Error::Input(e.into()))?;
             comment_anchor::generate_comment_anchor_from_source(
                 &code,
                 &language,
@@ -246,9 +269,211 @@ impl BrowserLayout {
                     TextArea::default(),
                 ));
             }
+            Err(codemark_core::error::Error::CommentOutOfScope {
+                landmark,
+                start_line,
+                end_line,
+            }) => {
+                // Only reached once the comment range was found.
+                if let Ok(comment_range) = comment_range {
+                    self.offer_bookmark_for_comment(
+                        &bookmark,
+                        code,
+                        comment_range,
+                        (landmark, start_line, end_line),
+                    );
+                }
+            }
             Err(e) => self.notify(false, e.to_string()),
         }
         true
+    }
+
+    /// The code under the cursor is outside the bookmark's scope: offer to
+    /// bookmark it (its enclosing function, type...) and comment there,
+    /// instead of only saying it can't be done.
+    fn offer_bookmark_for_comment(
+        &mut self,
+        bookmark: &codemark_core::engine::bookmark::Bookmark,
+        code: String,
+        comment_range: (usize, usize),
+        (landmark, start_line, end_line): (String, usize, usize),
+    ) {
+        let out_of_scope = format!(
+            "Comments on this bookmark must target code inside `{landmark}` \
+             (lines {start_line}-{end_line})."
+        );
+        let scope = bookmark.grammar().and_then(|language| {
+            let scope =
+                comment_anchor::bookmark_range_for_comment(&code, &language, comment_range)?;
+            Ok((language, scope))
+        });
+        let (language, scope) = match scope {
+            Ok(found) => found,
+            Err(why) => {
+                tracing::debug!(target: "codemark::comments", %why, "no bookmark to offer for an out-of-scope comment");
+                self.notify(false, format!("{out_of_scope} {why}"));
+                return;
+            }
+        };
+        let collection = (!self.right_pane.overview_active)
+            .then(|| self.right_pane.active_tour_name.clone())
+            .flatten();
+        let into = collection.as_deref().map_or(String::new(), |c| format!(" in \"{c}\""));
+        let message = format!(
+            "This code is outside the bookmark.\n\nCreate a new bookmark{into} and comment there?"
+        );
+        tracing::debug!(
+            target: "codemark::comments",
+            file = %bookmark.file_path,
+            ?scope,
+            ?collection,
+            "offering a bookmark for an out-of-scope comment"
+        );
+        let mut dialog = super::ConfirmDialog::new(
+            "Outside Bookmark",
+            message,
+            super::DialogAction::BookmarkForComment(Box::new(OutOfScopeComment {
+                repo_root: self.right_pane.active_repo_root.clone(),
+                source_bookmark_id: bookmark.id.clone(),
+                file_path: bookmark.file_path.clone(),
+                repo_id: bookmark.repo_id.clone(),
+                language,
+                code,
+                scope,
+                comment_range,
+                collection,
+            })),
+        );
+        // Nothing is lost by confirming, so Enter goes straight through.
+        dialog.selected = super::DialogButton::Confirm;
+        self.request_confirmation(dialog);
+    }
+
+    /// A confirmed [`OutOfScopeComment`]: create the bookmark, add it to the
+    /// collection on screen (after the current step), show it, and open the
+    /// comment draft on it.
+    pub(super) fn bookmark_for_comment(&mut self, pending: &OutOfScopeComment) {
+        use codemark_core::engine::new_bookmark::{NewBookmark, create_from_source};
+        let db = self.workspace.db_for(pending.repo_root.as_deref());
+        // The code may come from a linked worktree: date it from there.
+        let root = match &self.right_pane.active_checkout {
+            codemark_core::git::checkout::Checkout::Worktree { root, .. } => root.clone(),
+            _ => codemark_core::storage::Workspace::project_root(db),
+        };
+        let branch = match &self.right_pane.active_checkout {
+            codemark_core::git::checkout::Checkout::Worktree { branch, .. } => Some(branch.clone()),
+            _ => None,
+        };
+        let commit_hash =
+            codemark_core::git::context::detect_context(&root).and_then(|ctx| ctx.head_commit);
+        // Judge the code the user saw, not the file now on disk: it may have
+        // changed since the preview loaded.
+        let is_dirty = commit_hash.as_deref().is_none_or(|commit| {
+            codemark_core::git::context::read_file_at_commit(&root, commit, &pending.file_path)
+                .map_or(true, |committed| committed != pending.code)
+        });
+        let author = comment_author();
+        let created = create_from_source(
+            db,
+            &NewBookmark {
+                source: &pending.code,
+                language: &pending.language,
+                file_path: &pending.file_path,
+                byte_range: pending.scope,
+                created_by: &author,
+                repo_id: pending.repo_id.clone(),
+                commit_hash,
+                is_dirty,
+                branch,
+                collection: pending.collection.as_deref(),
+            },
+        );
+        let created = match created {
+            Ok(created) => created,
+            Err(e) => {
+                tracing::warn!(target: "codemark::comments", error = %e, "bookmark for comment failed");
+                self.notify(false, format!("Could not bookmark the code: {e}"));
+                return;
+            }
+        };
+
+        // Into the collection on screen, right after the step it came from.
+        let collection = pending
+            .collection
+            .as_deref()
+            .and_then(|name| db.get_collection_by_name(name).ok().flatten());
+        let mut added_to = None;
+        if let Some(collection) = &collection {
+            let already = db
+                .list_bookmarks_in_collection(&collection.id)
+                .is_ok_and(|bms| bms.iter().any(|bm| bm.id == created.id));
+            // Stored positions can have gaps: go by the source step's own.
+            let at = db
+                .collection_position(&collection.id, &pending.source_bookmark_id)
+                .ok()
+                .flatten()
+                .map(|position| position + 1);
+            if !already
+                && let Err(e) =
+                    db.add_to_collection_at(&collection.id, std::slice::from_ref(&created.id), at)
+            {
+                tracing::warn!(target: "codemark::comments", error = %e, "adding the new bookmark to the collection failed");
+                self.notify(false, format!("Bookmarked, but not added to the collection: {e}"));
+            }
+            added_to = Some(collection.name.clone());
+        }
+        tracing::debug!(
+            target: "codemark::comments",
+            id = %created.id,
+            is_new = created.is_new,
+            ?added_to,
+            "bookmark created for an out-of-scope comment"
+        );
+
+        // Show the new bookmark, then rebuild the lists around it.
+        self.cancel_inflight_preview();
+        let db = self.workspace.db_for(pending.repo_root.as_deref());
+        let shown = match &collection {
+            Some(collection) => {
+                let shown = self.right_pane.load_collection_live_at(
+                    db,
+                    collection,
+                    &mut self.session_cache,
+                    super::right_pane::StepTarget::Bookmark(&created.id),
+                );
+                if shown {
+                    self.spawn_collection_live_resolve();
+                }
+                shown
+            }
+            None => false,
+        };
+        if !shown {
+            self.right_pane.load_bookmark_live(db, &created.id, &mut self.session_cache);
+        }
+        self.refresh_all_panels();
+
+        let anchor = comment_anchor::generate_comment_anchor_from_source(
+            &pending.code,
+            &pending.language,
+            created.byte_range,
+            pending.comment_range,
+        );
+        match anchor {
+            Ok(anchor) => {
+                self.comment_draft = Some(CommentDraft::new(
+                    created.id,
+                    pending.repo_root.clone(),
+                    DraftKind::Anchored(anchor),
+                    TextArea::default(),
+                ));
+            }
+            Err(e) => {
+                tracing::warn!(target: "codemark::comments", error = %e, "comment anchor on the new bookmark failed");
+                self.notify(false, format!("Bookmarked, but the comment can't anchor there: {e}"));
+            }
+        }
     }
 
     /// `r` in the code preview: reply to the thread under the cursor. Returns
@@ -1439,6 +1664,80 @@ mod tests {
         layout.save_comment_draft();
         assert!(layout.comment_draft.is_none());
         assert!(layout.pending_notification.as_ref().is_some_and(|n| !n.success));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn commenting_outside_the_bookmark_offers_a_bookmark_in_the_collection() {
+        use crate::event::Event;
+        use codemark_core::engine::bookmark::{Collection, Visibility};
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        const CODE: &str = "fn one() {\n    let a = 1;\n}\n\nfn two() {\n    let b = 2;\n}\n";
+        let (mut layout, dir) = layout_with_thread();
+        std::fs::write(dir.path().join("lib.rs"), CODE).unwrap();
+        {
+            let db = layout.workspace.db_for(None);
+            let collection = Collection {
+                id: "col".into(),
+                name: "tour".into(),
+                description: None,
+                visibility: Visibility::Private,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                created_by: None,
+                created_branch: None,
+                published_at: None,
+                published_commit_sha: None,
+                repo_url: None,
+                repo_id: None,
+                status: None,
+                health: None,
+                health_computed_at: None,
+                updated_at: None,
+                imported_from_url: None,
+                prompt: None,
+            };
+            db.insert_collection(&collection).unwrap();
+            // Positions with a gap: "gone" was removed, so "bm" (step 0) is
+            // stored at 1 and "after" at 2.
+            let mut other = db.get_bookmark("bm").unwrap().unwrap();
+            for id in ["gone", "after"] {
+                other.id = id.into();
+                other.query = format!("(function_item) @target ; {id}");
+                db.insert_bookmark(&other).unwrap();
+            }
+            let ids = ["gone", "bm", "after"].map(String::from);
+            db.add_to_collection("col", &ids).unwrap();
+            db.remove_from_collection("col", &ids[..1]).unwrap();
+        }
+        layout.right_pane.active_tour_name = Some("tour".into());
+        layout.right_pane.overview_active = false;
+        let preview = layout.right_pane.steps.get_step_preview_mut().unwrap();
+        preview.set_threads(Vec::new());
+        preview.set_code(CODE.into());
+        // `let b = 2;`, inside `fn two`; the bookmark is `fn one` (lines 0-2).
+        preview.jump_to_line(5);
+        layout.right_pane.steps_data[0].line_end = Some(2);
+
+        assert!(layout.open_comment_draft());
+        assert!(layout.comment_draft.is_none(), "no draft on code outside the bookmark");
+        let dialog = layout.dialog.as_ref().expect("offers to bookmark the code");
+        assert!(!dialog.message.contains("fn "), "no code in the popup: {}", dialog.message);
+        assert!(dialog.message.contains("\"tour\""), "{}", dialog.message);
+
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        layout.handle_event(&key(KeyCode::Enter));
+        assert!(layout.dialog.is_none());
+
+        let db = layout.workspace.db_for(None);
+        let steps = db.list_bookmarks_in_collection("col").unwrap();
+        assert_eq!(steps.len(), 3, "the new bookmark joins the collection");
+        assert_eq!(steps[0].id, "bm");
+        assert_eq!(steps[2].id, "after", "inserted right after the current step");
+        let new = &steps[1];
+        assert_eq!(new.file_path, "lib.rs");
+        let draft = layout.comment_draft.as_ref().expect("the draft opens on the new bookmark");
+        assert_eq!(draft.bookmark_id, new.id);
+        assert!(draft.anchor().is_some());
     }
 
     #[test]

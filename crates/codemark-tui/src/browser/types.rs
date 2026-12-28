@@ -114,6 +114,10 @@ pub enum DialogAction {
     /// showed; if it changed by the time the user confirms, they're asked
     /// again.
     DeleteTag { name: String, repo_roots: Vec<std::path::PathBuf>, usage: (usize, usize) },
+    /// Bookmark code a comment couldn't anchor to (it was outside the
+    /// shown bookmark's scope), then open the comment draft on the new
+    /// bookmark. Offered by `c` in the code preview.
+    BookmarkForComment(Box<super::comment_draft::OutOfScopeComment>),
 }
 
 impl DialogAction {
@@ -126,6 +130,7 @@ impl DialogAction {
             Self::DeleteCommentThread { .. } => "delete_comment_thread",
             Self::ApplyTransfer { .. } => "apply_transfer",
             Self::DeleteTag { .. } => "delete_tag",
+            Self::BookmarkForComment(_) => "bookmark_for_comment",
         }
     }
 }
