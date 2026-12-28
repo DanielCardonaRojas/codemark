@@ -176,6 +176,25 @@ impl Codemark {
         }
     }
 
+    /// [`Self::run`] from `dir` instead of the repo, parsing the JSON output.
+    fn run_json_in(&self, dir: &Path, args: &[&str]) -> serde_json::Value {
+        let output = Command::new(&self.binary)
+            .envs(std::env::vars())
+            .arg("--db")
+            .arg(&self.db_path)
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("failed to run codemark");
+        assert!(
+            output.status.success(),
+            "codemark {args:?} failed in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("JSON output")
+    }
+
     /// Run codemark without specifying --db (uses auto-detection + config).
     /// This is used to test config-based multi-database behavior.
     fn run_no_db(&self, args: &[&str]) -> CmdResult {
@@ -3398,4 +3417,121 @@ fn collection_list_with_repo_flag() {
         3,
         "Should list collections from both current repo (2) and specified repo (1)"
     );
+}
+
+/// A repo with committed `lib/{main,two,three}.dart` (one per checkout: a
+/// top-level Dart function's query names the whole file, so two functions of
+/// one file would share a bookmark), a worktree inside it
+/// (`.worktrees/inside`) and one outside it.
+fn worktree_repo() -> (Codemark, PathBuf, PathBuf, tempfile::TempDir) {
+    let cm = Codemark::with_git_repo();
+    // One commit with all three (`Codemark::commit` keeps only its own file).
+    let repo = git2::Repository::open(&cm.work_dir).unwrap();
+    std::fs::create_dir_all(cm.work_dir.join("lib")).unwrap();
+    let mut index = repo.index().unwrap();
+    for (name, body) in [("main", "one"), ("two", "two"), ("three", "three")] {
+        let path = format!("lib/{name}.dart");
+        std::fs::write(cm.work_dir.join(&path), format!("int {body}() {{\n  return 1;\n}}\n"))
+            .unwrap();
+        index.add_path(Path::new(&path)).unwrap();
+    }
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let sig = repo.signature().unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[]).unwrap();
+    let inside = cm.work_dir.join(".worktrees/inside");
+    std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+    repo.worktree("inside", &inside, None).unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = outside_dir.path().join("outside");
+    repo.worktree("outside", &outside, None).unwrap();
+    (cm, inside, outside, outside_dir)
+}
+
+/// `show`'s bookmark object, whatever the output nests it in.
+fn shown_bookmark(shown: &serde_json::Value) -> &serde_json::Value {
+    if shown["data"]["bookmark"].is_object() { &shown["data"]["bookmark"] } else { &shown["data"] }
+}
+
+/// `add` from a linked worktree stores the same repo-relative path as from
+/// the main checkout, wherever the worktree lives, and records the
+/// worktree's branch so the bookmark opens there (#395).
+#[test]
+fn add_from_a_worktree_stores_a_repo_relative_path() {
+    let (cm, inside, outside, _outside_dir) = worktree_repo();
+    for (label, dir, file, branch) in [
+        ("main", cm.work_dir.clone(), "lib/main.dart", None),
+        ("inside", inside, "lib/two.dart", Some("inside")),
+        ("outside", outside, "lib/three.dart", Some("outside")),
+    ] {
+        let json = cm.run_json_in(&dir, &["add", "--file", file, "--range", "1-3"]);
+        let id = json["data"]["id"].as_str().unwrap().to_string();
+        let shown = cm.run_json_in(&cm.work_dir, &["show", &id]);
+        let bookmark = shown_bookmark(&shown);
+        assert_eq!(bookmark["file_path"], file, "from the {label} checkout");
+        assert_eq!(bookmark["branch"].as_str(), branch, "from the {label} checkout");
+    }
+}
+
+/// Uncommitted code in a worktree is recorded as dirty even when the main
+/// checkout's copy is clean.
+#[test]
+fn add_from_a_worktree_records_its_dirty_state() {
+    let (cm, _inside, outside, _outside_dir) = worktree_repo();
+    std::fs::write(outside.join("lib/fresh.dart"), "int fresh() {\n  return 4;\n}\n").unwrap();
+    let json = cm.run_json_in(&outside, &["add", "--file", "lib/fresh.dart", "--range", "1-3"]);
+    let id = json["data"]["id"].as_str().unwrap().to_string();
+    let shown = cm.run_json_in(&outside, &["show", &id]);
+    // The newest resolution is the one `add` recorded from the code it read.
+    // (`insert_bookmark`'s placeholder under it is always clean.)
+    let latest = &shown["data"]["resolutions"][0];
+    assert_eq!(latest["is_dirty"], true, "untracked in the worktree: {shown}");
+}
+
+/// A bookmark of a file only the worktree has resolves from the main
+/// checkout, and `resolve` reports the worktree's copy.
+#[test]
+fn a_worktree_only_file_resolves_from_the_main_checkout() {
+    let (cm, inside, _outside, _outside_dir) = worktree_repo();
+    std::fs::write(inside.join("lib/only_here.dart"), "int only() {\n  return 1;\n}\n").unwrap();
+    let json = cm.run_json_in(&inside, &["add", "--file", "lib/only_here.dart", "--range", "1-3"]);
+    let id = json["data"]["id"].as_str().unwrap().to_string();
+    let resolved = cm.run_json_in(&cm.work_dir, &["resolve", &id]);
+    assert_eq!(resolved["success"], true, "{resolved}");
+    let reported = resolved.to_string();
+    let inside_path = inside.canonicalize().unwrap().join("lib/only_here.dart");
+    assert!(
+        reported.contains(&*inside_path.to_string_lossy()),
+        "reports the worktree's file, {}: {resolved}",
+        inside_path.display()
+    );
+}
+
+/// The same code bookmarked from another checkout isn't silently reused:
+/// that bookmark opens there, so these notes would land on other code.
+#[test]
+fn add_does_not_reuse_a_bookmark_from_another_checkout() {
+    let (cm, inside, _outside, _outside_dir) = worktree_repo();
+    let json = cm.run_json_in(&cm.work_dir, &["add", "--file", "lib/main.dart", "--range", "1-3"]);
+    let main_id = json["data"]["id"].as_str().unwrap().to_string();
+
+    let refused = Command::new(&cm.binary)
+        .envs(std::env::vars())
+        .args(["--db", &cm.db_path.to_string_lossy(), "--format", "json"])
+        .args(["add", "--file", "lib/main.dart", "--range", "1-3", "--note", "from inside"])
+        .current_dir(&inside)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "refused from the worktree");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("already bookmarked") && stderr.contains(&main_id[..8]), "{stderr}");
+    let shown = cm.run_json_in(&cm.work_dir, &["show", &main_id]);
+    assert!(!shown.to_string().contains("from inside"), "no note landed on main's bookmark");
+
+    // In a collection, the collection's branch picks the checkout: reused.
+    let json = cm.run_json_in(
+        &inside,
+        &["add", "--file", "lib/main.dart", "--range", "1-3", "--collection", "wt-tour"],
+    );
+    assert_eq!(json["success"], true, "{json}");
 }

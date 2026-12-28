@@ -1591,6 +1591,7 @@ pub fn write_resolution_output(
     bm: &Bookmark,
     result: &resolution::ResolutionResult,
     db_path: &std::path::Path,
+    checkout: &codemark_core::git::checkout::Checkout,
     stale_threshold: u32,
 ) -> Result<()> {
     use crate::cli::output::short_id;
@@ -1598,8 +1599,9 @@ pub fn write_resolution_output(
     // Get first annotation's note for display
     let note = bm.annotations.first().and_then(|a| a.notes.as_deref());
 
-    // Resolve relative path to absolute for output
-    let absolute_path = git_context::resolve_bookmark_file_path(&result.file_path, db_path)?;
+    // Resolve relative path to absolute for output, in the checkout the file
+    // was read from (a linked worktree's copy, for a bookmark opening there).
+    let absolute_path = checkout.path_of(&result.file_path, db_path)?;
     let absolute_path_str = absolute_path.to_string_lossy();
 
     match mode {

@@ -41,7 +41,7 @@ fn build_comments(bookmark_id: &str, bodies: &[String], author: &str) -> Vec<Boo
 /// Add a new bookmark from a file range or git hunk.
 pub async fn handle_add(cli: &Cli, mode: &OutputMode, args: &AddArgsOriginal) -> Result<()> {
     let lang = resolve_language(args.lang.as_deref(), &args.file)?;
-    let (abs_path, rel_path) = resolve_file_path(&args.file)?;
+    let (abs_path, rel_path, checkout) = resolve_file_path(&args.file)?;
 
     let mut parser = codemark_core::parser::languages::Parser::new(lang.clone())?;
     // `Parser::new` may fall back to the built-in when a dynamic override fails
@@ -125,7 +125,8 @@ pub async fn handle_add(cli: &Cli, mode: &OutputMode, args: &AddArgsOriginal) ->
         // resolution needs the identity to ask for the same one back.
         grammar_source: Some(lang.identity()),
         forked_from: None,
-        branch: None,
+        // A file read from a linked worktree keeps opening there (#395).
+        branch: checkout.worktree_branch.clone(),
         file_path: rel_path.clone(),
         content_hash: Some(content_hash.clone()),
         commit_hash: commit_hash.clone(),
@@ -157,6 +158,14 @@ pub async fn handle_add(cli: &Cli, mode: &OutputMode, args: &AddArgsOriginal) ->
     let is_new = actual_bookmark_id == bookmark_id;
     if !is_new {
         refuse_hash_collision(&db, &actual_bookmark_id, &content_hash, match_count)?;
+        // Nothing is written yet: reusing a bookmark that opens in another
+        // checkout would attach these notes to that checkout's code (#395).
+        codemark_core::engine::new_bookmark::refuse_other_checkout(
+            &db,
+            &actual_bookmark_id,
+            checkout.worktree_branch.as_deref(),
+            args.collection.is_some(),
+        )?;
     }
 
     // Insert annotations with notes and context if provided
@@ -232,12 +241,8 @@ pub async fn handle_add(cli: &Cli, mode: &OutputMode, args: &AddArgsOriginal) ->
         let breadcrumbs_json =
             if breadcrumbs.is_empty() { None } else { serde_json::to_string(&breadcrumbs).ok() };
 
-        let repo_root = if let Some(ref ctx) = git_context::detect_context(&cwd) {
-            ctx.repo_root.clone()
-        } else {
-            cwd.clone()
-        };
-        let is_dirty = !git_context::is_file_clean(&repo_root, &rel_path).unwrap_or(false);
+        // In the checkout the file was read from (`rel_path` is relative to it).
+        let is_dirty = !git_context::is_file_clean(&checkout.root, &rel_path).unwrap_or(false);
 
         let initial_res = Resolution {
             is_dirty,
@@ -310,7 +315,7 @@ pub async fn handle_add_from_snippet(
     args: &AddFromSnippetArgs,
 ) -> Result<()> {
     let lang = resolve_language(args.lang.as_deref(), &args.file)?;
-    let (abs_path, rel_path) = resolve_file_path(&args.file)?;
+    let (abs_path, rel_path, checkout) = resolve_file_path(&args.file)?;
 
     // Read snippet from stdin
     let mut snippet = String::new();
@@ -390,7 +395,8 @@ pub async fn handle_add_from_snippet(
         // resolution needs the identity to ask for the same one back.
         grammar_source: Some(lang.identity()),
         forked_from: None,
-        branch: None,
+        // A file read from a linked worktree keeps opening there (#395).
+        branch: checkout.worktree_branch.clone(),
         file_path: rel_path.clone(),
         content_hash: Some(content_hash.clone()),
         commit_hash: commit_hash.clone(),
@@ -422,6 +428,14 @@ pub async fn handle_add_from_snippet(
     let is_new = actual_bookmark_id == bookmark_id;
     if !is_new {
         refuse_hash_collision(&db, &actual_bookmark_id, &content_hash, match_count)?;
+        // Nothing is written yet: reusing a bookmark that opens in another
+        // checkout would attach these notes to that checkout's code (#395).
+        codemark_core::engine::new_bookmark::refuse_other_checkout(
+            &db,
+            &actual_bookmark_id,
+            checkout.worktree_branch.as_deref(),
+            args.collection.is_some(),
+        )?;
     }
 
     // Insert annotations with notes and context if provided
@@ -496,12 +510,8 @@ pub async fn handle_add_from_snippet(
         let breadcrumbs_json =
             if breadcrumbs.is_empty() { None } else { serde_json::to_string(&breadcrumbs).ok() };
 
-        let repo_root = if let Some(ref ctx) = git_context::detect_context(&cwd) {
-            ctx.repo_root.clone()
-        } else {
-            cwd.clone()
-        };
-        let is_dirty = !git_context::is_file_clean(&repo_root, &rel_path).unwrap_or(false);
+        // In the checkout the file was read from (`rel_path` is relative to it).
+        let is_dirty = !git_context::is_file_clean(&checkout.root, &rel_path).unwrap_or(false);
 
         let initial_res = Resolution {
             is_dirty,
@@ -570,7 +580,7 @@ pub async fn handle_add_from_query(
     args: &AddFromQueryArgs,
 ) -> Result<()> {
     let lang = resolve_language(args.lang.as_deref(), &args.file)?;
-    let (abs_path, rel_path) = resolve_file_path(&args.file)?;
+    let (abs_path, rel_path, checkout) = resolve_file_path(&args.file)?;
 
     let mut parser = codemark_core::parser::languages::Parser::new(lang.clone())?;
     // The parser's grammar, not the requested one — see `handle_add`. The query
@@ -655,7 +665,8 @@ pub async fn handle_add_from_query(
         // resolution needs the identity to ask for the same one back.
         grammar_source: Some(lang.identity()),
         forked_from: None,
-        branch: None,
+        // A file read from a linked worktree keeps opening there (#395).
+        branch: checkout.worktree_branch.clone(),
         file_path: rel_path.clone(),
         content_hash: Some(content_hash.clone()),
         commit_hash: commit_hash.clone(),
@@ -685,6 +696,16 @@ pub async fn handle_add_from_query(
         None => db.insert_bookmark(&bookmark)?,
     };
     let is_new = actual_bookmark_id == bookmark_id;
+    if !is_new {
+        // Nothing is written yet: reusing a bookmark that opens in another
+        // checkout would attach these notes to that checkout's code (#395).
+        codemark_core::engine::new_bookmark::refuse_other_checkout(
+            &db,
+            &actual_bookmark_id,
+            checkout.worktree_branch.as_deref(),
+            args.collection.is_some(),
+        )?;
+    }
 
     // Insert annotations with notes and context if provided
     if !args.note.is_empty() || args.context.is_some() {
@@ -757,12 +778,8 @@ pub async fn handle_add_from_query(
         let breadcrumbs_json =
             if breadcrumbs.is_empty() { None } else { serde_json::to_string(&breadcrumbs).ok() };
 
-        let repo_root = if let Some(ref ctx) = git_context::detect_context(&cwd) {
-            ctx.repo_root.clone()
-        } else {
-            cwd.clone()
-        };
-        let is_dirty = !git_context::is_file_clean(&repo_root, &rel_path).unwrap_or(false);
+        // In the checkout the file was read from (`rel_path` is relative to it).
+        let is_dirty = !git_context::is_file_clean(&checkout.root, &rel_path).unwrap_or(false);
 
         let initial_res = Resolution {
             is_dirty,
@@ -925,9 +942,14 @@ pub async fn handle_resolve(cli: &Cli, mode: &OutputMode, args: &ResolveArgs) ->
         let lang: Language = bm.grammar()?;
         let mut cache = ParseCache::new(lang.clone())?;
         let ts_lang = cache.language().clone();
-        let provider = codemark_core::vfs::LocalFileProvider;
+        // Read it where it is checked out, as `show` does: a bookmark added
+        // from a linked worktree records that worktree's branch (#395).
+        let checkout = codemark_core::git::checkout::Worktrees::for_db(db.path())
+            .checkout_for_bookmark(db, &bm);
+        let provider = checkout.provider();
 
-        let result = resolution::resolve(&bm, &mut cache, &ts_lang, db.path(), &provider).await?;
+        let result =
+            resolution::resolve(&bm, &mut cache, &ts_lang, db.path(), provider.as_ref()).await?;
 
         let config = super::load_config(cli);
         // In dry-run mode, skip database updates and just show the result
@@ -937,6 +959,7 @@ pub async fn handle_resolve(cli: &Cli, mode: &OutputMode, args: &ResolveArgs) ->
                 &bm,
                 &result,
                 db.path(),
+                &checkout,
                 config.health.stale_days(),
             );
         }
@@ -970,12 +993,19 @@ pub async fn handle_resolve(cli: &Cli, mode: &OutputMode, args: &ResolveArgs) ->
             serde_json::to_string(&result.breadcrumbs).ok()
         };
 
-        let repo_base = db.path().parent().unwrap_or_else(|| db.path());
+        // The checkout it was read from: its dirty state and its commit.
+        let repo_base = match checkout.worktree_root() {
+            Some(root) => root,
+            None => db.path().parent().unwrap_or_else(|| db.path()),
+        };
         let git_ctx = git_context::detect_context(repo_base);
-        let repo_root = git_ctx
-            .as_ref()
-            .map(|ctx| ctx.repo_root.clone())
-            .unwrap_or_else(|| repo_base.to_path_buf());
+        let repo_root = match checkout.worktree_root() {
+            Some(root) => root.to_path_buf(),
+            None => git_ctx
+                .as_ref()
+                .map(|ctx| ctx.repo_root.clone())
+                .unwrap_or_else(|| repo_base.to_path_buf()),
+        };
         let is_dirty = !git_context::is_file_clean(&repo_root, &result.file_path).unwrap_or(false);
 
         // Record resolution
@@ -1001,7 +1031,14 @@ pub async fn handle_resolve(cli: &Cli, mode: &OutputMode, args: &ResolveArgs) ->
             db.update_bookmark_resolution_id(&bm.id, &res_id)?;
         }
 
-        write_resolution_output(mode, &bm, &result, db.path(), config.health.stale_days())?;
+        write_resolution_output(
+            mode,
+            &bm,
+            &result,
+            db.path(),
+            &checkout,
+            config.health.stale_days(),
+        )?;
     } else {
         // Batch resolution — fan out across all DBs
         let health_input = args.health.as_deref().or(args.status.as_deref());
@@ -1385,17 +1422,28 @@ fn resolve_language(lang_flag: Option<&str>, file: &std::path::Path) -> Result<L
     })
 }
 
-fn resolve_file_path(file: &std::path::Path) -> Result<(std::path::PathBuf, String)> {
+/// The file's absolute path, its repo-relative path, and the checkout that
+/// path is relative to (the linked worktree the file is in, else the main
+/// checkout; the current directory outside git).
+fn resolve_file_path(
+    file: &std::path::Path,
+) -> Result<(std::path::PathBuf, String, git_context::FileCheckout)> {
     let abs =
         if file.is_absolute() { file.to_path_buf() } else { std::env::current_dir()?.join(file) };
     if !abs.exists() {
         return Err(Error::Input(format!("file not found: {}", file.display())));
     }
     let cwd = std::env::current_dir()?;
-    let rel = if let Some(ctx) = git_context::detect_context(&cwd) {
-        git_context::relative_to_root(&ctx.repo_root, &abs)?
+    let (rel, checkout) = if let Some(ctx) = git_context::detect_context(&cwd) {
+        // From the checkout the file is in: `ctx.repo_root` is the main
+        // checkout (it holds the shared database), so a file in a linked
+        // worktree measured from there gained a `.worktrees/<name>/` prefix,
+        // or wasn't "under the repo root" at all (#395).
+        let checkout = git_context::checkout_for_file(&ctx.repo_root, &abs);
+        (git_context::relative_to_root(&checkout.root, &abs)?, checkout)
     } else {
-        file.to_string_lossy().to_string()
+        let checkout = git_context::FileCheckout { root: cwd, worktree_branch: None };
+        (file.to_string_lossy().to_string(), checkout)
     };
-    Ok((abs, rel))
+    Ok((abs, rel, checkout))
 }

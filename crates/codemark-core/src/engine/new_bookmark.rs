@@ -130,7 +130,7 @@ pub fn create_from_source(db: &Database, new: &NewBookmark<'_>) -> Result<Create
         let is_new = id == bookmark.id;
         if !is_new {
             refuse_look_alike(db, &id, &content_hash, match_count)?;
-            refuse_other_checkout(db, &id, new)?;
+            refuse_other_checkout(db, &id, new.branch.as_deref(), new.collection.is_some())?;
         }
         tracing::debug!(
             target: "codemark::db",
@@ -210,25 +210,48 @@ fn refuse_look_alike(
     )))
 }
 
-/// Code read from a linked worktree must not reuse a bookmark that opens in
-/// another checkout. Outside a collection (whose branch picks the checkout)
-/// the bookmark opens where its own `branch` or its collections put it; when
-/// that is not this worktree, refuse rather than change the shared row's
-/// branch, which would move it for everyone else holding it.
-fn refuse_other_checkout(db: &Database, existing_id: &str, new: &NewBookmark<'_>) -> Result<()> {
-    let Some(branch) = new.branch.as_deref() else { return Ok(()) };
-    if new.collection.is_some() {
+/// Code must not reuse a bookmark that opens in another checkout: read from
+/// linked worktree `branch` (`None`: the main checkout), the reused bookmark
+/// has to open there too. Outside a collection (whose branch picks the
+/// checkout) a bookmark opens where its own `branch` or its collections put
+/// it; when that is another checkout, refuse rather than change the shared
+/// row's branch, which would move it for everyone else holding it.
+///
+/// Both directions matter: a worktree reusing a main-checkout bookmark would
+/// read main's code, and the main checkout reusing a worktree's bookmark (a
+/// bookmark added there records the worktree's branch) would keep opening
+/// the worktree's code.
+pub fn refuse_other_checkout(
+    db: &Database,
+    existing_id: &str,
+    branch: Option<&str>,
+    in_collection: bool,
+) -> Result<()> {
+    if in_collection {
         return Ok(());
     }
     let Some(existing) = db.get_bookmark(existing_id)? else { return Ok(()) };
     let opens_in = Worktrees::for_db(db.path()).checkout_for_bookmark(db, &existing);
-    if matches!(&opens_in, Checkout::Worktree { branch: b, .. } if b == branch) {
+    let same = match (&opens_in, branch) {
+        (Checkout::Main, None) => true,
+        (Checkout::Worktree { branch: b, .. }, Some(branch)) => b == branch,
+        _ => false,
+    };
+    if same {
         return Ok(());
     }
-    tracing::debug!(target: "codemark::db", %existing_id, %branch, opens_in = ?opens_in.branch(), "reusable bookmark opens in another checkout");
+    tracing::debug!(target: "codemark::db", %existing_id, ?branch, opens_in = ?opens_in.branch(), "reusable bookmark opens in another checkout");
+    let here = match branch {
+        Some(branch) => format!("the `{branch}` worktree"),
+        None => "the main checkout".to_string(),
+    };
+    let there = match opens_in.branch() {
+        Some(other) => format!("`{other}`"),
+        None => "the main checkout".to_string(),
+    };
     Err(Error::Input(format!(
-        "this code is already bookmarked ({existing_id}) outside the `{branch}` worktree; \
-         open that bookmark there to comment on it"
+        "this code is already bookmarked ({existing_id}), opening in {there}, not {here}; \
+         use that bookmark from there, or add this one to a collection"
     )))
 }
 
@@ -300,6 +323,46 @@ mod tests {
             NewBookmark { branch: Some("feature".into()), ..new_bookmark(&rust, range) };
         let err = create_from_source(&db, &from_worktree).unwrap_err();
         assert!(matches!(err, Error::Input(_)), "{err:?}");
+    }
+
+    fn plain_bookmark(id: &str, query: &str, branch: Option<&str>) -> Bookmark {
+        Bookmark {
+            id: id.to_string(),
+            query: query.to_string(),
+            language: "rust".to_string(),
+            grammar_source: None,
+            forked_from: None,
+            branch: branch.map(str::to_string),
+            file_path: "src/a.rs".to_string(),
+            content_hash: None,
+            commit_hash: None,
+            health: BookmarkHealth::Active,
+            resolution_method: None,
+            last_resolved_at: None,
+            stale_since: None,
+            created_at: "2026-12-28T00:00:00Z".to_string(),
+            created_by: None,
+            current_resolution_id: None,
+            repo_id: None,
+            tags: Vec::new(),
+            annotations: Vec::new(),
+            comments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_main_checkout_does_not_reuse_a_worktree_bookmark() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("t.db")).unwrap();
+        db.insert_bookmark(&plain_bookmark("in-feature", "(x) @target", Some("feature"))).unwrap();
+        // `feature` is checked out nowhere here, so it doesn't open in main.
+        let err = refuse_other_checkout(&db, "in-feature", None, false).unwrap_err();
+        assert!(err.to_string().contains("not the main checkout"), "{err}");
+        // A collection picks the checkout instead.
+        assert!(refuse_other_checkout(&db, "in-feature", None, true).is_ok());
+        // A main-checkout bookmark is reused from the main checkout.
+        db.insert_bookmark(&plain_bookmark("in-main", "(y) @target", None)).unwrap();
+        assert!(refuse_other_checkout(&db, "in-main", None, false).is_ok());
     }
 
     #[test]

@@ -278,17 +278,25 @@ impl FileProvider for NotCheckedOutFileProvider {
 /// parent directories (a nested `.codemark/`), and return it with `dir`'s
 /// path relative to the main working tree.
 fn open_main_repo(dir: &Path) -> std::result::Result<(git2::Repository, PathBuf), git2::Error> {
-    let mut repo = git2::Repository::discover(dir)?;
-    if repo.is_worktree() {
-        // The database lives in the main checkout, but be safe: hop to it.
-        repo = git2::Repository::open(repo.commondir())?;
-    }
-    let workdir = repo
+    let found = git2::Repository::discover(dir)?;
+    // The subdirectory is measured within the checkout `dir` is in. For a
+    // linked worktree that is the worktree, not the main checkout: measured
+    // from the main checkout, a worktree inside it (`.worktrees/x`) read as a
+    // project nested at `.worktrees/x/` and every path gained that prefix
+    // (#395).
+    let workdir = found
         .workdir()
         .ok_or_else(|| git2::Error::from_str("bare repository has no worktrees to read"))?;
     let workdir = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
-    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let subdir = dir.strip_prefix(&workdir).map(Path::to_path_buf).unwrap_or_default();
+    let canonical_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let subdir = canonical_dir.strip_prefix(&workdir).map(Path::to_path_buf).unwrap_or_default();
+    let repo = if found.is_worktree() {
+        // The database lives in the main checkout, but be safe: hop to it
+        // for the list of worktrees.
+        git2::Repository::open(found.commondir())?
+    } else {
+        found
+    };
     Ok((repo, subdir))
 }
 
@@ -548,6 +556,33 @@ mod tests {
         );
         let reused = create_from_source(&db, &new(Some("feature"))).unwrap();
         assert_eq!(reused.id, existing.id);
+    }
+
+    /// Discovering from inside a linked worktree that lives in the main
+    /// checkout (`.worktrees/x`): the worktree isn't a project nested at
+    /// `.worktrees/x/`, so no checkout's root gains that prefix (#395).
+    #[test]
+    fn discovering_from_a_worktree_inside_the_checkout_adds_no_prefix() {
+        let r = Repo::new();
+        let inside = r.root.join(".worktrees/feature");
+        fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        let mut opts = git2::WorktreeAddOptions::new();
+        let feature = r.repo.find_reference("refs/heads/feature").unwrap();
+        opts.reference(Some(&feature));
+        r.repo.worktree("feature", &inside, Some(&opts)).unwrap();
+        let inside = fs::canonicalize(&inside).unwrap();
+
+        let (_, subdir) = open_main_repo(&inside).unwrap();
+        assert_eq!(subdir, PathBuf::new(), "the worktree's own top level");
+        let wts = Worktrees::discover(&inside);
+        let checkout = wts.checkout_for_branch(Some("feature"));
+        let root = checkout.worktree_root().map(Path::to_path_buf).unwrap_or(inside.clone());
+        assert_eq!(root, inside, "no .worktrees/feature/ appended");
+
+        // A subdirectory of the worktree is still a nested project there.
+        fs::create_dir_all(inside.join("pkg")).unwrap();
+        let (_, subdir) = open_main_repo(&inside.join("pkg")).unwrap();
+        assert_eq!(subdir, PathBuf::from("pkg"));
     }
 
     /// A `.codemark/` nested below the repo's top level: paths are relative to
