@@ -346,6 +346,11 @@ impl CodePreview {
     ///
     /// The theme is shared via `Arc`; resolve it once at the app level (e.g. via
     /// [`crate::theme::ThemeRegistry`]) and hand the same `Arc` to every preview.
+    /// The theme the preview is highlighted with.
+    pub fn theme(&self) -> &Arc<Theme> {
+        &self.theme
+    }
+
     pub fn set_theme(&mut self, theme: Arc<Theme>) {
         self.theme = theme;
         // Cached highlights carry the old theme's colors; drop them.

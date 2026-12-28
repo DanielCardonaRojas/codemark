@@ -1636,9 +1636,14 @@ impl RightPane {
         self.pager_current = snapshot.pager_current;
         self.steps.tabs.set_selected(snapshot.steps_tab);
         self.details.tabs.set_selected(snapshot.details_tab);
-        if let Some(saved) = snapshot.preview
+        if let Some(mut saved) = snapshot.preview
             && let Some(preview) = self.steps.get_step_preview_mut()
         {
+            // The theme may have changed since (Settings re-themes the live
+            // preview): keep the saved cursor and scroll, not its colors.
+            if !std::sync::Arc::ptr_eq(saved.theme(), preview.theme()) {
+                saved.set_theme(std::sync::Arc::clone(preview.theme()));
+            }
             *preview = saved;
             self.shown_preview = snapshot.shown_preview;
             self.shown_preview_base = snapshot.shown_preview_base;

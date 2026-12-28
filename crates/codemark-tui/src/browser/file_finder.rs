@@ -1903,4 +1903,20 @@ mod tests {
         assert!(!layout.is_creating_bookmark());
         assert_eq!(cursor(&layout), before, "the cursor is where it was");
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_theme_change_in_the_mode_reaches_the_restored_preview() {
+        let root = git_repo();
+        let mut layout = layout_on(&root);
+        key(&mut layout, KeyCode::Char('f'));
+        wait_indexed(&mut layout).await;
+        // Settings re-themes the live preview while the finder is open.
+        let new_theme = std::sync::Arc::new(
+            (**layout.right_pane.steps.get_step_preview().unwrap().theme()).clone(),
+        );
+        layout.right_pane.steps.get_step_preview_mut().unwrap().set_theme(new_theme.clone());
+        key(&mut layout, KeyCode::Esc);
+        let restored = layout.right_pane.steps.get_step_preview().unwrap().theme();
+        assert!(std::sync::Arc::ptr_eq(restored, &new_theme), "the new theme, not the saved one");
+    }
 }
