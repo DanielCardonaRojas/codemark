@@ -81,8 +81,12 @@ installers = ["shell", "powershell"]
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 # The preferred dist version to use in CI (Cargo.toml SemVer syntax)
 cargo-dist-version = "0.32.0"
-# Path that installers should place binaries in
-install-path = "CARGO_HOME"
+# Where the shell/PowerShell installers place binaries: the first of these that
+# resolves wins. $XDG_BIN_HOME if set, else $XDG_DATA_HOME/../bin, else
+# ~/.local/bin (the XDG convention, as uv does). Not CARGO_HOME: the script is
+# for users who don't necessarily have Rust, and shouldn't create ~/.cargo or
+# add it to PATH. Rust users who want ~/.cargo/bin use `cargo install` instead.
+install-path = ["$XDG_BIN_HOME/", "$XDG_DATA_HOME/../bin", "~/.local/bin"]
 # Whether to install an updater program
 install-updater = false
 # Don't have dist create the GitHub Release. The release is created/published

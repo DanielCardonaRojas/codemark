@@ -6,10 +6,20 @@ local function find_binary()
   if vim.fn.executable("codemark") == 1 then
     return "codemark"
   end
-  -- Check cargo bin
-  local cargo_bin = vim.fn.expand("~/.cargo/bin/codemark")
-  if vim.fn.executable(cargo_bin) == 1 then
-    return cargo_bin
+  -- Check the install script's dirs (XDG chain), then cargo bin
+  local candidates = {}
+  if vim.env.XDG_BIN_HOME and vim.env.XDG_BIN_HOME ~= "" then
+    table.insert(candidates, vim.env.XDG_BIN_HOME .. "/codemark")
+  end
+  if vim.env.XDG_DATA_HOME and vim.env.XDG_DATA_HOME ~= "" then
+    table.insert(candidates, vim.env.XDG_DATA_HOME .. "/../bin/codemark")
+  end
+  table.insert(candidates, vim.fn.expand("~/.local/bin/codemark"))
+  table.insert(candidates, vim.fn.expand("~/.cargo/bin/codemark"))
+  for _, path in ipairs(candidates) do
+    if vim.fn.executable(path) == 1 then
+      return path
+    end
   end
   return "codemark"
 end
