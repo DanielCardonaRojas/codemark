@@ -271,7 +271,15 @@ impl MarkdownPanel {
             .wrap(Wrap { trim: false })
             .scroll((self.scroll_offset, 0))
             .render(area, &mut scratch);
-        match scratch.cell(pos)?.fg {
+        // Only a wide character's first cell carries its style: a click on
+        // the cell it spills into belongs to the character on its left.
+        let owner = pos
+            .x
+            .checked_sub(1)
+            .filter(|&x| x >= area.x)
+            .filter(|&x| scratch.cell((x, pos.y)).is_some_and(|c| c.symbol().width() > 1))
+            .map_or(pos, |x| Position::new(x, pos.y));
+        match scratch.cell(owner)?.fg {
             Color::Rgb(r, g, b) => Some(u32::from_be_bytes([0, r, g, b]) as usize),
             _ => None,
         }
@@ -1538,6 +1546,16 @@ mod tests {
         assert!(!click(&mut panel, 4, 0), "scrollbar column");
         assert!(click(&mut panel, 3, 0));
         OPENED.with(|o| assert_eq!(o.borrow().as_slice(), ["https://under.test".to_string()]));
+    }
+
+    #[test]
+    fn both_cells_of_a_wide_character_link_are_clickable() {
+        let mut panel = link_panel("[界](https://wide.test) x");
+        draw(&panel, Rect::new(0, 0, 20, 2));
+        assert!(click(&mut panel, 0, 0), "left cell");
+        assert!(click(&mut panel, 1, 0), "right cell");
+        assert!(!click(&mut panel, 3, 0), "plain text after the link");
+        OPENED.with(|o| assert_eq!(o.borrow().len(), 2));
     }
 
     #[test]
