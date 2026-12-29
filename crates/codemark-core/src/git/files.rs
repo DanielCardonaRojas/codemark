@@ -41,6 +41,71 @@ pub fn tracked_files(repo_root: &Path) -> Result<Vec<String>> {
     Ok(files)
 }
 
+/// The working tree to read `repo_root`'s files from, preferring the
+/// checkout `cwd` is in.
+///
+/// `repo_root` is where the project's `.codemark/` lives: the parent of the
+/// repository's common git dir (see
+/// [`detect_context`](super::context::detect_context)). That is the main
+/// checkout of an ordinary clone, but for a bare clone it is no checkout at
+/// all: the directory holding `.bare/` (or the one holding `repo.git/`),
+/// which has no index to list and no files to read. And from a linked
+/// worktree, the main checkout's files aren't the ones being worked on.
+///
+/// So when `cwd` is in a checkout (main or linked) of the same repository,
+/// that checkout is used, with a nested project's subdirectory (`pkg/`)
+/// appended. Otherwise a bare clone falls back to its first worktree, and
+/// anything else keeps `repo_root`. Paths under the result are still
+/// repo-relative, as bookmarks store them (the same in every worktree).
+pub fn checkout_root(repo_root: &Path, cwd: Option<&Path>) -> std::path::PathBuf {
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let root = canonical(repo_root);
+    let here = cwd.and_then(|cwd| git2::Repository::discover(cwd).ok());
+    if let Some(here) = &here
+        && let Some(workdir) = here.workdir()
+    {
+        let common = canonical(here.commondir());
+        // `repo_root` is this repository's own root (detect_context's).
+        if common.parent() == Some(root.as_path()) {
+            tracing::debug!(target: "codemark::git", repo = %repo_root.display(), checkout = %workdir.display(), "reading files from the current checkout");
+            return workdir.to_path_buf();
+        }
+        // A project nested in this repository's main checkout.
+        if let Ok(main) = git2::Repository::discover(repo_root)
+            && canonical(main.commondir()) == common
+            && let Some(main_workdir) = main.workdir()
+            && let Ok(sub) = root.strip_prefix(canonical(main_workdir))
+        {
+            let checkout = workdir.join(sub);
+            tracing::debug!(target: "codemark::git", repo = %repo_root.display(), checkout = %checkout.display(), "reading a nested project's files from the current checkout");
+            return checkout;
+        }
+    }
+    // Not launched from one of its checkouts: a bare clone still has to be
+    // read from one of its worktrees.
+    if let Ok(repo) = git2::Repository::discover(repo_root)
+        && repo.is_bare()
+        && canonical(repo.path()).parent() == Some(root.as_path())
+        && let Some(workdir) = first_worktree(&repo)
+    {
+        tracing::debug!(target: "codemark::git", repo = %repo_root.display(), checkout = %workdir.display(), "bare repository: reading files from its first worktree");
+        return workdir;
+    }
+    repo_root.to_path_buf()
+}
+
+/// The working tree of `repo`'s first (by name) valid linked worktree.
+fn first_worktree(repo: &git2::Repository) -> Option<std::path::PathBuf> {
+    let names = repo.worktrees().ok()?;
+    let mut names: Vec<&str> = names.iter().flatten().collect();
+    names.sort_unstable();
+    names.into_iter().find_map(|name| {
+        let worktree = repo.find_worktree(name).ok()?;
+        worktree.validate().ok()?;
+        Some(worktree.path().to_path_buf())
+    })
+}
+
 /// Where the project at `repo_root` sits in its git repository's tree, as
 /// a prefix for its project-relative paths: `"pkg/"` for a project nested
 /// at `pkg/`, `""` at the repository's root. Git trees and the index name
@@ -162,6 +227,102 @@ mod tests {
         assert_eq!(files, vec!["Cargo.toml", "src/lib.rs"]);
         assert_eq!(project_prefix(&dir.path().join("pkg")).unwrap(), "pkg/");
         assert_eq!(project_prefix(dir.path()).unwrap(), "");
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A repo at `<tmp>/src` on `main` with `lib.rs` and `pkg/mod.rs`.
+    fn source_repo(tmp: &Path) -> std::path::PathBuf {
+        let src = tmp.join("src");
+        fs::create_dir_all(src.join("pkg")).unwrap();
+        fs::write(src.join("lib.rs"), "").unwrap();
+        fs::write(src.join("pkg/mod.rs"), "").unwrap();
+        git(&src, &["init", "-q"]);
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-qm", "init"]);
+        src
+    }
+
+    fn canon(p: &Path) -> std::path::PathBuf {
+        fs::canonicalize(p).unwrap()
+    }
+
+    /// What the TUI's finder does: find the root as the CLI does, then list
+    /// the files of the checkout it reads from.
+    fn finder_files(cwd: &Path) -> Vec<String> {
+        let root = crate::git::context::detect_context(cwd).unwrap().repo_root;
+        tracked_files(&checkout_root(&root, Some(cwd))).unwrap()
+    }
+
+    #[test]
+    fn a_bare_clone_with_a_dot_bare_dir_reads_the_current_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = source_repo(tmp.path());
+        let mono = tmp.path().join("mono");
+        fs::create_dir_all(&mono).unwrap();
+        git(&mono, &["clone", "-q", "--bare", src.to_str().unwrap(), ".bare"]);
+        fs::write(mono.join(".git"), "gitdir: ./.bare\n").unwrap();
+        git(&mono, &["worktree", "add", "-q", "main"]);
+        git(&mono, &["worktree", "add", "-q", "-b", "feature", "feature"]);
+        fs::write(mono.join("feature/new.rs"), "").unwrap();
+        git(&mono.join("feature"), &["add", "new.rs"]);
+
+        // The root has no index of its own: this is the original bug.
+        let root = crate::git::context::detect_context(&mono.join("main")).unwrap().repo_root;
+        assert_eq!(canon(&root), canon(&mono));
+        assert!(tracked_files(&root).is_err());
+
+        assert_eq!(finder_files(&mono.join("main")), vec!["lib.rs", "pkg/mod.rs"]);
+        assert_eq!(finder_files(&mono.join("feature")), vec!["lib.rs", "new.rs", "pkg/mod.rs"]);
+        // From a subdirectory of a worktree, still that worktree.
+        assert_eq!(
+            canon(&checkout_root(&root, Some(&mono.join("main/pkg")))),
+            canon(&mono.join("main"))
+        );
+        // Launched elsewhere: the first worktree by name.
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert_eq!(
+            canon(&checkout_root(&root, Some(elsewhere.path()))),
+            canon(&mono.join("feature"))
+        );
+        assert_eq!(canon(&checkout_root(&root, None)), canon(&mono.join("feature")));
+    }
+
+    #[test]
+    fn a_bare_clone_with_worktrees_inside_it_reads_the_current_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = source_repo(tmp.path());
+        let bare = tmp.path().join("mono.git");
+        git(tmp.path(), &["clone", "-q", "--bare", src.to_str().unwrap(), "mono.git"]);
+        git(&bare, &["worktree", "add", "-q", "main"]);
+
+        assert_eq!(finder_files(&bare.join("main")), vec!["lib.rs", "pkg/mod.rs"]);
+    }
+
+    #[test]
+    fn a_linked_worktree_of_an_ordinary_clone_reads_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = source_repo(tmp.path());
+        git(&src, &["worktree", "add", "-q", "-b", "feature", ".worktrees/feature"]);
+        let wt = src.join(".worktrees/feature");
+        fs::write(wt.join("new.rs"), "").unwrap();
+        git(&wt, &["add", "new.rs"]);
+
+        assert_eq!(finder_files(&wt), vec!["lib.rs", "new.rs", "pkg/mod.rs"]);
+        assert_eq!(finder_files(&src), vec!["lib.rs", "pkg/mod.rs"]);
+        // A project nested at `pkg/` maps onto the worktree's `pkg/`.
+        assert_eq!(canon(&checkout_root(&src.join("pkg"), Some(&wt))), canon(&wt.join("pkg")));
+        // Launched outside the repository: the root as given.
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert_eq!(checkout_root(&src, Some(elsewhere.path())), src);
     }
 
     #[test]
