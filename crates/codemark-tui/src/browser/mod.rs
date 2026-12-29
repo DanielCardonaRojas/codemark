@@ -170,6 +170,10 @@ pub struct BrowserLayout {
     finder: Option<file_finder::FinderState>,
     /// Last id handed to a finder listing or preview read.
     finder_seq: u64,
+    /// The directory the TUI was started in: the finder reads each repo's
+    /// files from the checkout this is in, when it is one of the repo's (see
+    /// `codemark_core::git::files::checkout_root`).
+    launch_dir: Option<std::path::PathBuf>,
     /// The grammar registry client, for naming the grammar a file needs from
     /// the cached index. `None` until the event loop provides one.
     registry_client: Option<codemark_core::grammar::registry_source::RegistryClient>,
@@ -454,6 +458,7 @@ impl BrowserLayout {
             previous_focus: None,
             finder: None,
             finder_seq: 0,
+            launch_dir: std::env::current_dir().ok(),
             registry_client: None,
             last_left_focus: FocusArea::ContentPanel,
             workspace,

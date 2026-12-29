@@ -606,10 +606,10 @@ impl BrowserLayout {
         }
         let registry = self.registry_client.clone();
         let events = self.event_handler.clone();
-        tracing::debug!(target: "codemark::finder", generation, ?roots, "listing tracked files");
+        let cwd = self.launch_dir.clone();
+        tracing::debug!(target: "codemark::finder", generation, ?roots, ?cwd, "listing tracked files");
         tokio::task::spawn_blocking(move || {
             let index = registry.as_ref().and_then(|client| client.cached_index());
-            let cwd = std::env::current_dir().ok();
             let rows = index_files(&roots, cwd.as_deref(), index.as_ref());
             let _ = events.send(Event::FinderIndexed { generation, rows });
         });
@@ -1123,6 +1123,14 @@ impl BrowserLayout {
             codemark_core::git::context::read_file_at_commit(&root, commit, &git_path)
                 .map_or(true, |committed| committed != code)
         });
+        // Read from a linked worktree (of an ordinary or a bare clone), the
+        // bookmark records its branch so it keeps opening there, as the CLI's
+        // `add` does; the main checkout records none.
+        let branch = codemark_core::git::context::checkout_for_file(
+            Path::new(&repo_root),
+            &root.join(&file.row.path),
+        )
+        .worktree_branch;
         let repo_id = db.get_repo_by_root(&repo_root).ok().flatten().map(|r| r.id).or_else(|| {
             db.list_repos().ok().filter(|repos| repos.len() == 1).map(|mut r| r.remove(0).id)
         });
@@ -1138,7 +1146,7 @@ impl BrowserLayout {
                 repo_id,
                 commit_hash,
                 is_dirty,
-                branch: None,
+                branch,
                 collection: None,
             },
         );
@@ -1817,6 +1825,48 @@ mod tests {
             toast.success && toast.message.starts_with("Bookmarked lib/main.dart:5-9"),
             "{}",
             toast.message
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bookmark_from_a_linked_worktree_reopens_there() {
+        let root = git_repo();
+        let worktree = root.join(".worktrees/feature");
+        let out = std::process::Command::new("git")
+            .args(["worktree", "add", "-q", "-b", "feature"])
+            .arg(&worktree)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        // Only on the worktree's branch: the main checkout has no such file.
+        std::fs::write(worktree.join("lib/extra.dart"), DART).unwrap();
+        let out = std::process::Command::new("git")
+            .args(["add", "lib/extra.dart"])
+            .current_dir(&worktree)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        let mut layout = layout_on(&root);
+        layout.launch_dir = Some(worktree.clone());
+        open_file(&mut layout, "extra", "lib/extra.dart").await;
+        for _ in 0..6 {
+            key(&mut layout, KeyCode::Char('j'));
+        }
+        key(&mut layout, KeyCode::Char('m'));
+
+        let db = layout.workspace.db_for(Some(&root.to_string_lossy()));
+        let bookmarks = db.list_bookmarks(&Default::default()).unwrap();
+        assert_eq!(bookmarks.len(), 1, "one bookmark created");
+        let bookmark = &bookmarks[0];
+        assert_eq!(bookmark.file_path, "lib/extra.dart", "repo-relative, not under .worktrees/");
+        assert_eq!(bookmark.branch.as_deref(), Some("feature"));
+        let opens_in = codemark_core::git::checkout::Worktrees::for_db(db.path())
+            .checkout_for_bookmark(db, bookmark);
+        assert_eq!(
+            opens_in.worktree_root().map(|p| std::fs::canonicalize(p).unwrap()),
+            Some(std::fs::canonicalize(&worktree).unwrap())
         );
     }
 
