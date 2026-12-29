@@ -1054,7 +1054,7 @@ fn excerpt(body: &str, max: usize) -> String {
 }
 
 /// Byte offset of `(line, col)` (0-indexed, `col` in chars) in `code`.
-fn point_offset(code: &str, line: usize, col: usize) -> Option<usize> {
+pub(super) fn point_offset(code: &str, line: usize, col: usize) -> Option<usize> {
     let mut offset = 0;
     for (i, text) in code.split_inclusive('\n').enumerate() {
         if i == line {
@@ -1068,7 +1068,7 @@ fn point_offset(code: &str, line: usize, col: usize) -> Option<usize> {
 
 /// Byte span of a visual selection from `start` to `end` (`(line, col)`,
 /// both characters included).
-fn selection_span(
+pub(super) fn selection_span(
     code: &str,
     start: (usize, usize),
     end: (usize, usize),
@@ -1081,7 +1081,7 @@ fn selection_span(
 
 /// Who a TUI comment is from: `CODEMARK_IDENTITY_NAME`, else git's
 /// `user.name`, else `user` (the CLI's default author).
-fn comment_author() -> String {
+pub(super) fn comment_author() -> String {
     if let Ok(name) = std::env::var("CODEMARK_IDENTITY_NAME")
         && !name.trim().is_empty()
     {

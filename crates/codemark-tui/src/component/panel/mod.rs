@@ -493,6 +493,18 @@ impl Panel {
         self.apply_filter();
     }
 
+    /// Uncheck every item (a filter list's "show everything"). Returns whether
+    /// any was checked.
+    pub fn deactivate_all(&mut self) -> bool {
+        let mut any = false;
+        for item in &mut self.all_items {
+            any |= item.is_active();
+            item.set_active(false);
+        }
+        self.apply_filter();
+        any
+    }
+
     /// Move the cursor selection to the (currently visible) item whose
     /// `user_data` matches `data`. Unlike [`set_items`], which restores selection
     /// by text, this targets a stable identifier — used to keep a list selection

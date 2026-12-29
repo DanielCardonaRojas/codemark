@@ -205,6 +205,14 @@ pub struct TuiConfig {
     /// picks portrait when the terminal is narrower than 100 columns and at
     /// least 24 rows tall. Unknown values fall back to `auto`.
     pub layout: Option<String>,
+
+    /// Extra glob patterns for files bookmark creation mode (`f`) never
+    /// lists, added to its built-in list (images, fonts, archives, lockfiles
+    /// and the like). gitignore-style: a pattern without a `/` matches at any
+    /// depth (`*.snap`), one with a `/` from the repo root (`fixtures/**`).
+    /// Matched case-insensitively. The global and the project config both
+    /// add to the list.
+    pub finder_exclude: Vec<String>,
 }
 
 /// A Content panel tab, used to configure tab order independently of the TUI.
@@ -892,6 +900,24 @@ impl Config {
         config
     }
 
+    /// The `[tui] finder_exclude` patterns for a repo: the global config's,
+    /// then those of the project config in `codemark_dir`. A config that is
+    /// missing or doesn't parse adds none, silently: a TUI that owns the
+    /// terminal calls this, and a warning on stderr would draw over it.
+    pub fn finder_excludes(codemark_dir: &Path) -> Vec<String> {
+        let read = |path: PathBuf| {
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|content| toml::from_str::<Config>(&content).ok())
+                .map(|config| config.tui.finder_exclude)
+                .unwrap_or_default()
+        };
+        let mut patterns =
+            global_config_dir().map(|dir| read(dir.join("config.toml"))).unwrap_or_default();
+        patterns.extend(read(codemark_dir.join("config.toml")));
+        patterns
+    }
+
     /// Load global config from `~/.config/codemark/config.toml`.
     /// Returns defaults if the file doesn't exist.
     pub fn load_global() -> Self {
@@ -1009,6 +1035,8 @@ impl Config {
         if other.tui.content_tab_order.is_some() {
             self.tui.content_tab_order = other.tui.content_tab_order;
         }
+        // Both configs add to the built-in exclusions.
+        self.tui.finder_exclude.extend(other.tui.finder_exclude);
         if other.tui.layout.is_some() {
             self.tui.layout = other.tui.layout;
         }
@@ -1131,6 +1159,37 @@ content_tab_order = ["collections", "bookmarks", "tours"]
     }
 
     // @lat: [[tests#Content Tab Order#Shipped Default Opens On Collections]]
+    #[test]
+    fn finder_exclusions_from_both_configs_add_up() {
+        let mut global: Config =
+            toml::from_str("[tui]\nfinder_exclude = [\"*.snap\"]\n").expect("global");
+        let local: Config =
+            toml::from_str("[tui]\nfinder_exclude = [\"fixtures/**\"]\n").expect("local");
+        global.merge(local);
+        assert_eq!(global.tui.finder_exclude, vec!["*.snap", "fixtures/**"]);
+        // Unset adds nothing.
+        global.merge(Config::default());
+        assert_eq!(global.tui.finder_exclude.len(), 2);
+    }
+
+    #[test]
+    fn finder_excludes_reads_the_project_config_quietly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A pattern no developer's global config has, so whatever that
+        // config adds can't decide the assertions.
+        let pattern = "*.codemark-finder-test-6f1c";
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!("[tui]\nfinder_exclude = [\"{pattern}\"]\n"),
+        )
+        .expect("write");
+        assert!(Config::finder_excludes(dir.path()).contains(&pattern.to_string()));
+
+        // A broken project config adds nothing (and prints nothing).
+        std::fs::write(dir.path().join("config.toml"), "[tui\nnot toml").expect("write");
+        assert!(!Config::finder_excludes(dir.path()).contains(&pattern.to_string()));
+    }
+
     #[test]
     fn shipped_default_config_opens_on_collections() {
         // A fresh install writes config.default.toml verbatim, so the template

@@ -198,6 +198,23 @@ pub enum Event {
         /// Per-step location + health updates, keyed by index into `steps_data`.
         updates: Vec<crate::browser::StepLiveUpdate>,
     },
+    /// Bookmark creation mode finished listing the checked repos' tracked
+    /// files. `generation` is matched against the finder's, so a listing for
+    /// an earlier set of checked repos (or an earlier visit) is dropped.
+    FinderIndexed {
+        /// Generation of the listing this result answers.
+        generation: u64,
+        /// Every tracked file, across the checked repos.
+        rows: Vec<crate::browser::FinderRow>,
+    },
+    /// A file picked in bookmark creation mode was read for the preview.
+    /// `request_id` drops a read the selection has since moved past.
+    FilePreviewReady {
+        /// Id of the preview request this result answers.
+        request_id: u64,
+        /// What was read, boxed to keep the enum small.
+        file: Box<crate::browser::FinderFile>,
+    },
 }
 
 impl Event {

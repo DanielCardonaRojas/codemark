@@ -75,6 +75,7 @@ These work from anywhere (except while typing in the search bar, unless noted):
 | `?` | Toggle the context-aware keybindings help overlay |
 | `,` | Toggle the settings overlay |
 | `s` | Focus the search bar |
+| `f` | Create a bookmark: find a file, then bookmark code in it (see [Creating bookmarks](#creating-bookmarks)) |
 | `/` | Filter the focused list; on the right pane, find in the preview (see [Find in the preview](#find-in-the-preview)) |
 
 ### Live updates
@@ -125,6 +126,44 @@ The motion set is intentionally small: `j`/`k`/`J`/`K` plus the step nav
 `h`/`l`. Capital `J`/`K` scroll the preview so they never collide with lowercase
 list navigation.
 :::
+
+## Creating bookmarks
+
+Press `f` to bookmark code in any file. The left pane switches to bookmark
+creation mode: the search bar becomes a file filter (it has no FTS/Sem modes),
+the Tags/Branches panel goes away and the content list becomes a **Files** list.
+The list holds every file git tracks in the checked repos, except files
+nobody bookmarks: images, fonts, media, archives, office documents, compiled
+code, databases, lockfiles and `.codemark/`. Add your own patterns with
+`[tui] finder_exclude` (see [Configuration](./configuration.md#tui)). With more than one
+repo checked, each row shows its repo, and typing a repo's name narrows the
+list to it. The right pane previews the selected file as you move, showing
+only its code: a single **File** tab, without the Info and Query tabs or the
+Details pane. If you had the preview full screen, `Esc` brings that back.
+
+| Key | Where | Action |
+|-----|-------|--------|
+| type | search bar | Narrow the Files list (fuzzy, as you type) |
+| `↑` / `↓`, `Ctrl+N` / `Ctrl+P` | search bar | Move the Files list selection without leaving the bar |
+| `Tab` / `Shift+Tab` | anywhere in the left pane | Cycle the search bar, Repos and the Files list (`j` / `k` move in the list; `s` or `/` go back to the bar) |
+| `Enter` | search bar or Files list | Move into the previewed file |
+| `v`, `Enter`, cursor keys, `/` | preview | Select a range, toggle the column cursor, find, as when commenting |
+| `m` | preview | Bookmark the selected range, or the function or type around the cursor |
+| `I` | preview | Install the grammar the file needs |
+| `Esc` | preview | Back to the search bar |
+| `Esc` | search bar or Files list | Leave the mode; browse mode comes back as it was |
+
+The bookmark is created standalone (in no collection) in the repo the file
+belongs to. The TUI then leaves the mode, opens the bookmark on the Bookmarks
+tab and focuses its code, so `c` starts a comment right away. It clears any
+search or filter that would hide the new bookmark. Pressing `f` again starts
+the next bookmark. If an identical bookmark already exists, it is reused.
+
+A file with no installed grammar is still listed, tagged `no grammar` (or `no
+<language> grammar` when the grammar registry knows its extension). The preview's header
+says how to install the grammar, and `m` stays blocked until you do. Binary
+files and files that are tracked but deleted on disk can't be bookmarked
+either.
 
 ## Commenting in the code preview
 

@@ -10,6 +10,7 @@ mod config_info;
 mod data;
 mod dialog;
 mod events;
+mod file_finder;
 mod inline_threads;
 mod left_pane;
 mod mention_complete;
@@ -25,7 +26,8 @@ mod types;
 mod workspace;
 pub(crate) mod worktree_cache;
 
-pub use left_pane::LeftPane;
+pub use file_finder::{FileContent, FinderFile, FinderRow, GrammarStatus};
+pub use left_pane::{LeftMode, LeftPane};
 pub use right_pane::{RightPane, RightPaneFocus};
 pub use search::{SearchBar, SearchMode};
 pub use tabbed_panel::{TabbedPanel, bookmark_to_panel_item};
@@ -164,6 +166,13 @@ pub struct BrowserLayout {
     focus: FocusArea,
     /// Previous focus area before entering filter mode
     previous_focus: Option<FocusArea>,
+    /// Bookmark creation mode's state, while it is on (see `file_finder`).
+    finder: Option<file_finder::FinderState>,
+    /// Last id handed to a finder listing or preview read.
+    finder_seq: u64,
+    /// The grammar registry client, for naming the grammar a file needs from
+    /// the cached index. `None` until the event loop provides one.
+    registry_client: Option<codemark_core::grammar::registry_source::RegistryClient>,
     /// The left column's last focused list panel, which `←` returns to from
     /// the right column (the right pane remembers its own section).
     last_left_focus: FocusArea,
@@ -443,6 +452,9 @@ impl BrowserLayout {
             tab_order,
             focus: initial_focus,
             previous_focus: None,
+            finder: None,
+            finder_seq: 0,
+            registry_client: None,
             last_left_focus: FocusArea::ContentPanel,
             workspace,
             registry,
@@ -563,7 +575,8 @@ impl BrowserLayout {
     /// and when the active Content panel tab changes, so the preview never lingers on
     /// stale content from a different tab.
     fn update_content_live_preview(&mut self) {
-        if self.focus != FocusArea::ContentPanel {
+        // Bookmark creation mode owns the right pane: its file preview stays.
+        if self.focus != FocusArea::ContentPanel || self.finder.is_some() {
             return;
         }
 
@@ -945,6 +958,11 @@ impl BrowserLayout {
         let changed = codemark_core::parser::registry::LanguageRegistry::refresh();
         if changed || force {
             self.drop_parse_caches();
+            // A grammar installed elsewhere (the CLI) while the finder is
+            // open: its `no grammar` tags and blocked file catch up.
+            if self.finder.is_some() {
+                self.finder_grammars_changed();
+            }
         } else {
             tracing::debug!(target: "codemark::ui", "grammars unchanged; keeping parse caches");
         }
@@ -982,9 +1000,22 @@ impl BrowserLayout {
         self.reconcile_preserved_search_rows();
     }
 
+    /// Give the layout the grammar registry client, so bookmark creation mode
+    /// can name the grammar a file needs from its cached index.
+    pub fn set_registry_client(
+        &mut self,
+        client: codemark_core::grammar::registry_source::RegistryClient,
+    ) {
+        self.registry_client = Some(client);
+    }
+
     /// The language of the previewed bookmark when it shows "No grammar": what
     /// the `I` key offers to install.
     pub fn missing_grammar_language(&self) -> Option<String> {
+        // In bookmark creation mode, the previewed file's.
+        if let Some(language) = self.finder_missing_grammar() {
+            return language;
+        }
         // Right after the selection moves, the pane still shows the *previous*
         // bookmark until the new preview resolves. Offering its grammar then
         // would install the wrong language, so only answer for a preview that
@@ -1423,6 +1454,10 @@ impl BrowserLayout {
         self.pending_remote_repos = None;
         self.right_pane.active_remote_tour_id = None;
         self.refresh_all_panels();
+        // Bookmark creation mode lists the checked repos' files.
+        if self.finder.is_some() {
+            self.spawn_finder_index();
+        }
     }
 
     /// Minimum number of ticks a spinner must run before clearing (one visual cycle).
@@ -2351,7 +2386,12 @@ impl BrowserLayout {
             self.spawn_live_health_all_repos();
         }
 
-        // 4. Update Step previews (Right Pane) using live resolution
+        // 4. Update Step previews (Right Pane) using live resolution. Bookmark
+        // creation mode owns the right pane (its file preview); leaving it
+        // refreshes again to reopen what browse mode showed.
+        if self.finder.is_some() {
+            return;
+        }
         let current_step = self.right_pane.pager_current;
         // Restore the active preview from its own repo (tracked when it was
         // loaded); `None` falls back to the focused repo.
@@ -2969,6 +3009,9 @@ impl BrowserLayout {
                     panel.set_filter(query);
                 }
             }
+            // The Files list is narrowed by the file filter, not `/`; the
+            // Content list's own filter waits, hidden, for browse mode.
+            FocusArea::ContentPanel if self.left_pane.is_creating() => {}
             FocusArea::ContentPanel => {
                 if let Some(panel) = self.left_pane.content_panel.active_panel_mut() {
                     panel.set_filter(query);
@@ -3355,12 +3398,16 @@ impl BrowserLayout {
         // All left-pane areas, in tab order. Used in regular mode and as the
         // fallback for expanded mode, mirroring LeftPane::render()'s fallback
         // which draws every panel.
-        let all = vec![
+        let mut all = vec![
             FocusArea::Search,
             FocusArea::ContextPanel,
             FocusArea::FiltersPanel,
             FocusArea::ContentPanel,
         ];
+        // Bookmark creation mode has no Filters panel.
+        if self.left_pane.is_creating() {
+            all.retain(|area| *area != FocusArea::FiltersPanel);
+        }
         match self.left_pane_size {
             LeftPaneSize::Regular => all,
             LeftPaneSize::Half | LeftPaneSize::Full => {
@@ -3382,6 +3429,7 @@ impl BrowserLayout {
     /// bottom: the lists column, then the preview and, unless it's hidden
     /// (a collection overview has no details), the details pane under it.
     fn stacked_focus_cycle(&self) -> Vec<(FocusArea, RightPaneFocus)> {
+        let creating = self.left_pane.is_creating();
         let mut cycle: Vec<(FocusArea, RightPaneFocus)> = [
             FocusArea::Search,
             FocusArea::ContextPanel,
@@ -3389,10 +3437,13 @@ impl BrowserLayout {
             FocusArea::ContentPanel,
         ]
         .into_iter()
+        // Bookmark creation mode has no Filters panel.
+        .filter(|area| !(creating && *area == FocusArea::FiltersPanel))
         .map(|area| (area, RightPaneFocus::Steps))
         .collect();
         cycle.push((FocusArea::Main, RightPaneFocus::Steps));
-        if !self.right_pane.overview_active {
+        // Not on a collection overview or in creation mode, which hide it.
+        if !self.right_pane.details_hidden() {
             cycle.push((FocusArea::Main, RightPaneFocus::Details));
         }
         cycle
@@ -3557,6 +3608,8 @@ impl BrowserLayout {
         self.left_pane.context_panel.set_focus(false);
         self.left_pane.filters_panel.set_focus(false);
         self.left_pane.content_panel.set_focus(false);
+        self.left_pane.file_search.set_focus(false);
+        self.left_pane.files_panel.set_focus(false);
         self.right_pane.set_focus(false);
 
         // If in filter mode, don't set visual focus on any panel
@@ -3595,13 +3648,17 @@ impl BrowserLayout {
         // Set focus on current area
         match self.focus {
             FocusArea::Search => {
-                self.left_pane.search.set_focus(true);
+                self.left_pane.search_bar_mut().set_focus(true);
             }
             FocusArea::ContextPanel => {
                 self.left_pane.context_panel.set_focus(true);
             }
             FocusArea::FiltersPanel => {
                 self.left_pane.filters_panel.set_focus(true);
+            }
+            // The Files list previews its own selection (see `file_finder`).
+            FocusArea::ContentPanel if self.left_pane.is_creating() => {
+                self.left_pane.files_panel.set_focus(true);
             }
             FocusArea::ContentPanel => {
                 self.left_pane.content_panel.set_focus(true);

@@ -51,8 +51,9 @@ fn render_border_hint(area: Rect, buf: &mut Buffer, hint: &str) {
 }
 
 /// Focus areas within the right pane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RightPaneFocus {
+    #[default]
     Steps,
     Details,
     /// The comment list beside the code (side-by-side layout only).
@@ -91,6 +92,46 @@ pub struct ReloadOutcome {
     pub redraw: bool,
 }
 
+/// Where the right pane's markdown panels were scrolled to (overview, the
+/// Info and Query tabs, Details, Comments), for [`RightPane::restore_reading`].
+#[derive(Debug, Default, Clone)]
+pub struct ReadingPositions(Vec<MarkdownPanel>);
+
+/// What the right pane showed, by the `active_*` fields a refresh reloads
+/// it from (see [`RightPane::active_snapshot`]).
+#[derive(Debug, Default, Clone)]
+pub struct ActiveSnapshot {
+    bookmark_id: Option<String>,
+    tour_name: Option<String>,
+    remote_tour_id: Option<String>,
+    repo_root: Option<String>,
+    overview_active: bool,
+    collection_id: Option<String>,
+    collection_source: Option<String>,
+    pager_current: usize,
+    /// Selected Steps/Info/Query and Details/Comments tabs.
+    steps_tab: usize,
+    details_tab: usize,
+    /// Code or Details (the comment list beside the code comes back as the
+    /// code: it is only there in some layouts).
+    focused: RightPaneFocus,
+    /// The code preview as it was (cursor, scroll, selection), with the
+    /// fingerprints of what it showed: a refresh reloading the same code
+    /// then keeps it instead of jumping back to the range.
+    preview: Option<crate::component::CodePreview>,
+    shown_preview: Option<u64>,
+    shown_preview_base: Option<u64>,
+    reading: ReadingPositions,
+}
+
+impl ActiveSnapshot {
+    /// The markdown panels' positions, to put back once a refresh has
+    /// reloaded what this snapshot names.
+    pub fn reading(&self) -> ReadingPositions {
+        self.reading.clone()
+    }
+}
+
 pub struct RightPane {
     /// Steps tabbed panel (Steps/Info)
     pub steps: TabbedPanel,
@@ -120,6 +161,9 @@ pub struct RightPane {
     pub overview: MarkdownPanel,
     /// When true, the overview panel replaces the steps panel in the main area.
     pub overview_active: bool,
+    /// Bookmark creation mode: the code alone, in one "File" tab, with no
+    /// Info/Query tabs and no Details pane.
+    file_only: bool,
     /// Cached health of the collection whose overview is shown, so the border
     /// health label can reflect it while browsing a collection (before entering
     /// its steps). `None` when no collection overview is active.
@@ -274,6 +318,7 @@ impl RightPane {
             steps: TabbedPanel::new_steps_info(db),
             overview: MarkdownPanel::new(),
             overview_active: false,
+            file_only: false,
             overview_health: None,
             active_collection_id: None,
             active_collection_source: None,
@@ -1579,6 +1624,123 @@ impl RightPane {
         self.update_preview(db);
     }
 
+    /// What the pane shows, as the `active_*` fields a panel refresh reloads it
+    /// from. Bookmark creation mode takes this on entry and puts it back on
+    /// leaving, so the refresh that follows reopens what was on screen.
+    pub fn active_snapshot(&self) -> ActiveSnapshot {
+        ActiveSnapshot {
+            bookmark_id: self.active_bookmark_id.clone(),
+            tour_name: self.active_tour_name.clone(),
+            remote_tour_id: self.active_remote_tour_id.clone(),
+            repo_root: self.active_repo_root.clone(),
+            overview_active: self.overview_active,
+            collection_id: self.active_collection_id.clone(),
+            collection_source: self.active_collection_source.clone(),
+            pager_current: self.pager_current,
+            steps_tab: self.steps.tabs.selected_index(),
+            details_tab: self.details.tabs.selected_index(),
+            focused: self.focused,
+            preview: self.steps.get_step_preview().cloned(),
+            shown_preview: self.shown_preview,
+            shown_preview_base: self.shown_preview_base,
+            reading: ReadingPositions(self.markdown_panels().into_iter().cloned().collect()),
+        }
+    }
+
+    /// Put back where the markdown panels were scrolled to: those showing
+    /// what they showed then (a refresh reloads them from the top).
+    pub fn restore_reading(&mut self, saved: ReadingPositions) {
+        for (panel, saved) in self.markdown_panels_mut().into_iter().zip(&saved.0) {
+            panel.keep_position_of(saved);
+        }
+    }
+
+    /// The overview, then each tab's markdown panel, in a fixed order.
+    fn markdown_panels(&self) -> Vec<&MarkdownPanel> {
+        let tabs = self.steps.panels.iter().chain(&self.details.panels);
+        std::iter::once(&self.overview)
+            .chain(tabs.filter_map(|panel| match panel {
+                crate::browser::TabContent::Markdown(md) => Some(md),
+                _ => None,
+            }))
+            .collect()
+    }
+
+    fn markdown_panels_mut(&mut self) -> Vec<&mut MarkdownPanel> {
+        let tabs = self.steps.panels.iter_mut().chain(&mut self.details.panels);
+        std::iter::once(&mut self.overview)
+            .chain(tabs.filter_map(|panel| match panel {
+                crate::browser::TabContent::Markdown(md) => Some(md),
+                _ => None,
+            }))
+            .collect()
+    }
+
+    /// Put back an [`ActiveSnapshot`]. Only the fields: the caller refreshes
+    /// the panels to load what they name.
+    pub fn restore_active(&mut self, snapshot: ActiveSnapshot) {
+        self.active_bookmark_id = snapshot.bookmark_id;
+        self.active_tour_name = snapshot.tour_name;
+        self.active_remote_tour_id = snapshot.remote_tour_id;
+        self.active_repo_root = snapshot.repo_root;
+        self.overview_active = snapshot.overview_active;
+        self.active_collection_id = snapshot.collection_id;
+        self.active_collection_source = snapshot.collection_source;
+        self.pager_current = snapshot.pager_current;
+        self.steps.tabs.set_selected(snapshot.steps_tab);
+        self.details.tabs.set_selected(snapshot.details_tab);
+        match snapshot.focused {
+            RightPaneFocus::Details => self.focus_details(),
+            RightPaneFocus::Steps | RightPaneFocus::Comments => self.focus_steps(),
+        }
+        if let Some(mut saved) = snapshot.preview
+            && let Some(preview) = self.steps.get_step_preview_mut()
+        {
+            // The theme may have changed since (Settings re-themes the live
+            // preview): keep the saved cursor and scroll, not its colors.
+            if !std::sync::Arc::ptr_eq(saved.theme(), preview.theme()) {
+                saved.set_theme(std::sync::Arc::clone(preview.theme()));
+            }
+            *preview = saved;
+            self.shown_preview = snapshot.shown_preview;
+            self.shown_preview_base = snapshot.shown_preview_base;
+        }
+    }
+
+    /// Show a plain file, belonging to no bookmark: bookmark creation mode's
+    /// preview. Clears whatever was shown (bookmark, steps, overview) and puts
+    /// the cursor on the first line under `header`.
+    pub fn show_file(&mut self, db: &Database, code: String, extension: String, header: String) {
+        self.clear_preview_state(db);
+        self.steps.tabs.set_selected(0);
+        if let Some(preview) = self.steps.get_step_preview_mut() {
+            preview.set_code_keyed(code, extension);
+            preview.set_file_header(Some(header));
+            preview.jump_to_line(0);
+        }
+        self.set_details_and_comments(String::new(), String::new());
+    }
+
+    /// Show only the code, in a single "File" tab with no Details pane
+    /// (bookmark creation mode), or go back to the usual tabs. The first
+    /// tab's browse label is the caller's to restore.
+    pub fn set_file_only(&mut self, on: bool) {
+        self.file_only = on;
+        if on {
+            self.steps.tabs.set_visible_count(1);
+            self.steps.tabs.set_tab_label(0, "File");
+            self.focus_steps();
+        } else {
+            self.steps.tabs.set_visible_count(self.steps.tabs.len());
+        }
+    }
+
+    /// Whether the Details pane is hidden whatever its size: collections
+    /// have no notes or comments, and creation mode shows the code alone.
+    pub fn details_hidden(&self) -> bool {
+        self.overview_active || self.file_only
+    }
+
     /// Load a live collection overview for the given collection ID.
     ///
     /// Renders collection metadata (description, health, tags, links, and the
@@ -1834,7 +1996,7 @@ impl RightPane {
         // Collections have no notes or comments, so the details pane (Details /
         // Comments tabs) is meaningless while previewing a collection overview.
         // Hide it until the collection is entered and per-bookmark previews load.
-        let hide_details = size.hides_details() || self.overview_active;
+        let hide_details = size.hides_details() || self.details_hidden();
         let beside = size.details_beside() && !hide_details;
         self.side_comments.set(beside);
         if let Some(preview) = self.steps.get_step_preview() {
@@ -2615,7 +2777,7 @@ impl RightPane {
         // The details pane is hidden while previewing a collection overview
         // (collections have no notes or comments), so keep focus on the
         // overview instead of landing on an invisible pane.
-        if self.overview_active {
+        if self.details_hidden() {
             self.focus_steps();
             return;
         }
@@ -2821,6 +2983,29 @@ mod tests {
             imported_from_url: None,
             prompt: None,
         }
+    }
+
+    /// A refresh reloads Details from the top; `restore_reading` puts back
+    /// the saved scroll when it shows the same text again, not otherwise.
+    #[test]
+    fn restore_reading_keeps_the_scroll_of_unchanged_panels() {
+        let (mut pane, _db, _tmp) = right_pane_with_collection();
+        let long: String = (0..50).map(|i| format!("line {i}\n\n")).collect();
+        pane.set_details_and_comments(long.clone(), "comments".into());
+        let details = |pane: &mut RightPane| {
+            pane.details_markdown_mut(DETAILS_TAB_INDEX).unwrap().scroll_offset()
+        };
+        assert!(pane.details_markdown_mut(DETAILS_TAB_INDEX).unwrap().scroll_by(7));
+        let saved = pane.active_snapshot().reading();
+
+        pane.set_details_and_comments(long.clone(), "comments".into());
+        assert_eq!(details(&mut pane), 0, "a reload starts at the top");
+        pane.restore_reading(saved.clone());
+        assert_eq!(details(&mut pane), 7, "same text: the scroll comes back");
+
+        pane.set_details_and_comments(format!("{long}more\n"), "comments".into());
+        pane.restore_reading(saved);
+        assert_eq!(details(&mut pane), 0, "other text starts at the top");
     }
 
     /// Build a `RightPane` over a temp database seeded with a two-step collection.
