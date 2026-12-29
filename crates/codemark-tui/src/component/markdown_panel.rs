@@ -27,6 +27,26 @@ pub(crate) struct LinkSpan {
     pub(crate) line_idx: usize,
     /// Half-open `[start, end)` range of span indices forming the link text.
     pub(crate) span_range: std::ops::Range<usize>,
+    /// Where the link text began, `(line, span)`, when a line break split
+    /// it so it starts on an earlier line than `line_idx`.
+    pub(crate) head: Option<(usize, usize)>,
+}
+
+impl LinkSpan {
+    /// Each `(line, span range)` the link's text covers, in order: the lines
+    /// a break split it across, then `line_idx`.
+    fn parts(&self, lines: &[Line<'_>]) -> Vec<(usize, std::ops::Range<usize>)> {
+        let mut parts = Vec::new();
+        if let Some((first, span)) = self.head {
+            for line in first..self.line_idx {
+                let start = if line == first { span } else { 0 };
+                let end = lines.get(line).map_or(0, |l| l.spans.len());
+                parts.push((line, start..end));
+            }
+        }
+        parts.push((self.line_idx, self.span_range.clone()));
+        parts
+    }
 }
 
 /// Open a URL in the system default browser. The default `open_link` action;
@@ -218,6 +238,11 @@ impl MarkdownPanel {
         if !area.contains(pos) {
             return None;
         }
+        // An overflowing panel draws its scrollbar over the rightmost
+        // column, hiding any link text beneath it.
+        if pos.x == area.right() - 1 && self.line_count() > area.height as usize {
+            return None;
+        }
         self.refresh_cache();
         let links = self.links.borrow();
         if links.is_empty() {
@@ -234,8 +259,9 @@ impl MarkdownPanel {
         for (idx, link) in links.iter().enumerate() {
             let Ok(tag) = u32::try_from(idx) else { break };
             let [_, r, g, b] = tag.to_be_bytes();
-            if let Some(line) = text.lines.get_mut(link.line_idx) {
-                for span in line.spans.get_mut(link.span_range.clone()).into_iter().flatten() {
+            for (line, range) in link.parts(&text.lines) {
+                let spans = text.lines.get_mut(line).and_then(|l| l.spans.get_mut(range));
+                for span in spans.into_iter().flatten() {
                     span.style = Style::default().fg(Color::Rgb(r, g, b));
                 }
             }
@@ -772,13 +798,16 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
                     // final line's spans (`start = 0`) rather than dropping the
                     // link. If the link emitted no spans (empty text), skip it.
                     if let Some((url, start, start_line)) = pending_link.take() {
-                        let start = if start_line == lines.len() { start } else { 0 };
+                        let split = start_line != lines.len();
+                        let head = split.then_some((start_line, start));
+                        let start = if split { 0 } else { start };
                         let end = current_spans.len();
                         if end > start {
                             links.push(LinkSpan {
                                 url,
                                 line_idx: lines.len(),
                                 span_range: start..end,
+                                head,
                             });
                         }
                     }
@@ -872,10 +901,12 @@ impl Component for MarkdownPanel {
         // the same line/span layout `cached_text` holds.
         if let Some(idx) = self.focused_link_index
             && let Some(link) = self.links.borrow().get(idx)
-            && let Some(line) = text.lines.get_mut(link.line_idx)
         {
-            for span in line.spans.get_mut(link.span_range.clone()).into_iter().flatten() {
-                span.style = span.style.add_modifier(Modifier::REVERSED);
+            for (line, range) in link.parts(&text.lines) {
+                let spans = text.lines.get_mut(line).and_then(|l| l.spans.get_mut(range));
+                for span in spans.into_iter().flatten() {
+                    span.style = span.style.add_modifier(Modifier::REVERSED);
+                }
             }
         }
         // Paint search matches over the text, the current one brighter.
@@ -1486,6 +1517,27 @@ mod tests {
         draw(&panel, area);
         assert!(click(&mut panel, col, 0));
         OPENED.with(|o| assert_eq!(o.borrow().as_slice(), ["https://wrap.test".to_string()]));
+    }
+
+    #[test]
+    fn every_line_of_a_split_link_is_clickable() {
+        let mut panel = link_panel("[multi\nline link](https://split.test)");
+        draw(&panel, Rect::new(0, 0, 40, 4));
+        assert!(click(&mut panel, 1, 0), "first line of the link");
+        assert!(click(&mut panel, 1, 1), "second line of the link");
+        OPENED.with(|o| assert_eq!(o.borrow().len(), 2));
+    }
+
+    #[test]
+    fn clicks_on_the_scrollbar_column_do_not_open_links() {
+        // A link in the last column of an overflowing panel sits under the
+        // scrollbar.
+        let mut panel = link_panel("[abcde](https://under.test)\n\nmore\n\nlines");
+        let area = Rect::new(0, 0, 5, 2);
+        draw(&panel, area);
+        assert!(!click(&mut panel, 4, 0), "scrollbar column");
+        assert!(click(&mut panel, 3, 0));
+        OPENED.with(|o| assert_eq!(o.borrow().as_slice(), ["https://under.test".to_string()]));
     }
 
     #[test]

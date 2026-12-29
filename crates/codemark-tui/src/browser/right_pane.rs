@@ -2504,6 +2504,10 @@ impl RightPane {
                 // For mouse events, check both to allow scrolling any hovered pane
                 let main = if self.overview_active {
                     self.overview.handle_event(event)
+                } else if self.loading {
+                    // The loading screen stands in for the steps panel, whose
+                    // stale content (an old Info tab's links) isn't drawn.
+                    false
                 } else {
                     self.steps.handle_event(event)
                 };
@@ -3031,6 +3035,53 @@ mod tests {
         pane.steps.tabs.set_selected(INFO_TAB_INDEX);
         let info = pane.steps.get_markdown().map(|m| m.markdown().to_string()).unwrap_or_default();
         assert!(info.contains("INFO-MARKER"), "info tab should show applied markdown, got: {info}");
+    }
+
+    #[test]
+    fn clicks_on_the_loading_screen_skip_the_hidden_info_links() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let (mut pane, db, _tmp) = right_pane_with_collection();
+        pane.load_tour(&db, "Tour");
+        pane.steps.tabs.set_selected(INFO_TAB_INDEX);
+        pane.apply_step_markdown(crate::browser::StepPreviewMarkdown {
+            info_markdown: "[old](codemark://bookmark/stale)".to_string(),
+            details_markdown: String::new(),
+            comments_markdown: String::new(),
+        });
+        let area = Rect::new(0, 0, 80, 30);
+        pane.render(
+            area,
+            &mut Buffer::empty(area),
+            RightPaneSize::Regular,
+            DetailsPaneSize::Regular,
+        );
+        let info = pane.steps.get_markdown().expect("info tab").last_area();
+        let click = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: info.x,
+            row: info.y,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        pane.begin_loading(None);
+        pane.render(
+            area,
+            &mut Buffer::empty(area),
+            RightPaneSize::Regular,
+            DetailsPaneSize::Regular,
+        );
+        pane.handle_event(&click);
+        assert_eq!(pane.take_route(), None, "the loading screen hides the Info links");
+
+        pane.finish_loading();
+        pane.render(
+            area,
+            &mut Buffer::empty(area),
+            RightPaneSize::Regular,
+            DetailsPaneSize::Regular,
+        );
+        pane.handle_event(&click);
+        assert_eq!(pane.take_route().as_deref(), Some("codemark://bookmark/stale"));
     }
 
     #[test]
