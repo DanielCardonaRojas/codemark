@@ -92,6 +92,11 @@ pub struct ReloadOutcome {
     pub redraw: bool,
 }
 
+/// Where the right pane's markdown panels were scrolled to (overview, the
+/// Info and Query tabs, Details, Comments), for [`RightPane::restore_reading`].
+#[derive(Debug, Default, Clone)]
+pub struct ReadingPositions(Vec<MarkdownPanel>);
+
 /// What the right pane showed, by the `active_*` fields a refresh reloads
 /// it from (see [`RightPane::active_snapshot`]).
 #[derive(Debug, Default, Clone)]
@@ -116,6 +121,15 @@ pub struct ActiveSnapshot {
     preview: Option<crate::component::CodePreview>,
     shown_preview: Option<u64>,
     shown_preview_base: Option<u64>,
+    reading: ReadingPositions,
+}
+
+impl ActiveSnapshot {
+    /// The markdown panels' positions, to put back once a refresh has
+    /// reloaded what this snapshot names.
+    pub fn reading(&self) -> ReadingPositions {
+        self.reading.clone()
+    }
 }
 
 pub struct RightPane {
@@ -1629,7 +1643,37 @@ impl RightPane {
             preview: self.steps.get_step_preview().cloned(),
             shown_preview: self.shown_preview,
             shown_preview_base: self.shown_preview_base,
+            reading: ReadingPositions(self.markdown_panels().into_iter().cloned().collect()),
         }
+    }
+
+    /// Put back where the markdown panels were scrolled to: those showing
+    /// what they showed then (a refresh reloads them from the top).
+    pub fn restore_reading(&mut self, saved: ReadingPositions) {
+        for (panel, saved) in self.markdown_panels_mut().into_iter().zip(&saved.0) {
+            panel.keep_position_of(saved);
+        }
+    }
+
+    /// The overview, then each tab's markdown panel, in a fixed order.
+    fn markdown_panels(&self) -> Vec<&MarkdownPanel> {
+        let tabs = self.steps.panels.iter().chain(&self.details.panels);
+        std::iter::once(&self.overview)
+            .chain(tabs.filter_map(|panel| match panel {
+                crate::browser::TabContent::Markdown(md) => Some(md),
+                _ => None,
+            }))
+            .collect()
+    }
+
+    fn markdown_panels_mut(&mut self) -> Vec<&mut MarkdownPanel> {
+        let tabs = self.steps.panels.iter_mut().chain(&mut self.details.panels);
+        std::iter::once(&mut self.overview)
+            .chain(tabs.filter_map(|panel| match panel {
+                crate::browser::TabContent::Markdown(md) => Some(md),
+                _ => None,
+            }))
+            .collect()
     }
 
     /// Put back an [`ActiveSnapshot`]. Only the fields: the caller refreshes
@@ -2939,6 +2983,29 @@ mod tests {
             imported_from_url: None,
             prompt: None,
         }
+    }
+
+    /// A refresh reloads Details from the top; `restore_reading` puts back
+    /// the saved scroll when it shows the same text again, not otherwise.
+    #[test]
+    fn restore_reading_keeps_the_scroll_of_unchanged_panels() {
+        let (mut pane, _db, _tmp) = right_pane_with_collection();
+        let long: String = (0..50).map(|i| format!("line {i}\n\n")).collect();
+        pane.set_details_and_comments(long.clone(), "comments".into());
+        let details = |pane: &mut RightPane| {
+            pane.details_markdown_mut(DETAILS_TAB_INDEX).unwrap().scroll_offset()
+        };
+        assert!(pane.details_markdown_mut(DETAILS_TAB_INDEX).unwrap().scroll_by(7));
+        let saved = pane.active_snapshot().reading();
+
+        pane.set_details_and_comments(long.clone(), "comments".into());
+        assert_eq!(details(&mut pane), 0, "a reload starts at the top");
+        pane.restore_reading(saved.clone());
+        assert_eq!(details(&mut pane), 7, "same text: the scroll comes back");
+
+        pane.set_details_and_comments(format!("{long}more\n"), "comments".into());
+        pane.restore_reading(saved);
+        assert_eq!(details(&mut pane), 0, "other text starts at the top");
     }
 
     /// Build a `RightPane` over a temp database seeded with a two-step collection.

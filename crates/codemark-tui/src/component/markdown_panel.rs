@@ -124,6 +124,15 @@ impl MarkdownPanel {
         self.cached_content_hash.set(0);
     }
 
+    /// Take `saved`'s reading position (scroll, focused link) when it showed
+    /// the same content: a reload through [`Self::set_markdown`] resets both.
+    pub fn keep_position_of(&mut self, saved: &MarkdownPanel) {
+        if self.content == saved.content {
+            self.scroll_offset = saved.scroll_offset;
+            self.focused_link_index = saved.focused_link_index;
+        }
+    }
+
     /// Drop the cached styled text so the next render re-reads the palette,
     /// keeping scroll and the focused link (unlike [`Self::set_markdown`]).
     pub fn invalidate_styles(&self) {
@@ -192,6 +201,12 @@ impl MarkdownPanel {
         self.focused_link_index = Some(next);
         self.scroll_focused_link_into_view();
         true
+    }
+
+    /// How many lines the panel is scrolled down.
+    #[cfg(test)]
+    pub(crate) fn scroll_offset(&self) -> u16 {
+        self.scroll_offset
     }
 
     /// Index of the link focused with `n` / `N`, if any.

@@ -776,11 +776,14 @@ impl BrowserLayout {
     pub(super) fn exit_creation_mode(&mut self) {
         let Some(finder) = self.leave_creation_mode() else { return };
         tracing::debug!(target: "codemark::finder", "leaving bookmark creation mode");
+        let reading = finder.saved.right.reading();
         self.right_pane.restore_active(finder.saved.right);
         // Reopens what the right pane showed (see `refresh_all_panels`),
         // keeping a browse search's narrowed lists.
         self.refresh_all_panels_preserving_search();
         self.reconcile_preserved_search_rows();
+        // The refresh reloaded the overview, Info and Details from the top.
+        self.right_pane.restore_reading(reading);
         self.set_focus(finder.saved.focus);
         self.restore_pane_sizes(finder.saved.sizes);
     }
@@ -1018,6 +1021,15 @@ impl BrowserLayout {
             return;
         }
         if let Some(why) = blocker(&file) {
+            // A missing or unreadable file may be fixed by now: read it again
+            // (in the background), so the next `m` sees it. A text file only
+            // missing its grammar reloads when the grammar is installed.
+            if !matches!(file.content, FileContent::Text(_))
+                && let Some(finder) = self.finder.as_mut()
+            {
+                tracing::debug!(target: "codemark::finder", path = %file.row.path, "re-reading a blocked file");
+                finder.pending_preview = Some((file.row.clone(), self.tick_count));
+            }
             self.notify(false, why);
             return;
         }
@@ -1552,6 +1564,29 @@ mod tests {
         key(&mut layout, KeyCode::Char('m'));
         assert!(!layout.is_creating_bookmark());
         assert_eq!(layout.details_pane_size, DetailsPaneSize::Regular, "the code isn't covered");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m_retries_a_file_that_was_missing() {
+        let root = git_repo();
+        std::fs::remove_file(root.join("lib/main.dart")).unwrap();
+        let mut layout = layout_on(&root);
+        open_file(&mut layout, "main", "lib/main.dart").await;
+        assert_eq!(
+            layout.finder.as_ref().unwrap().file.as_ref().unwrap().content,
+            FileContent::NotFound
+        );
+
+        // Put back, then `m`: blocked this time, but the file is read again.
+        std::fs::write(root.join("lib/main.dart"), DART).unwrap();
+        key(&mut layout, KeyCode::Char('m'));
+        assert!(layout.is_creating_bookmark());
+        wait_shown(&mut layout, |file| matches!(file.content, FileContent::Text(_))).await;
+        for _ in 0..6 {
+            key(&mut layout, KeyCode::Char('j'));
+        }
+        key(&mut layout, KeyCode::Char('m'));
+        assert!(!layout.is_creating_bookmark(), "bookmarked once it is back");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
