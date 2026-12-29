@@ -35,17 +35,32 @@ pub(crate) struct LinkSpan {
 impl LinkSpan {
     /// Each `(line, span range)` the link's text covers, in order: the lines
     /// a break split it across, then `line_idx`.
+    ///
+    /// Lines after the first start past their generated prefix (a blockquote
+    /// bar, a list item's hang), which is decoration, not link text.
     fn parts(&self, lines: &[Line<'_>]) -> Vec<(usize, std::ops::Range<usize>)> {
+        let past_prefix = |line: usize, start: usize| {
+            let spans = lines.get(line).and_then(|l| l.spans.get(start..)).unwrap_or_default();
+            start + spans.iter().take_while(|s| is_block_prefix(&s.content)).count()
+        };
+        let Some((first, span)) = self.head else {
+            return vec![(self.line_idx, self.span_range.clone())];
+        };
         let mut parts = Vec::new();
-        if let Some((first, span)) = self.head {
-            for line in first..self.line_idx {
-                let start = if line == first { span } else { 0 };
-                let end = lines.get(line).map_or(0, |l| l.spans.len());
-                parts.push((line, start..end));
-            }
+        for line in first..self.line_idx {
+            let start = if line == first { span } else { past_prefix(line, 0) };
+            let end = lines.get(line).map_or(0, |l| l.spans.len());
+            parts.push((line, start..end));
         }
-        parts.push((self.line_idx, self.span_range.clone()));
+        let end = self.span_range.end;
         parts
+            .push((self.line_idx, past_prefix(self.line_idx, self.span_range.start).min(end)..end));
+        parts
+    }
+
+    /// The first line the link's text is on.
+    fn first_line(&self) -> usize {
+        self.head.map_or(self.line_idx, |(line, _)| line)
     }
 }
 
@@ -238,10 +253,14 @@ impl MarkdownPanel {
         if !area.contains(pos) {
             return None;
         }
-        // An overflowing panel draws its scrollbar over the rightmost
-        // column, hiding any link text beneath it.
-        if pos.x == area.right() - 1 && self.line_count() > area.height as usize {
-            return None;
+        // The scrollbar thumb is drawn over the rightmost column, hiding any
+        // link text beneath it (the rest of the column shows the text).
+        if pos.x == area.right() - 1 {
+            let mut bar = Buffer::empty(area);
+            self.render_scrollbar(area, &mut bar);
+            if bar.cell(pos).is_some_and(|c| c.symbol() != " ") {
+                return None;
+            }
         }
         self.refresh_cache();
         let links = self.links.borrow();
@@ -285,6 +304,39 @@ impl MarkdownPanel {
         }
     }
 
+    /// Draw the scrollbar on the right edge when content overflows the
+    /// viewport, mirroring the code preview. `line_count()` already returns
+    /// the wrap-aware total, so the same overflow gating and thumb math apply.
+    fn render_scrollbar(&self, area: Rect, buf: &mut Buffer) {
+        let height = area.height as usize;
+        let total = self.line_count();
+        if total > height && height > 0 {
+            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(None)
+                .thumb_symbol(super::SCROLLBAR_THUMB)
+                .thumb_style(super::scrollbar_style(self.focused));
+
+            // Model `content_length` as the number of scroll positions
+            // (`total - height + 1`) so Ratatui 0.29's thumb math yields the
+            // correct visible/total ratio and lets the thumb reach the bottom on
+            // the last page. See the code preview for the derivation.
+            let scroll_positions = total - height + 1;
+            let mut scrollbar_state =
+                ScrollbarState::new(scroll_positions).position(self.scroll_offset as usize);
+
+            let scrollbar_area = Rect {
+                x: area.right().saturating_sub(1),
+                y: area.top(),
+                width: 1,
+                height: area.height,
+            };
+
+            scrollbar.render(scrollbar_area, buf, &mut scrollbar_state);
+        }
+    }
+
     /// Follow the link under a left click at `pos`, focusing it as `n` / `N`
     /// would. Returns whether the click landed on a link.
     fn click_link(&mut self, pos: Position) -> bool {
@@ -312,7 +364,7 @@ impl MarkdownPanel {
         }
         let Some(line_idx) = self
             .focused_link_index
-            .and_then(|idx| self.links.borrow().get(idx).map(|l| l.line_idx))
+            .and_then(|idx| self.links.borrow().get(idx).map(LinkSpan::first_line))
         else {
             return;
         };
@@ -810,7 +862,11 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
                         let head = split.then_some((start_line, start));
                         let start = if split { 0 } else { start };
                         let end = current_spans.len();
-                        if end > start {
+                        // A split link may end on an empty line (`[abc⏎](…)`):
+                        // its text is all on the earlier lines.
+                        let earlier_text =
+                            head.is_some_and(|(line, span)| lines[line].spans.len() > span);
+                        if end > start || earlier_text {
                             links.push(LinkSpan {
                                 url,
                                 line_idx: lines.len(),
@@ -942,36 +998,7 @@ impl Component for MarkdownPanel {
 
         paragraph.render(area, buf);
 
-        // Render a scrollbar on the right edge when content overflows the
-        // viewport, mirroring the code preview. `line_count()` already returns
-        // the wrap-aware total, so the same overflow gating and thumb math apply.
-        let height = area.height as usize;
-        let total = self.line_count();
-        if total > height && height > 0 {
-            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None)
-                .track_symbol(None)
-                .thumb_symbol(super::SCROLLBAR_THUMB)
-                .thumb_style(super::scrollbar_style(self.focused));
-
-            // Model `content_length` as the number of scroll positions
-            // (`total - height + 1`) so Ratatui 0.29's thumb math yields the
-            // correct visible/total ratio and lets the thumb reach the bottom on
-            // the last page. See the code preview for the derivation.
-            let scroll_positions = total - height + 1;
-            let mut scrollbar_state =
-                ScrollbarState::new(scroll_positions).position(self.scroll_offset as usize);
-
-            let scrollbar_area = Rect {
-                x: area.right().saturating_sub(1),
-                y: area.top(),
-                width: 1,
-                height: area.height,
-            };
-
-            scrollbar.render(scrollbar_area, buf, &mut scrollbar_state);
-        }
+        self.render_scrollbar(area, buf);
     }
 
     fn handle_event(&mut self, event: &Event) -> bool {
@@ -1537,15 +1564,58 @@ mod tests {
     }
 
     #[test]
-    fn clicks_on_the_scrollbar_column_do_not_open_links() {
-        // A link in the last column of an overflowing panel sits under the
-        // scrollbar.
-        let mut panel = link_panel("[abcde](https://under.test)\n\nmore\n\nlines");
-        let area = Rect::new(0, 0, 5, 2);
-        draw(&panel, area);
-        assert!(!click(&mut panel, 4, 0), "scrollbar column");
+    fn clicks_on_the_scrollbar_thumb_do_not_open_links() {
+        // Links reach the last column of an overflowing panel: the thumb
+        // hides the one on the top row; the bottom row's is drawn.
+        let mut panel = link_panel(
+            "[abcde](https://top.test)\n\n[vwxyz](https://bottom.test)\n\nmore\n\nlines\n\nhere",
+        );
+        let area = Rect::new(0, 0, 5, 3);
+        let mut buf = Buffer::empty(area);
+        panel.render(area, &mut buf);
+        assert_eq!(buf[(4, 0)].symbol(), super::super::SCROLLBAR_THUMB, "thumb on the top row");
+        assert_ne!(buf[(4, 2)].symbol(), super::super::SCROLLBAR_THUMB, "no thumb on row 2");
+
+        assert!(!click(&mut panel, 4, 0), "under the thumb");
         assert!(click(&mut panel, 3, 0));
-        OPENED.with(|o| assert_eq!(o.borrow().as_slice(), ["https://under.test".to_string()]));
+        assert!(click(&mut panel, 4, 2), "visible text in the scrollbar column");
+        OPENED.with(|o| {
+            let opened = o.borrow();
+            assert_eq!(opened.as_slice(), ["https://top.test", "https://bottom.test"]);
+        });
+    }
+
+    #[test]
+    fn a_split_link_in_a_blockquote_leaves_out_the_bar() {
+        let mut panel = link_panel("> [first\n> second\n> third](https://quote.test)");
+        let area = Rect::new(0, 0, 30, 4);
+        let mut buf = Buffer::empty(area);
+        panel.render(area, &mut buf);
+        let row = |y: u16| (0..30).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
+        for y in 0..3 {
+            assert!(row(y).starts_with(QUOTE_PREFIX), "row {y}: {}", row(y));
+        }
+        let bar = QUOTE_PREFIX.width() as u16;
+        assert!(!click(&mut panel, 0, 1), "the bar on a continuation line");
+        assert!(!click(&mut panel, 0, 2), "the bar on the last line");
+        assert!(click(&mut panel, bar, 1));
+        assert!(click(&mut panel, bar, 2));
+        OPENED.with(|o| assert_eq!(o.borrow().len(), 2));
+
+        // The focus highlight leaves the bar alone too.
+        press(&mut panel, KeyCode::Char('n'));
+        panel.render(area, &mut buf);
+        assert!(!buf[(0, 2)].modifier.contains(Modifier::REVERSED), "bar highlighted");
+        assert!(buf[(bar, 2)].modifier.contains(Modifier::REVERSED), "label not highlighted");
+    }
+
+    #[test]
+    fn a_split_link_ending_on_an_empty_line_is_kept() {
+        let mut panel = link_panel("[abc\n](https://tail.test)");
+        draw(&panel, Rect::new(0, 0, 20, 3));
+        assert_eq!(panel.links.borrow().len(), 1);
+        assert!(click(&mut panel, 1, 0));
+        OPENED.with(|o| assert_eq!(o.borrow().as_slice(), ["https://tail.test".to_string()]));
     }
 
     #[test]
