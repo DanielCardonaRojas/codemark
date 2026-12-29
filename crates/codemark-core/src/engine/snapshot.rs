@@ -116,8 +116,14 @@ pub async fn build_snapshot(
         resolutions.push(resolution);
     }
 
-    // Collection links
-    let collection_links = db.list_links_for_collection(collection_id)?;
+    // Collection links. Links to other collections are left out: they route
+    // by local id, which a pack import re-mints, so they would dangle in the
+    // receiving database (and older readers reject the `collection` kind).
+    let collection_links: Vec<_> = db
+        .list_links_for_collection(collection_id)?
+        .into_iter()
+        .filter(|l| l.linked_collection_id().is_none())
+        .collect();
 
     // Collection tags with auto-populate logic
     let mut collection_tags = db.list_tags_for_collection(collection_id)?;

@@ -85,12 +85,27 @@ pub enum CollectionLinkKind {
     /// An artifact the agent itself produced (plan, generated doc/diagram,
     /// gist, published report), as opposed to a human-authored reference.
     Artifact,
+    /// Another collection in this database, linked as related context. The
+    /// URL is a `codemark://collection/<id>` route (see [`crate::route`]),
+    /// so the TUI can follow it; build these with
+    /// [`CollectionLink::to_collection`].
+    Collection,
     Other,
 }
 
 impl CollectionLinkKind {
-    pub const ALL_VARIANTS: &'static [&'static str] =
-        &["pr", "issue", "doc", "discussion", "dashboard", "repo", "tour", "artifact", "other"];
+    pub const ALL_VARIANTS: &'static [&'static str] = &[
+        "pr",
+        "issue",
+        "doc",
+        "discussion",
+        "dashboard",
+        "repo",
+        "tour",
+        "artifact",
+        "collection",
+        "other",
+    ];
 }
 
 impl fmt::Display for CollectionLinkKind {
@@ -104,6 +119,7 @@ impl fmt::Display for CollectionLinkKind {
             CollectionLinkKind::Repo => write!(f, "repo"),
             CollectionLinkKind::Tour => write!(f, "tour"),
             CollectionLinkKind::Artifact => write!(f, "artifact"),
+            CollectionLinkKind::Collection => write!(f, "collection"),
             CollectionLinkKind::Other => write!(f, "other"),
         }
     }
@@ -122,6 +138,7 @@ impl FromStr for CollectionLinkKind {
             "repo" => Ok(CollectionLinkKind::Repo),
             "tour" => Ok(CollectionLinkKind::Tour),
             "artifact" => Ok(CollectionLinkKind::Artifact),
+            "collection" => Ok(CollectionLinkKind::Collection),
             "other" => Ok(CollectionLinkKind::Other),
             _ => Err(crate::error::Error::Input(format!("invalid collection link kind: {s}"))),
         }
@@ -317,6 +334,32 @@ pub struct CollectionLink {
     pub sort_order: i32,
     pub added_at: String,
     pub added_by: Option<String>,
+}
+
+impl CollectionLink {
+    /// A link from collection `from_id` to `target`, labelled with the
+    /// target's name. The URL routes by full id (`codemark://collection/<id>`),
+    /// so it stays unambiguous and survives the target being renamed.
+    pub fn to_collection(from_id: &str, target: &Collection, added_by: Option<String>) -> Self {
+        CollectionLink {
+            id: uuid::Uuid::new_v4().to_string(),
+            collection_id: from_id.to_string(),
+            kind: CollectionLinkKind::Collection,
+            label: target.name.clone(),
+            url: crate::route::Route::Collection(target.id.clone()).to_string(),
+            sort_order: 0,
+            added_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            added_by,
+        }
+    }
+
+    /// The id (or id prefix) of the collection this link routes to, if its
+    /// URL is a `codemark://collection/` route. Decided by the URL rather than
+    /// [`kind`](Self::kind), so a hand-added link of another kind that points
+    /// at a collection still counts.
+    pub fn linked_collection_id(&self) -> Option<String> {
+        crate::route::Route::collection_id(&self.url)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

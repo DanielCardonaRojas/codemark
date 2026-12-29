@@ -7,6 +7,7 @@
 
 use super::BrowserLayout;
 use super::right_pane::StepTarget;
+use super::tabs::ContentTab;
 use crate::route::Route;
 
 impl BrowserLayout {
@@ -105,6 +106,7 @@ impl BrowserLayout {
         if self.right_pane.active_bookmark_id.as_deref() != Some(bookmark.id.as_str()) {
             return Err(format!("Bookmark {id} no longer exists"));
         }
+        self.select_routed_row(ContentTab::Bookmarks, &bookmark.id);
         Ok(())
     }
 
@@ -123,6 +125,32 @@ impl BrowserLayout {
         if self.right_pane.active_collection_id.as_deref() != Some(collection.id.as_str()) {
             return Err(format!("Collection {id} no longer exists"));
         }
+        self.select_routed_row(ContentTab::Collections, &collection.id);
         Ok(())
+    }
+
+    /// Point the Content list at the item a route opened, so the highlighted
+    /// row matches the right pane. Only when `tab` is the list on screen: a
+    /// route doesn't switch tabs. A row hidden by a filter or search stays
+    /// unselected; the preview still shows the destination.
+    ///
+    /// The cursor move is consumed rather than left for the selection-change
+    /// poll, and recorded as previewed, so neither re-previews the row (which
+    /// would reload what the route just opened).
+    fn select_routed_row(&mut self, tab: ContentTab, id: &str) {
+        if self.active_content_tab() != Some(tab) {
+            return;
+        }
+        let repo_root = self.right_pane.active_repo_root.clone();
+        let Some(panel) = self.left_pane.content_panel.active_panel_mut() else {
+            return;
+        };
+        let selected =
+            panel.select_by_identity(id, repo_root.as_deref()) || panel.select_by_user_data(id);
+        let _ = panel.take_selection_change();
+        tracing::debug!(target: "codemark::ui", ?tab, id, selected, "route selects its list row");
+        if selected {
+            self.previewed_selection = Some((tab, id.to_string()));
+        }
     }
 }

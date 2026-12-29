@@ -88,6 +88,7 @@ the bookmark templates:
 
 | Placeholder | Type | Description |
 |-------------|------|-------------|
+| <code v-pre>{{full_id}}</code> | String | Full collection ID, for links (<code v-pre>codemark://collection/{{full_id}}</code>) |
 | <code v-pre>{{name}}</code> | String | Collection name |
 | <code v-pre>{{description}}</code> | String? | Collection description |
 | <code v-pre>{{visibility}}</code> | String | `public` or `private` |
@@ -101,7 +102,7 @@ the bookmark templates:
 | <code v-pre>{{step_count}}</code> | Number | Number of bookmarks in the collection |
 
 Loops: <code v-pre>{{#each tags}}</code> (each <code v-pre>{{this}}</code>), <code v-pre>{{#each links}}</code> (each <code v-pre>{{kind}}</code>,
-<code v-pre>{{label}}</code>, <code v-pre>{{url}}</code>), and <code v-pre>{{#each steps}}</code> (each <code v-pre>{{index}}</code>, <code v-pre>{{file_path}}</code>,
+<code v-pre>{{label}}</code>, <code v-pre>{{url}}</code>), and <code v-pre>{{#each steps}}</code> (each <code v-pre>{{index}}</code>, <code v-pre>{{full_id}}</code>, <code v-pre>{{file_path}}</code>,
 <code v-pre>{{file_name}}</code>, <code v-pre>{{language}}</code>, <code v-pre>{{summary}}</code>, <code v-pre>{{note}}</code>, and
 <code v-pre>{{#each comments}}</code> — each <code v-pre>{{author}}</code>, <code v-pre>{{body}}</code>, <code v-pre>{{body_nested}}</code>,
 <code v-pre>{{parent_id}}</code>, <code v-pre>{{anchor_hint}}</code>). The default template omits step comments to

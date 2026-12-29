@@ -46,6 +46,8 @@ const MIGRATION_027: &str = include_str!("../../../../migrations/V27__add_bookma
 const MIGRATION_028: &str = include_str!("../../../../migrations/V28__add_comment_anchor.sql");
 const MIGRATION_029: &str = include_str!("../../../../migrations/V29__add_agent_bridge.sql");
 const MIGRATION_030: &str = include_str!("../../../../migrations/V30__normalize_tags.sql");
+const MIGRATION_031: &str =
+    include_str!("../../../../migrations/V31__add_collection_link_kind.sql");
 
 /// Whether `schema.table` has a column named `column`. Used to read packs and
 /// databases written by older versions, which lack columns added since.
@@ -98,7 +100,7 @@ const CONTENT_TABLES: &[&str] = &[
 
 impl Database {
     /// Current schema version supported by this crate.
-    pub const CURRENT_VERSION: i64 = 30;
+    pub const CURRENT_VERSION: i64 = 31;
 
     /// Open the database at the given path, run migrations.
     /// Returns an error if the parent directory does not exist.
@@ -211,6 +213,7 @@ impl Database {
             (28, MIGRATION_028),
             (29, MIGRATION_029),
             (30, MIGRATION_030),
+            (31, MIGRATION_031),
         ];
 
         for (version, sql) in migrations {
