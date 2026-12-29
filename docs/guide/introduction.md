@@ -75,7 +75,8 @@ Every bookmark carries rich, append-only metadata:
   `Ctrl+C` quits from anywhere.
 - **Vim motions.** `j`/`k` move, `J`/`K` scroll, `h`/`l` step through a
   collection, `n`/`N` follow markdown links.
-- **Mouse support.** Click to focus and select, scroll to navigate panes.
+- **Mouse support.** Click to focus and select, click markdown links to
+  follow them, scroll to navigate panes.
 - **Many themes.** Bundled schemes including Catppuccin Mocha, Everforest,
   Dracula, Nord, Gruvbox, Solarized, and OneHalfDark. Drop in `.tmTheme` or
   base16 `.yaml` files for fully cohesive preview + chrome theming.

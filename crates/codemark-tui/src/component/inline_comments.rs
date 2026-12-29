@@ -323,14 +323,21 @@ fn body_rows(body: &str, width: usize) -> impl Iterator<Item = Line<'static>> {
     let (mut lines, links) = parse_markdown(body);
     // Last link first, so inserting a span leaves earlier ranges valid.
     for link in links.iter().rev() {
-        let Some(line) = lines.get_mut(link.line_idx) else { continue };
-        let Some(text_spans) = line.spans.get(link.span_range.clone()) else { continue };
-        let text: String = text_spans.iter().map(|s| s.content.as_ref()).collect();
+        let text: String = link
+            .parts
+            .iter()
+            .filter_map(|(line, range)| lines.get(*line)?.spans.get(range.clone()))
+            .flatten()
+            .map(|s| s.content.as_ref())
+            .collect();
         if text == link.url || link.url.is_empty() {
             continue;
         }
+        // After the link's last line of text.
+        let Some((line, range)) = link.parts.last() else { continue };
+        let Some(line) = lines.get_mut(*line) else { continue };
         let dim = Style::default().fg(crate::theme::palette().dim);
-        line.spans.insert(link.span_range.end, Span::styled(format!(" ({})", link.url), dim));
+        line.spans.insert(range.end, Span::styled(format!(" ({})", link.url), dim));
     }
     lines.into_iter().flat_map(move |line| wrap_line(&line, width))
 }

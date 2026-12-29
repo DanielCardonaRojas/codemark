@@ -6,8 +6,8 @@ use crate::event::Event;
 use pulldown_cmark::{Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::{
     buffer::Buffer,
-    layout::Rect,
-    style::{Modifier, Style},
+    layout::{Position, Rect},
+    style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{
         Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget, Widget, Wrap,
@@ -16,17 +16,34 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 /// The location and target of a rendered link, used to highlight the focused
-/// link and open it. `line_idx` indexes [`MarkdownPanel::cached_text`]'s lines;
-/// `span_range` is the half-open range of spans on that line that make up the
-/// link's visible text.
+/// link and open it.
 #[derive(Debug, Clone)]
 pub(crate) struct LinkSpan {
     /// Destination URL to open.
     pub(crate) url: String,
-    /// Index of the line (in the parsed `Text`) the link sits on.
-    pub(crate) line_idx: usize,
-    /// Half-open `[start, end)` range of span indices forming the link text.
-    pub(crate) span_range: std::ops::Range<usize>,
+    /// The link's visible text: per line it is on (an index into
+    /// [`MarkdownPanel::cached_text`]'s lines), the half-open range of that
+    /// line's spans, in order. Several when a line break splits the text;
+    /// generated prefixes (a blockquote bar, a list item's hang) are left out.
+    /// Never empty, and every range holds a span.
+    pub(crate) parts: Vec<(usize, std::ops::Range<usize>)>,
+}
+
+impl LinkSpan {
+    /// The first line the link's text is on.
+    fn first_line(&self) -> usize {
+        self.parts[0].0
+    }
+}
+
+/// A link whose text the parser is still reading.
+struct PendingLink {
+    url: String,
+    /// Where the link's text starts in `current_spans`: past the generated
+    /// prefix of each line it continues onto.
+    from: usize,
+    /// The parts on lines already flushed.
+    parts: Vec<(usize, std::ops::Range<usize>)>,
 }
 
 /// Open a URL in the system default browser. The default `open_link` action;
@@ -118,6 +135,12 @@ impl MarkdownPanel {
         &self.content
     }
 
+    /// Where the panel was last drawn.
+    #[cfg(test)]
+    pub(crate) fn last_area(&self) -> Rect {
+        self.last_area.get()
+    }
+
     /// Invalidate the cached hit-test area.
     ///
     /// Mouse handling treats an empty area as "not hovered", so clearing it when
@@ -198,6 +221,114 @@ impl MarkdownPanel {
         }
     }
 
+    /// Index of the link drawn at screen cell `pos` in the last rendered
+    /// frame, if any.
+    ///
+    /// Re-renders the cached text into a scratch buffer with the same wrap
+    /// and scroll, each link's spans tagged with its index in the foreground
+    /// color, then reads the tag back from the clicked cell. Wrapping
+    /// depends only on the text, so this lands exactly where the frame drew
+    /// the link, wrapped lines included, without tracking link geometry on
+    /// every frame.
+    fn link_at(&self, pos: Position) -> Option<usize> {
+        let area = self.last_area.get();
+        if !area.contains(pos) {
+            return None;
+        }
+        // The scrollbar thumb is drawn over the rightmost column, hiding any
+        // link text beneath it (the rest of the column shows the text).
+        if pos.x == area.right() - 1 {
+            let mut bar = Buffer::empty(area);
+            self.render_scrollbar(area, &mut bar);
+            if bar.cell(pos).is_some_and(|c| c.symbol() != " ") {
+                return None;
+            }
+        }
+        self.refresh_cache();
+        let links = self.links.borrow();
+        if links.is_empty() {
+            return None;
+        }
+        let mut text = self.cached_text.borrow().clone();
+        text.style = Style::default();
+        for line in &mut text.lines {
+            line.style = Style::default();
+            for span in &mut line.spans {
+                span.style = Style::default();
+            }
+        }
+        for (idx, link) in links.iter().enumerate() {
+            let Ok(tag) = u32::try_from(idx) else { break };
+            let [_, r, g, b] = tag.to_be_bytes();
+            for (line, range) in &link.parts {
+                let spans = text.lines.get_mut(*line).and_then(|l| l.spans.get_mut(range.clone()));
+                for span in spans.into_iter().flatten() {
+                    span.style = Style::default().fg(Color::Rgb(r, g, b));
+                }
+            }
+        }
+        let mut scratch = Buffer::empty(area);
+        Paragraph::new(text)
+            .wrap(Wrap { trim: false })
+            .scroll((self.scroll_offset, 0))
+            .render(area, &mut scratch);
+        // Only a wide character's first cell carries its style: a click on
+        // the cell it spills into belongs to the character on its left.
+        let owner = pos
+            .x
+            .checked_sub(1)
+            .filter(|&x| x >= area.x)
+            .filter(|&x| scratch.cell((x, pos.y)).is_some_and(|c| c.symbol().width() > 1))
+            .map_or(pos, |x| Position::new(x, pos.y));
+        match scratch.cell(owner)?.fg {
+            Color::Rgb(r, g, b) => Some(u32::from_be_bytes([0, r, g, b]) as usize),
+            _ => None,
+        }
+    }
+
+    /// Draw the scrollbar on the right edge when content overflows the
+    /// viewport, mirroring the code preview. `line_count()` already returns
+    /// the wrap-aware total, so the same overflow gating and thumb math apply.
+    fn render_scrollbar(&self, area: Rect, buf: &mut Buffer) {
+        let height = area.height as usize;
+        let total = self.line_count();
+        if total > height && height > 0 {
+            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(None)
+                .thumb_symbol(super::SCROLLBAR_THUMB)
+                .thumb_style(super::scrollbar_style(self.focused));
+
+            // Model `content_length` as the number of scroll positions
+            // (`total - height + 1`) so Ratatui 0.29's thumb math yields the
+            // correct visible/total ratio and lets the thumb reach the bottom on
+            // the last page. See the code preview for the derivation.
+            let scroll_positions = total - height + 1;
+            let mut scrollbar_state =
+                ScrollbarState::new(scroll_positions).position(self.scroll_offset as usize);
+
+            let scrollbar_area = Rect {
+                x: area.right().saturating_sub(1),
+                y: area.top(),
+                width: 1,
+                height: area.height,
+            };
+
+            scrollbar.render(scrollbar_area, buf, &mut scrollbar_state);
+        }
+    }
+
+    /// Follow the link under a left click at `pos`, focusing it as `n` / `N`
+    /// would. Returns whether the click landed on a link.
+    fn click_link(&mut self, pos: Position) -> bool {
+        let Some(idx) = self.link_at(pos) else { return false };
+        tracing::debug!(target: "codemark::ui", idx, "link clicked");
+        self.focused_link_index = Some(idx);
+        self.open_focused_link();
+        true
+    }
+
     /// Take the `codemark://` URL of the internal link last followed with
     /// `Enter`, if any. The raw URL (not a parsed route) so the navigator can
     /// report a malformed link instead of it silently doing nothing.
@@ -205,25 +336,25 @@ impl MarkdownPanel {
         self.pending_route.take()
     }
 
-    /// Scroll so the focused link's line sits within the viewport. Uses the
-    /// recorded `line_idx`; treated as an unwrapped row, which is exact for the
-    /// short, single-line links the templates emit.
+    /// Scroll so the focused link's first row sits within the viewport.
+    /// Rows are wrapped rows, the unit `scroll_offset` counts in.
     fn scroll_focused_link_into_view(&mut self) {
         let height = self.last_area.get().height as usize;
         if height == 0 {
             return;
         }
-        let Some(line_idx) = self
+        let Some(line) = self
             .focused_link_index
-            .and_then(|idx| self.links.borrow().get(idx).map(|l| l.line_idx))
+            .and_then(|idx| self.links.borrow().get(idx).map(LinkSpan::first_line))
         else {
             return;
         };
+        let row = self.row_of_line(line);
         let top = self.scroll_offset as usize;
-        if line_idx < top {
-            self.scroll_offset = line_idx as u16;
-        } else if line_idx >= top + height {
-            self.scroll_offset = (line_idx + 1 - height) as u16;
+        if row < top {
+            self.scroll_offset = row as u16;
+        } else if row >= top + height {
+            self.scroll_offset = (row + 1 - height) as u16;
         }
     }
 
@@ -439,7 +570,7 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
     // index — the recorded start line lets us detect that and recover (see
     // `TagEnd::Link`) instead of silently dropping the link.
     let mut links: Vec<LinkSpan> = Vec::new();
-    let mut pending_link: Option<(String, usize, usize)> = None;
+    let mut pending_link: Option<PendingLink> = None;
 
     // Context flags/counters for prefixes and the table layout hack.
     let mut blockquote_depth: usize = 0;
@@ -473,9 +604,19 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
     // inside a blockquote, seed the new line with the `┃ ` prefix.
     macro_rules! flush_line {
         () => {{
+            // A link open across the break keeps the part on this line.
+            if let Some(link) = pending_link.as_mut() {
+                let part = link.from..current_spans.len();
+                if !part.is_empty() {
+                    link.parts.push((lines.len(), part));
+                }
+            }
             lines.push(Line::from(std::mem::take(&mut current_spans)));
             if blockquote_depth > 0 {
                 current_spans.push(Span::styled(QUOTE_PREFIX, Style::default().fg(palette.dim)));
+            }
+            if let Some(link) = pending_link.as_mut() {
+                link.from = current_spans.len();
             }
             continuation = !item_hang.is_empty();
         }};
@@ -488,6 +629,9 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
                 continuation = false;
                 if let Some(&hang) = item_hang.last() {
                     current_spans.push(Span::raw(" ".repeat(hang)));
+                    if let Some(link) = pending_link.as_mut() {
+                        link.from = current_spans.len();
+                    }
                 }
             }
         }};
@@ -619,7 +763,14 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
                     let style =
                         Style::default().fg(palette.info).add_modifier(Modifier::UNDERLINED);
                     style_stack.push(style);
-                    pending_link = Some((dest_url.into_string(), current_spans.len(), lines.len()));
+                    // A link opening a list item's continuation line starts
+                    // after the item's hang.
+                    begin_text!();
+                    pending_link = Some(PendingLink {
+                        url: dest_url.into_string(),
+                        from: current_spans.len(),
+                        parts: Vec::new(),
+                    });
                 }
                 Tag::TableHead => {
                     cell_index = 0;
@@ -702,21 +853,16 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
                 }
                 TagEnd::Link => {
                     style_stack.pop();
-                    // Record the link's text span range on the line it will
-                    // occupy once flushed. If a soft break flushed the line
-                    // mid-link (`start_line != lines.len()`), the recorded
-                    // `start` indexes a now-emitted line, so anchor to the
-                    // final line's spans (`start = 0`) rather than dropping the
-                    // link. If the link emitted no spans (empty text), skip it.
-                    if let Some((url, start, start_line)) = pending_link.take() {
-                        let start = if start_line == lines.len() { start } else { 0 };
-                        let end = current_spans.len();
-                        if end > start {
-                            links.push(LinkSpan {
-                                url,
-                                line_idx: lines.len(),
-                                span_range: start..end,
-                            });
+                    // The last part sits on the line still being built, at
+                    // the index it gets once flushed. A link with no visible
+                    // text (`[](…)`) is skipped.
+                    if let Some(mut link) = pending_link.take() {
+                        let part = link.from..current_spans.len();
+                        if !part.is_empty() {
+                            link.parts.push((lines.len(), part));
+                        }
+                        if !link.parts.is_empty() {
+                            links.push(LinkSpan { url: link.url, parts: link.parts });
                         }
                     }
                 }
@@ -790,8 +936,8 @@ pub(crate) fn parse_markdown(content: &str) -> (Vec<Line<'static>>, Vec<LinkSpan
 
     // Drop trailing blank lines so block terminators (paragraphs, the H1
     // spacer) don't leave dangling empty rows at the end of the panel.
-    // Links always live on non-blank lines, so trimming never invalidates a
-    // recorded `line_idx`.
+    // A link's parts always hold spans, so trimming never invalidates a
+    // recorded part.
     while lines.last().is_some_and(|l| l.spans.iter().all(|s| s.content.is_empty())) {
         lines.pop();
     }
@@ -809,10 +955,12 @@ impl Component for MarkdownPanel {
         // the same line/span layout `cached_text` holds.
         if let Some(idx) = self.focused_link_index
             && let Some(link) = self.links.borrow().get(idx)
-            && let Some(line) = text.lines.get_mut(link.line_idx)
         {
-            for span in line.spans.get_mut(link.span_range.clone()).into_iter().flatten() {
-                span.style = span.style.add_modifier(Modifier::REVERSED);
+            for (line, range) in &link.parts {
+                let spans = text.lines.get_mut(*line).and_then(|l| l.spans.get_mut(range.clone()));
+                for span in spans.into_iter().flatten() {
+                    span.style = span.style.add_modifier(Modifier::REVERSED);
+                }
             }
         }
         // Paint search matches over the text, the current one brighter.
@@ -840,36 +988,7 @@ impl Component for MarkdownPanel {
 
         paragraph.render(area, buf);
 
-        // Render a scrollbar on the right edge when content overflows the
-        // viewport, mirroring the code preview. `line_count()` already returns
-        // the wrap-aware total, so the same overflow gating and thumb math apply.
-        let height = area.height as usize;
-        let total = self.line_count();
-        if total > height && height > 0 {
-            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None)
-                .track_symbol(None)
-                .thumb_symbol(super::SCROLLBAR_THUMB)
-                .thumb_style(super::scrollbar_style(self.focused));
-
-            // Model `content_length` as the number of scroll positions
-            // (`total - height + 1`) so Ratatui 0.29's thumb math yields the
-            // correct visible/total ratio and lets the thumb reach the bottom on
-            // the last page. See the code preview for the derivation.
-            let scroll_positions = total - height + 1;
-            let mut scrollbar_state =
-                ScrollbarState::new(scroll_positions).position(self.scroll_offset as usize);
-
-            let scrollbar_area = Rect {
-                x: area.right().saturating_sub(1),
-                y: area.top(),
-                width: 1,
-                height: area.height,
-            };
-
-            scrollbar.render(scrollbar_area, buf, &mut scrollbar_state);
-        }
+        self.render_scrollbar(area, buf);
     }
 
     fn handle_event(&mut self, event: &Event) -> bool {
@@ -905,10 +1024,14 @@ impl Component for MarkdownPanel {
             }
             Event::Mouse(mouse) => {
                 let area = self.last_area.get();
-                let is_hovered =
-                    area.contains(ratatui::layout::Position::from((mouse.column, mouse.row)));
+                let pos = Position::new(mouse.column, mouse.row);
+                let is_hovered = area.contains(pos);
 
                 match mouse.kind {
+                    // A click on a link follows it, like `n` / `N` then `Enter`.
+                    ratatui::crossterm::event::MouseEventKind::Down(
+                        ratatui::crossterm::event::MouseButton::Left,
+                    ) if is_hovered => self.click_link(pos),
                     ratatui::crossterm::event::MouseEventKind::ScrollDown if is_hovered => {
                         let height = area.height as usize;
                         let line_count = self.line_count();
@@ -1362,6 +1485,189 @@ mod tests {
         assert_eq!(panel.take_route(), None);
     }
 
+    fn click(panel: &mut MarkdownPanel, x: u16, y: u16) -> bool {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        panel.handle_event(&Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }))
+    }
+
+    /// Render `panel` into `area`, as a frame would before a click.
+    fn draw(panel: &MarkdownPanel, area: Rect) {
+        let mut buf = Buffer::empty(area);
+        panel.render(area, &mut buf);
+    }
+
+    #[test]
+    fn clicking_a_link_opens_it_and_focuses_it() {
+        let mut panel = link_panel("go to [home](https://home.test) or [away](https://away.test)");
+        let area = Rect::new(2, 1, 60, 5);
+        draw(&panel, area);
+        // "go to " is 6 cells, so "home" spans columns 8..12.
+        assert!(!click(&mut panel, 7, 1), "a click before the link opens nothing");
+        OPENED.with(|o| assert!(o.borrow().is_empty()));
+
+        assert!(click(&mut panel, 9, 1));
+        OPENED.with(|o| assert_eq!(o.borrow().as_slice(), ["https://home.test".to_string()]));
+        assert_eq!(panel.focused_link_index, Some(0));
+    }
+
+    #[test]
+    fn clicking_an_internal_link_holds_it_as_a_route() {
+        let mut panel = link_panel("[step](codemark://bookmark/1a2b3c4d)");
+        draw(&panel, Rect::new(0, 0, 40, 3));
+        assert!(click(&mut panel, 1, 0));
+        OPENED.with(|o| assert!(o.borrow().is_empty(), "internal link reached the browser"));
+        assert_eq!(panel.take_route().as_deref(), Some("codemark://bookmark/1a2b3c4d"));
+    }
+
+    #[test]
+    fn clicks_hit_wrapped_and_scrolled_links() {
+        // Narrow enough that the link wraps onto the second row.
+        let mut panel = link_panel("some words then [a wrapped link](https://wrap.test)\n\nend");
+        let area = Rect::new(0, 0, 20, 2);
+        let mut buf = Buffer::empty(area);
+        panel.render(area, &mut buf);
+        let row1: String = (0..20).map(|x| buf[(x, 1)].symbol().to_string()).collect();
+        let col = row1.find("link").expect("link wrapped onto row 1") as u16;
+        assert!(click(&mut panel, col, 1));
+        OPENED.with(|o| assert_eq!(o.borrow().as_slice(), ["https://wrap.test".to_string()]));
+
+        // Scrolled one row down, the wrapped half sits on the top row.
+        OPENED.with(|o| o.borrow_mut().clear());
+        panel.scroll_offset = 1;
+        draw(&panel, area);
+        assert!(click(&mut panel, col, 0));
+        OPENED.with(|o| assert_eq!(o.borrow().as_slice(), ["https://wrap.test".to_string()]));
+    }
+
+    #[test]
+    fn every_line_of_a_split_link_is_clickable() {
+        let mut panel = link_panel("[multi\nline link](https://split.test)");
+        draw(&panel, Rect::new(0, 0, 40, 4));
+        assert!(click(&mut panel, 1, 0), "first line of the link");
+        assert!(click(&mut panel, 1, 1), "second line of the link");
+        OPENED.with(|o| assert_eq!(o.borrow().len(), 2));
+    }
+
+    #[test]
+    fn clicks_on_the_scrollbar_thumb_do_not_open_links() {
+        // Links reach the last column of an overflowing panel: the thumb
+        // hides the one on the top row; the bottom row's is drawn.
+        let mut panel = link_panel(
+            "[abcde](https://top.test)\n\n[vwxyz](https://bottom.test)\n\nmore\n\nlines\n\nhere",
+        );
+        let area = Rect::new(0, 0, 5, 3);
+        let mut buf = Buffer::empty(area);
+        panel.render(area, &mut buf);
+        assert_eq!(buf[(4, 0)].symbol(), super::super::SCROLLBAR_THUMB, "thumb on the top row");
+        assert_ne!(buf[(4, 2)].symbol(), super::super::SCROLLBAR_THUMB, "no thumb on row 2");
+
+        assert!(!click(&mut panel, 4, 0), "under the thumb");
+        assert!(click(&mut panel, 3, 0));
+        assert!(click(&mut panel, 4, 2), "visible text in the scrollbar column");
+        OPENED.with(|o| {
+            let opened = o.borrow();
+            assert_eq!(opened.as_slice(), ["https://top.test", "https://bottom.test"]);
+        });
+    }
+
+    #[test]
+    fn a_split_link_in_a_blockquote_leaves_out_the_bar() {
+        let mut panel = link_panel("> [first\n> second\n> third](https://quote.test)");
+        let area = Rect::new(0, 0, 30, 4);
+        let mut buf = Buffer::empty(area);
+        panel.render(area, &mut buf);
+        let row = |y: u16| (0..30).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
+        for y in 0..3 {
+            assert!(row(y).starts_with(QUOTE_PREFIX), "row {y}: {}", row(y));
+        }
+        let bar = QUOTE_PREFIX.width() as u16;
+        assert!(!click(&mut panel, 0, 1), "the bar on a continuation line");
+        assert!(!click(&mut panel, 0, 2), "the bar on the last line");
+        assert!(click(&mut panel, bar, 1));
+        assert!(click(&mut panel, bar, 2));
+        OPENED.with(|o| assert_eq!(o.borrow().len(), 2));
+
+        // The focus highlight leaves the bar alone too.
+        press(&mut panel, KeyCode::Char('n'));
+        panel.render(area, &mut buf);
+        assert!(!buf[(0, 2)].modifier.contains(Modifier::REVERSED), "bar highlighted");
+        assert!(buf[(bar, 2)].modifier.contains(Modifier::REVERSED), "label not highlighted");
+    }
+
+    #[test]
+    fn a_split_link_ending_on_an_empty_line_is_kept() {
+        let mut panel = link_panel("[abc\n](https://tail.test)");
+        draw(&panel, Rect::new(0, 0, 20, 3));
+        assert_eq!(panel.links.borrow().len(), 1);
+        assert!(click(&mut panel, 1, 0));
+        OPENED.with(|o| assert_eq!(o.borrow().as_slice(), ["https://tail.test".to_string()]));
+    }
+
+    #[test]
+    fn label_text_that_looks_like_a_prefix_stays_part_of_the_link() {
+        // The code span `1. ` reads like a list marker but is label text.
+        let panel = link_panel("[first\n`1. `](https://label.test)");
+        panel.refresh_cache();
+        assert_eq!(panel.links.borrow()[0].parts, vec![(0, 0..1), (1, 0..1)]);
+    }
+
+    #[test]
+    fn a_link_on_a_list_continuation_line_leaves_out_the_hang() {
+        let mut panel = link_panel("- before\n  [target](https://hang.test)");
+        draw(&panel, Rect::new(0, 0, 30, 3));
+        // `• ` hangs the continuation line two columns in.
+        assert!(!click(&mut panel, 0, 1), "the hang");
+        assert!(click(&mut panel, 2, 1));
+        OPENED.with(|o| assert_eq!(o.borrow().as_slice(), ["https://hang.test".to_string()]));
+    }
+
+    #[test]
+    fn a_link_whose_first_line_is_empty_starts_on_its_text() {
+        let panel = link_panel("[\nlabel](https://head.test)");
+        panel.refresh_cache();
+        assert_eq!(panel.links.borrow()[0].parts, vec![(1, 0..1)]);
+    }
+
+    #[test]
+    fn focusing_a_link_below_wrapped_text_scrolls_it_into_view() {
+        // 100 characters wrap to 5 rows at width 20: the link is on parsed
+        // line 2 but wrapped row 6.
+        let mut panel =
+            link_panel(&format!("{}\n\n[target](https://row.test)", "word ".repeat(20)));
+        let area = Rect::new(0, 0, 20, 3);
+        draw(&panel, area);
+        press(&mut panel, KeyCode::Char('n'));
+        let mut buf = Buffer::empty(area);
+        panel.render(area, &mut buf);
+        let shown = (0..3).any(|y| {
+            (0..20).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().contains("target")
+        });
+        assert!(shown, "focused link scrolled into view (offset {})", panel.scroll_offset);
+    }
+
+    #[test]
+    fn both_cells_of_a_wide_character_link_are_clickable() {
+        let mut panel = link_panel("[界](https://wide.test) x");
+        draw(&panel, Rect::new(0, 0, 20, 2));
+        assert!(click(&mut panel, 0, 0), "left cell");
+        assert!(click(&mut panel, 1, 0), "right cell");
+        assert!(!click(&mut panel, 3, 0), "plain text after the link");
+        OPENED.with(|o| assert_eq!(o.borrow().len(), 2));
+    }
+
+    #[test]
+    fn clicks_outside_the_panel_are_ignored() {
+        let mut panel = link_panel("[a](https://a.test)");
+        draw(&panel, Rect::new(10, 10, 20, 2));
+        assert!(!click(&mut panel, 0, 0));
+        OPENED.with(|o| assert!(o.borrow().is_empty()));
+    }
+
     #[test]
     fn losing_focus_clears_the_highlight() {
         // The REVERSED highlight must not linger after the panel is unfocused:
@@ -1384,16 +1690,14 @@ mod tests {
 
     #[test]
     fn link_text_split_across_a_soft_break_is_still_tracked() {
-        // A soft break inside the link text flushes the line mid-link, so the
-        // span-start index recorded at link open no longer indexes the final
-        // line. The link must anchor to its last line rather than being dropped.
+        // A soft break inside the link text flushes the line mid-link: the
+        // link keeps a part on each line.
         let panel = link_panel("[multi\nline link](https://wrapped.test)");
         panel.refresh_cache();
         let links = panel.links.borrow();
         assert_eq!(links.len(), 1, "wrapped link was dropped: {links:?}");
         assert_eq!(links[0].url, "https://wrapped.test");
-        // It anchors to the final line of the link text, from span 0.
-        assert_eq!(links[0].span_range.start, 0);
+        assert_eq!(links[0].parts, vec![(0, 0..1), (1, 0..1)]);
     }
 
     // ── Scrollbar ────────────────────────────────────────────────────────

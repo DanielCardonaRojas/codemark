@@ -118,6 +118,7 @@ picked up when the terminal regains focus.
 | `n` / `N` | markdown | Focus next / previous link (next / previous match while a `/` search is active) |
 | `}` / `{` | markdown | Focus next / previous link, always |
 | `Enter` | markdown | Open the focused link |
+| Click | markdown | Open the link under the pointer |
 
 ::: tip No `gg` / `G` / `Ctrl-d` / `Ctrl-u`
 The motion set is intentionally small: `j`/`k`/`J`/`K` plus the step nav
