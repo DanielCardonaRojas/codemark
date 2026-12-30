@@ -313,6 +313,9 @@ brew install DanielCardonaRojas/codemark/codemark
 ```bash
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/DanielCardonaRojas/codemark/releases/latest/download/codemark-cli-installer.sh | sh
 ```
+Installs `codemark` to `$XDG_BIN_HOME`, else `$XDG_DATA_HOME/../bin`, else `~/.local/bin`, and adds that directory to your `PATH` if it isn't already there. Want it in `~/.cargo/bin`? Use the [Cargo](#cargo-build-from-source) method instead.
+
+> Upgrading from 0.10.x or earlier (which installed to `~/.cargo/bin`)? Remove the old binary so it doesn't shadow the new one: `rm ~/.cargo/bin/codemark` (macOS/Linux) or `Remove-Item ~/.cargo/bin/codemark.exe` (Windows).
 
 ### PowerShell (Windows)
 ```powershell

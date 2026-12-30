@@ -41,6 +41,13 @@ cargo install --git https://github.com/DanielCardonaRojas/codemark codemark-cli
 
 :::
 
+The install script and PowerShell installer put `codemark` in `$XDG_BIN_HOME`,
+else `$XDG_DATA_HOME/../bin`, else `~/.local/bin`. Use Cargo if you want it in
+`~/.cargo/bin`. Upgrading from 0.10.x or earlier, which installed to
+`~/.cargo/bin`? Delete the old binary so it doesn't shadow the new one:
+`rm ~/.cargo/bin/codemark` on macOS/Linux, or
+`Remove-Item ~/.cargo/bin/codemark.exe` on Windows.
+
 Codemark is **repo-aware by default** — it detects the current Git repository
 automatically and stores bookmarks alongside it. No setup required.
 
