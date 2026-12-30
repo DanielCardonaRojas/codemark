@@ -300,8 +300,9 @@ fn open_main_repo(dir: &Path) -> std::result::Result<(git2::Repository, PathBuf)
     Ok((repo, subdir))
 }
 
-/// The branch `repo`'s HEAD points at, if it is on one.
-fn head_branch(repo: &git2::Repository) -> Option<String> {
+/// The branch `repo`'s HEAD points at, if it is on one (unborn included;
+/// a detached HEAD is on none).
+pub(crate) fn head_branch(repo: &git2::Repository) -> Option<String> {
     // `head()` fails on an unborn branch; read the symbolic ref instead so a
     // fresh worktree still maps.
     let head = repo.find_reference("HEAD").ok()?;

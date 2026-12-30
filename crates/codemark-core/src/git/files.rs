@@ -83,15 +83,52 @@ pub fn checkout_root(repo_root: &Path, cwd: Option<&Path>) -> std::path::PathBuf
     }
     // Not launched from one of its checkouts: a bare clone still has to be
     // read from one of its worktrees.
-    if let Ok(repo) = git2::Repository::discover(repo_root)
-        && repo.is_bare()
-        && canonical(repo.path()).parent() == Some(root.as_path())
+    if let Some(repo) = bare_repo_at(&root)
         && let Some(workdir) = first_worktree(&repo)
     {
         tracing::debug!(target: "codemark::git", repo = %repo_root.display(), checkout = %workdir.display(), "bare repository: reading files from its first worktree");
         return workdir;
     }
     repo_root.to_path_buf()
+}
+
+/// The bare repository whose common git dir sits directly in `root` (already
+/// canonical), as [`detect_context`](super::context::detect_context) derives
+/// `root` from it: `root/.bare` behind a `root/.git` file, or a `root/x.git`.
+///
+/// Only a lone bare repository with worktrees is taken from among `root`'s
+/// subdirectories: several (`a.git` and `b.git` side by side) leave no way
+/// to tell which this project is.
+fn bare_repo_at(root: &Path) -> Option<git2::Repository> {
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let is_ours =
+        |repo: &git2::Repository| repo.is_bare() && canonical(repo.path()).parent() == Some(root);
+    // `root/.git` (a `gitdir:` file pointing at `.bare`) is found by opening
+    // `root` itself, without searching above it.
+    let no_search = git2::RepositoryOpenFlags::NO_SEARCH;
+    if let Ok(repo) = git2::Repository::open_ext(root, no_search, std::iter::empty::<&Path>())
+        && is_ours(&repo)
+    {
+        return Some(repo);
+    }
+    let mut found = std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        // Cheap checks before opening: a bare repo has `HEAD` and `objects/`.
+        .filter(|dir| dir.join("HEAD").is_file() && dir.join("objects").is_dir())
+        .filter_map(|dir| {
+            // Not `open_bare`, which would take an ordinary clone's `.git`
+            // for a bare repository: its `core.bare` says otherwise.
+            git2::Repository::open_ext(&dir, no_search, std::iter::empty::<&Path>()).ok()
+        })
+        .filter(|repo| is_ours(repo) && repo.worktrees().is_ok_and(|w| !w.is_empty()));
+    let repo = found.next()?;
+    if found.next().is_some() {
+        tracing::debug!(target: "codemark::git", root = %root.display(), "several bare repositories here; not picking one");
+        return None;
+    }
+    Some(repo)
 }
 
 /// The working tree of `repo`'s first (by name) valid linked worktree.
@@ -305,6 +342,16 @@ mod tests {
         git(&bare, &["worktree", "add", "-q", "main"]);
 
         assert_eq!(finder_files(&bare.join("main")), vec!["lib.rs", "pkg/mod.rs"]);
+        // Launched elsewhere: its worktree, found inside the root.
+        let root = crate::git::context::detect_context(&bare.join("main")).unwrap().repo_root;
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert_eq!(canon(&checkout_root(&root, Some(elsewhere.path()))), canon(&bare.join("main")));
+        assert_eq!(canon(&checkout_root(&root, None)), canon(&bare.join("main")));
+
+        // A second bare clone with a worktree beside it: no telling which.
+        git(tmp.path(), &["clone", "-q", "--bare", src.to_str().unwrap(), "other.git"]);
+        git(&tmp.path().join("other.git"), &["worktree", "add", "-q", "main"]);
+        assert_eq!(checkout_root(&root, None), root);
     }
 
     #[test]

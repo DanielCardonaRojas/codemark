@@ -1111,8 +1111,8 @@ impl BrowserLayout {
         // and its copy of the file (a bare clone's root has neither).
         let root = std::path::PathBuf::from(&file.row.checkout);
         let db = self.workspace.db_for(Some(&repo_root));
-        let commit_hash =
-            codemark_core::git::context::detect_context(&root).and_then(|ctx| ctx.head_commit);
+        let context = codemark_core::git::context::detect_context(&root);
+        let commit_hash = context.as_ref().and_then(|ctx| ctx.head_commit.clone());
         // Judge the code the user saw, not the file now on disk. The path is
         // project-relative; git's tree names it from the repository root,
         // which is above the project when it is nested (`pkg/.codemark/`).
@@ -1125,12 +1125,16 @@ impl BrowserLayout {
         });
         // Read from a linked worktree (of an ordinary or a bare clone), the
         // bookmark records its branch so it keeps opening there, as the CLI's
-        // `add` does; the main checkout records none.
-        let branch = codemark_core::git::context::checkout_for_file(
-            Path::new(&repo_root),
-            &root.join(&file.row.path),
-        )
-        .worktree_branch;
+        // `add` does; the main checkout records none. The repository is named
+        // by its own root, not `repo_root`, which is below it for a nested
+        // project (`pkg/.codemark/`).
+        let branch = context.as_ref().and_then(|ctx| {
+            codemark_core::git::context::checkout_for_file(
+                &ctx.repo_root,
+                &root.join(&file.row.path),
+            )
+            .worktree_branch
+        });
         let repo_id = db.get_repo_by_root(&repo_root).ok().flatten().map(|r| r.id).or_else(|| {
             db.list_repos().ok().filter(|repos| repos.len() == 1).map(|mut r| r.remove(0).id)
         });
@@ -2156,6 +2160,48 @@ mod tests {
         assert_eq!(bookmarks[0].file_path, "lib/main.dart", "project-relative");
         let resolutions = db.list_resolutions(&bookmarks[0].id, 1).unwrap();
         assert!(!resolutions[0].is_dirty, "committed code is clean");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_nested_project_in_a_linked_worktree_records_its_branch() {
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        // `pkg/.codemark/` in the main checkout; `pkg/` is also in the worktree.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let top = dir.path().to_path_buf();
+        std::mem::forget(dir);
+        let root = top.join("pkg");
+        Database::create(&root.join(".codemark").join("codemark.db")).expect("init db");
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::write(root.join("lib/main.dart"), DART).unwrap();
+        git(&top, &["init", "-q"]);
+        git(&top, &["add", "pkg/lib/main.dart"]);
+        git(&top, &["commit", "-qm", "init"]);
+        let worktree = top.join(".worktrees/feature");
+        git(&top, &["worktree", "add", "-q", "-b", "feature", worktree.to_str().unwrap()]);
+        std::fs::write(worktree.join("pkg/lib/extra.dart"), DART).unwrap();
+        git(&worktree, &["add", "pkg/lib/extra.dart"]);
+
+        let mut layout = layout_on(&root);
+        layout.launch_dir = Some(worktree.join("pkg"));
+        open_file(&mut layout, "extra", "lib/extra.dart").await;
+        for _ in 0..6 {
+            key(&mut layout, KeyCode::Char('j'));
+        }
+        key(&mut layout, KeyCode::Char('m'));
+
+        let db = Database::open(&root.join(".codemark").join("codemark.db")).unwrap();
+        let bookmarks = db.list_bookmarks(&Default::default()).unwrap();
+        assert_eq!(bookmarks.len(), 1);
+        assert_eq!(bookmarks[0].file_path, "lib/extra.dart", "project-relative");
+        assert_eq!(bookmarks[0].branch.as_deref(), Some("feature"));
     }
 
     #[test]
