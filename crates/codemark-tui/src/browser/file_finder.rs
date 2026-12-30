@@ -186,6 +186,11 @@ pub enum GrammarStatus {
 pub struct FinderRow {
     /// Root of the repo the file is tracked in (a workspace key).
     pub repo_root: String,
+    /// The working tree the file is read from: the checkout the TUI was
+    /// started in when it is one of this repo's (a linked worktree, or a
+    /// worktree of a bare clone, whose `repo_root` has no files), else
+    /// `repo_root`. See [`codemark_core::git::files::checkout_root`].
+    pub checkout: String,
     /// Repo-relative path.
     pub path: String,
     /// Whether it can be bookmarked.
@@ -418,9 +423,9 @@ fn check_target(repo_root: &Path, path: &Path) -> Result<(), FileContent> {
 /// Read `row` for the preview (on a background thread).
 fn read_file(row: FinderRow) -> FinderFile {
     use std::io::Read;
-    let path = Path::new(&row.repo_root).join(&row.path);
+    let path = Path::new(&row.checkout).join(&row.path);
     let mut stamp = None;
-    let content = match check_target(Path::new(&row.repo_root), &path) {
+    let content = match check_target(Path::new(&row.checkout), &path) {
         Err(content) => content,
         Ok(()) => match std::fs::File::open(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileContent::NotFound,
@@ -459,28 +464,33 @@ fn read_file(row: FinderRow) -> FinderFile {
 
 /// List the tracked files of every repo in `roots` (on a background thread),
 /// leaving out the built-in exclusions and each repo's `[tui]
-/// finder_exclude` patterns (global config plus its own). A repo whose index
-/// can't be read is skipped.
+/// finder_exclude` patterns (global config plus its own). Each repo is read
+/// from the checkout `cwd` is in when it is one of the repo's (see
+/// [`codemark_core::git::files::checkout_root`]). A repo whose index can't
+/// be read is skipped.
 fn index_files(
     roots: &[String],
+    cwd: Option<&Path>,
     registry: Option<&codemark_core::grammar::registry_source::RegistryIndex>,
 ) -> Vec<FinderRow> {
     let mut rows = Vec::new();
     for root in roots {
-        let files = match codemark_core::git::files::tracked_files(Path::new(root)) {
+        let checkout = codemark_core::git::files::checkout_root(Path::new(root), cwd);
+        let files = match codemark_core::git::files::tracked_files(&checkout) {
             Ok(files) => files,
             Err(e) => {
-                tracing::warn!(target: "codemark::finder", %root, error = %e, "skipping a repo whose files can't be listed");
+                tracing::warn!(target: "codemark::finder", %root, checkout = %checkout.display(), error = %e, "skipping a repo whose files can't be listed");
                 continue;
             }
         };
+        let checkout = checkout.to_string_lossy().to_string();
         let excludes = exclusions(&codemark_core::config::Config::finder_excludes(
             &Path::new(root).join(".codemark"),
         ));
         let before = files.len();
         let files: Vec<String> =
             files.into_iter().filter(|path| !excludes.is_match(path)).collect();
-        tracing::debug!(target: "codemark::finder", %root, listed = files.len(), excluded = before - files.len(), "listed a repo's files");
+        tracing::debug!(target: "codemark::finder", %root, %checkout, listed = files.len(), excluded = before - files.len(), "listed a repo's files");
         for path in files {
             let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("");
             let grammar = if !ext.is_empty() && Language::from_extension(ext).is_some() {
@@ -498,7 +508,12 @@ fn index_files(
                 });
                 GrammarStatus::Missing { language }
             };
-            rows.push(FinderRow { repo_root: root.clone(), path, grammar });
+            rows.push(FinderRow {
+                repo_root: root.clone(),
+                checkout: checkout.clone(),
+                path,
+                grammar,
+            });
         }
     }
     rows
@@ -591,10 +606,11 @@ impl BrowserLayout {
         }
         let registry = self.registry_client.clone();
         let events = self.event_handler.clone();
-        tracing::debug!(target: "codemark::finder", generation, ?roots, "listing tracked files");
+        let cwd = self.launch_dir.clone();
+        tracing::debug!(target: "codemark::finder", generation, ?roots, ?cwd, "listing tracked files");
         tokio::task::spawn_blocking(move || {
             let index = registry.as_ref().and_then(|client| client.cached_index());
-            let rows = index_files(&roots, index.as_ref());
+            let rows = index_files(&roots, cwd.as_deref(), index.as_ref());
             let _ = events.send(Event::FinderIndexed { generation, rows });
         });
     }
@@ -1037,7 +1053,7 @@ impl BrowserLayout {
         // since, it would name code that is no longer there. Show the file as
         // it is now and let the user pick again. (A `stat`, not a re-read: the
         // read stays off the UI thread.)
-        let path = Path::new(&file.row.repo_root).join(&file.row.path);
+        let path = Path::new(&file.row.checkout).join(&file.row.path);
         let now = std::fs::metadata(&path).ok().map(|meta| FileStamp::of(&meta));
         if now.is_none() || now != file.stamp {
             tracing::debug!(target: "codemark::finder", path = %file.row.path, "file changed since the preview; reloading");
@@ -1091,10 +1107,12 @@ impl BrowserLayout {
         };
 
         let repo_root = file.row.repo_root.clone();
-        let root = std::path::PathBuf::from(&repo_root);
+        // Git is asked about the checkout the file was read from: its HEAD,
+        // and its copy of the file (a bare clone's root has neither).
+        let root = std::path::PathBuf::from(&file.row.checkout);
         let db = self.workspace.db_for(Some(&repo_root));
-        let commit_hash =
-            codemark_core::git::context::detect_context(&root).and_then(|ctx| ctx.head_commit);
+        let context = codemark_core::git::context::detect_context(&root);
+        let commit_hash = context.as_ref().and_then(|ctx| ctx.head_commit.clone());
         // Judge the code the user saw, not the file now on disk. The path is
         // project-relative; git's tree names it from the repository root,
         // which is above the project when it is nested (`pkg/.codemark/`).
@@ -1104,6 +1122,18 @@ impl BrowserLayout {
         let is_dirty = commit_hash.as_deref().is_none_or(|commit| {
             codemark_core::git::context::read_file_at_commit(&root, commit, &git_path)
                 .map_or(true, |committed| committed != code)
+        });
+        // Read from a linked worktree (of an ordinary or a bare clone), the
+        // bookmark records its branch so it keeps opening there, as the CLI's
+        // `add` does; the main checkout records none. The repository is named
+        // by its own root, not `repo_root`, which is below it for a nested
+        // project (`pkg/.codemark/`).
+        let branch = context.as_ref().and_then(|ctx| {
+            codemark_core::git::context::checkout_for_file(
+                &ctx.repo_root,
+                &root.join(&file.row.path),
+            )
+            .worktree_branch
         });
         let repo_id = db.get_repo_by_root(&repo_root).ok().flatten().map(|r| r.id).or_else(|| {
             db.list_repos().ok().filter(|repos| repos.len() == 1).map(|mut r| r.remove(0).id)
@@ -1120,7 +1150,7 @@ impl BrowserLayout {
                 repo_id,
                 commit_hash,
                 is_dirty,
-                branch: None,
+                branch,
                 collection: None,
             },
         );
@@ -1213,7 +1243,12 @@ mod tests {
     use super::*;
 
     fn row(root: &str, path: &str) -> FinderRow {
-        FinderRow { repo_root: root.into(), path: path.into(), grammar: GrammarStatus::Installed }
+        FinderRow {
+            repo_root: root.into(),
+            checkout: root.into(),
+            path: path.into(),
+            grammar: GrammarStatus::Installed,
+        }
     }
 
     fn matcher() -> nucleo_matcher::Matcher {
@@ -1340,7 +1375,7 @@ mod tests {
         }))
         .unwrap();
         let root = dir.path().to_string_lossy().to_string();
-        let rows = index_files(std::slice::from_ref(&root), Some(&registry));
+        let rows = index_files(std::slice::from_ref(&root), None, Some(&registry));
         let status = |path: &str| rows.iter().find(|r| r.path == path).unwrap().grammar.clone();
         // Dart is built in.
         assert_eq!(status("main.dart"), GrammarStatus::Installed);
@@ -1352,7 +1387,56 @@ mod tests {
 
         // A path that isn't a repo is skipped, not an error.
         let not_a_repo = tempfile::tempdir().unwrap();
-        assert!(index_files(&[not_a_repo.path().to_string_lossy().to_string()], None).is_empty());
+        assert!(
+            index_files(&[not_a_repo.path().to_string_lossy().to_string()], None, None).is_empty()
+        );
+    }
+
+    #[test]
+    fn a_bare_clone_lists_and_reads_the_current_worktree() {
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "init.defaultBranch=main",
+                ])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("lib.rs"), "fn a() {}\n").unwrap();
+        git(&src, &["init", "-q"]);
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-qm", "init"]);
+        // `mono/.bare` plus a `.git` file, worktrees beside it.
+        let mono = tmp.path().join("mono");
+        std::fs::create_dir_all(&mono).unwrap();
+        git(&mono, &["clone", "-q", "--bare", src.to_str().unwrap(), ".bare"]);
+        std::fs::write(mono.join(".git"), "gitdir: ./.bare\n").unwrap();
+        git(&mono, &["worktree", "add", "-q", "main"]);
+        let worktree = mono.join("main");
+
+        // The database's root, where `.codemark/` goes, has no files.
+        let root = codemark_core::git::context::detect_context(&worktree).unwrap().repo_root;
+        let root = root.to_string_lossy().to_string();
+        let rows = index_files(std::slice::from_ref(&root), Some(&worktree), None);
+        assert_eq!(rows.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), vec!["lib.rs"]);
+        let row = rows[0].clone();
+        assert_eq!(row.repo_root, root);
+        assert_eq!(
+            std::fs::canonicalize(&row.checkout).unwrap(),
+            std::fs::canonicalize(&worktree).unwrap()
+        );
+        assert_eq!(read_file(row).content, FileContent::Text("fn a() {}\n".into()));
     }
 
     // ── Bookmark creation mode, end to end ─────────────────────────────────
@@ -1678,7 +1762,7 @@ mod tests {
         let mut index = repo.index().unwrap();
         index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None).unwrap();
         index.write().unwrap();
-        let rows = index_files(&[dir.path().to_string_lossy().to_string()], None);
+        let rows = index_files(&[dir.path().to_string_lossy().to_string()], None, None);
         let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(paths, vec!["a.dart"]);
     }
@@ -1745,6 +1829,48 @@ mod tests {
             toast.success && toast.message.starts_with("Bookmarked lib/main.dart:5-9"),
             "{}",
             toast.message
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bookmark_from_a_linked_worktree_reopens_there() {
+        let root = git_repo();
+        let worktree = root.join(".worktrees/feature");
+        let out = std::process::Command::new("git")
+            .args(["worktree", "add", "-q", "-b", "feature"])
+            .arg(&worktree)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        // Only on the worktree's branch: the main checkout has no such file.
+        std::fs::write(worktree.join("lib/extra.dart"), DART).unwrap();
+        let out = std::process::Command::new("git")
+            .args(["add", "lib/extra.dart"])
+            .current_dir(&worktree)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        let mut layout = layout_on(&root);
+        layout.launch_dir = Some(worktree.clone());
+        open_file(&mut layout, "extra", "lib/extra.dart").await;
+        for _ in 0..6 {
+            key(&mut layout, KeyCode::Char('j'));
+        }
+        key(&mut layout, KeyCode::Char('m'));
+
+        let db = layout.workspace.db_for(Some(&root.to_string_lossy()));
+        let bookmarks = db.list_bookmarks(&Default::default()).unwrap();
+        assert_eq!(bookmarks.len(), 1, "one bookmark created");
+        let bookmark = &bookmarks[0];
+        assert_eq!(bookmark.file_path, "lib/extra.dart", "repo-relative, not under .worktrees/");
+        assert_eq!(bookmark.branch.as_deref(), Some("feature"));
+        let opens_in = codemark_core::git::checkout::Worktrees::for_db(db.path())
+            .checkout_for_bookmark(db, bookmark);
+        assert_eq!(
+            opens_in.worktree_root().map(|p| std::fs::canonicalize(p).unwrap()),
+            Some(std::fs::canonicalize(&worktree).unwrap())
         );
     }
 
@@ -2034,6 +2160,47 @@ mod tests {
         assert_eq!(bookmarks[0].file_path, "lib/main.dart", "project-relative");
         let resolutions = db.list_resolutions(&bookmarks[0].id, 1).unwrap();
         assert!(!resolutions[0].is_dirty, "committed code is clean");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_nested_project_in_a_linked_worktree_records_its_branch() {
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        // `pkg/.codemark/` in the main checkout; `pkg/` is also in the worktree.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let top = dir.path().to_path_buf();
+        let root = top.join("pkg");
+        Database::create(&root.join(".codemark").join("codemark.db")).expect("init db");
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::write(root.join("lib/main.dart"), DART).unwrap();
+        git(&top, &["init", "-q"]);
+        git(&top, &["add", "pkg/lib/main.dart"]);
+        git(&top, &["commit", "-qm", "init"]);
+        let worktree = top.join(".worktrees/feature");
+        git(&top, &["worktree", "add", "-q", "-b", "feature", worktree.to_str().unwrap()]);
+        std::fs::write(worktree.join("pkg/lib/extra.dart"), DART).unwrap();
+        git(&worktree, &["add", "pkg/lib/extra.dart"]);
+
+        let mut layout = layout_on(&root);
+        layout.launch_dir = Some(worktree.join("pkg"));
+        open_file(&mut layout, "extra", "lib/extra.dart").await;
+        for _ in 0..6 {
+            key(&mut layout, KeyCode::Char('j'));
+        }
+        key(&mut layout, KeyCode::Char('m'));
+
+        let db = Database::open(&root.join(".codemark").join("codemark.db")).unwrap();
+        let bookmarks = db.list_bookmarks(&Default::default()).unwrap();
+        assert_eq!(bookmarks.len(), 1);
+        assert_eq!(bookmarks[0].file_path, "lib/extra.dart", "project-relative");
+        assert_eq!(bookmarks[0].branch.as_deref(), Some("feature"));
     }
 
     #[test]

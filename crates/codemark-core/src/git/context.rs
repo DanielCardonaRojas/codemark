@@ -284,11 +284,9 @@ pub fn checkout_for_file(repo_root: &Path, file: &Path) -> FileCheckout {
     let Some(root) = repo.workdir().map(Path::to_path_buf) else {
         return FileCheckout { root: repo_root.to_path_buf(), worktree_branch: None };
     };
-    let worktree_branch = repo
-        .head()
-        .ok()
-        .filter(|head| head.is_branch())
-        .and_then(|head| head.shorthand().map(str::to_string));
+    // Read through the symbolic ref: `head()` fails on a worktree whose
+    // branch has no commit yet (`git worktree add --orphan`).
+    let worktree_branch = super::checkout::head_branch(&repo);
     tracing::debug!(
         target: "codemark::git",
         worktree = %root.display(),
@@ -729,6 +727,29 @@ mod tests {
         let base = checkout_for_file(&ctx.repo_root, &file).root;
         assert_eq!(relative_to_root(&base, &file).unwrap(), "vendor/dep/x.rs");
         assert_eq!(checkout_for_file(&ctx.repo_root, &main_file).worktree_branch, None);
+    }
+
+    #[test]
+    fn a_worktree_branch_is_named_before_its_first_commit_but_not_when_detached() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        repo_with_worktree(&root, &dir.path().join("wt"));
+        let git = |args: &[&str]| {
+            let out =
+                std::process::Command::new("git").args(args).current_dir(&root).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let orphan = dir.path().join("orphan");
+        git(&["worktree", "add", "-q", "--orphan", "-b", "fresh", orphan.to_str().unwrap()]);
+        fs::write(orphan.join("new.rs"), "").unwrap();
+        let detached = dir.path().join("detached");
+        git(&["worktree", "add", "-q", "--detach", detached.to_str().unwrap()]);
+
+        let ctx = detect_context(&root).expect("context");
+        let fresh = checkout_for_file(&ctx.repo_root, &orphan.join("new.rs"));
+        assert_eq!(fresh.worktree_branch.as_deref(), Some("fresh"));
+        let detached = checkout_for_file(&ctx.repo_root, &detached.join("src/lib.rs"));
+        assert_eq!(detached.worktree_branch, None);
     }
 
     #[cfg(unix)]
