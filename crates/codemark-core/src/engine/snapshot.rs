@@ -116,13 +116,14 @@ pub async fn build_snapshot(
         resolutions.push(resolution);
     }
 
-    // Collection links. Links to other collections are left out: they route
-    // by local id, which a pack import re-mints, so they would dangle in the
-    // receiving database (and older readers reject the `collection` kind).
+    // Collection links. Links to other collections (by kind or by URL) are
+    // left out: they route by local id, which a pack import re-mints, so they
+    // would dangle in the receiving database, and older readers reject the
+    // `collection` kind.
     let collection_links: Vec<_> = db
         .list_links_for_collection(collection_id)?
         .into_iter()
-        .filter(|l| l.linked_collection_id().is_none())
+        .filter(|l| !l.is_collection_link())
         .collect();
 
     // Collection tags with auto-populate logic

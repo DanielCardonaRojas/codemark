@@ -145,8 +145,10 @@ impl BrowserLayout {
         let Some(panel) = self.left_pane.content_panel.active_panel_mut() else {
             return;
         };
-        let selected =
-            panel.select_by_identity(id, repo_root.as_deref()) || panel.select_by_user_data(id);
+        // Fall back only to rows without a repo tag: a same-id row tagged with
+        // another repo is a different item than the one the route opened.
+        let selected = panel.select_by_identity(id, repo_root.as_deref())
+            || (repo_root.is_some() && panel.select_by_identity(id, None));
         let _ = panel.take_selection_change();
         tracing::debug!(target: "codemark::ui", ?tab, id, selected, "route selects its list row");
         if selected {

@@ -360,6 +360,12 @@ impl CollectionLink {
     pub fn linked_collection_id(&self) -> Option<String> {
         crate::route::Route::collection_id(&self.url)
     }
+
+    /// Whether this link is a link to a collection: by kind, or by its URL
+    /// routing to one. Such links name local ids, so they stay out of packs.
+    pub fn is_collection_link(&self) -> bool {
+        self.kind == CollectionLinkKind::Collection || self.linked_collection_id().is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -550,6 +556,28 @@ mod tests {
             let parsed: ResolutionMethod = s.parse().unwrap();
             assert_eq!(method, parsed);
         }
+    }
+
+    #[test]
+    fn collection_links_are_recognized_by_kind_or_route() {
+        let link = |kind, url: &str| CollectionLink {
+            id: "l".into(),
+            collection_id: "c".into(),
+            kind,
+            label: "x".into(),
+            url: url.into(),
+            sort_order: 0,
+            added_at: "2026-12-29T00:00:00Z".into(),
+            added_by: None,
+        };
+        assert!(link(CollectionLinkKind::Collection, "https://example.com").is_collection_link());
+        assert!(
+            link(CollectionLinkKind::Tour, "codemark://collection/deadbeef").is_collection_link()
+        );
+        assert!(!link(CollectionLinkKind::Tour, "https://example.com").is_collection_link());
+        assert!(
+            !link(CollectionLinkKind::Doc, "codemark://bookmark/deadbeef").is_collection_link()
+        );
     }
 
     #[test]

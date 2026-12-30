@@ -73,17 +73,26 @@ impl Database {
             .get_collection_by_id(target_id)?
             .ok_or_else(|| Error::Input(format!("collection '{target_id}' not found")))?;
 
-        let existing = self.list_links_for_collection(from_id)?;
-        if let Some(link) = existing
-            .iter()
-            .find(|l| l.linked_collection_id().as_deref() == Some(target.id.as_str()))
+        // Compare resolved targets, so an existing link that routes by a
+        // unique id prefix counts as already linking the target.
+        if let Some((link, _)) = self
+            .list_linked_collections(from_id)?
+            .into_iter()
+            .find(|(_, linked)| linked.as_ref().is_some_and(|c| c.id == target.id))
         {
             tracing::debug!(target: "codemark::db", from_id, target_id, "collections already linked");
-            return Ok(link.clone());
+            return Ok(link);
         }
 
         let mut link = CollectionLink::to_collection(from_id, &target, added_by);
-        link.sort_order = existing.iter().map(|l| l.sort_order + 1).max().unwrap_or(0);
+        // Saturating: `--position` accepts `i32::MAX`. A tie still lists the
+        // new link last, as ties order by `added_at`.
+        link.sort_order = self
+            .list_links_for_collection(from_id)?
+            .iter()
+            .map(|l| l.sort_order.saturating_add(1))
+            .max()
+            .unwrap_or(0);
         self.insert_collection_link(&link)?;
         tracing::debug!(target: "codemark::db", from_id, target_id, "linked collections");
         Ok(link)
@@ -220,9 +229,25 @@ mod tests {
 
         let link = db.link_collections(AUTH, DB, None).unwrap();
         assert_eq!(link.sort_order, 5);
+        // A link at the largest position doesn't overflow the next one.
+        db.conn()
+            .execute(
+                "UPDATE collection_links SET sort_order = ?1 WHERE id = ?2",
+                (i32::MAX, &link.id),
+            )
+            .unwrap();
+        let last = db.link_collections(AUTH, UI, None).unwrap();
+        assert_eq!(last.sort_order, i32::MAX);
         let kinds: Vec<_> =
             db.list_links_for_collection(AUTH).unwrap().into_iter().map(|l| l.kind).collect();
-        assert_eq!(kinds, vec![CollectionLinkKind::Issue, CollectionLinkKind::Collection]);
+        assert_eq!(
+            kinds,
+            vec![
+                CollectionLinkKind::Issue,
+                CollectionLinkKind::Collection,
+                CollectionLinkKind::Collection
+            ]
+        );
     }
 
     #[test]
@@ -231,6 +256,25 @@ mod tests {
         let first = db.link_collections(AUTH, DB, None).unwrap();
         let second = db.link_collections(AUTH, DB, None).unwrap();
         assert_eq!(first, second);
+        assert_eq!(db.list_links_for_collection(AUTH).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_existing_prefix_link_counts_as_already_linked() {
+        let db = fixture();
+        let by_prefix = CollectionLink {
+            id: "by-prefix".into(),
+            collection_id: AUTH.into(),
+            kind: CollectionLinkKind::Tour,
+            label: "db".into(),
+            url: "codemark://collection/bbbb2222".into(),
+            sort_order: 0,
+            added_at: "2026-12-28T00:00:00Z".into(),
+            added_by: None,
+        };
+        db.insert_collection_link(&by_prefix).unwrap();
+
+        assert_eq!(db.link_collections(AUTH, DB, None).unwrap(), by_prefix);
         assert_eq!(db.list_links_for_collection(AUTH).unwrap().len(), 1);
     }
 
