@@ -106,10 +106,12 @@ fn bare_repo_at(root: &Path) -> Option<git2::Repository> {
     // `root/.git` (a `gitdir:` file pointing at `.bare`) is found by opening
     // `root` itself, without searching above it.
     let no_search = git2::RepositoryOpenFlags::NO_SEARCH;
-    if let Ok(repo) = git2::Repository::open_ext(root, no_search, std::iter::empty::<&Path>())
-        && is_ours(&repo)
-    {
-        return Some(repo);
+    match git2::Repository::open_ext(root, no_search, std::iter::empty::<&Path>()) {
+        Ok(repo) if is_ours(&repo) => return Some(repo),
+        // `root` is a repository of its own (an ordinary checkout): a bare
+        // repository nested in it is someone else's.
+        Ok(_) => return None,
+        Err(_) => {}
     }
     let mut found = std::fs::read_dir(root)
         .ok()?
@@ -370,6 +372,11 @@ mod tests {
         // Launched outside the repository: the root as given.
         let elsewhere = tempfile::tempdir().unwrap();
         assert_eq!(checkout_root(&src, Some(elsewhere.path())), src);
+        // Nor does a bare repository (with a worktree) nested in it.
+        git(&src, &["clone", "-q", "--bare", ".", "vendor.git"]);
+        git(&src.join("vendor.git"), &["worktree", "add", "-q", "../vendor-wt"]);
+        assert_eq!(checkout_root(&src, Some(elsewhere.path())), src);
+        assert_eq!(checkout_root(&src, None), src);
     }
 
     #[test]
