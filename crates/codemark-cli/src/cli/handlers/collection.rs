@@ -712,6 +712,14 @@ pub async fn handle_collection_link(
                 .kind
                 .parse()
                 .map_err(|_| Error::Input(format!("invalid link kind: {}", add_args.kind)))?;
+            if kind == CollectionLinkKind::Collection
+                && codemark_core::route::Route::collection_id(&add_args.url).is_none()
+            {
+                return Err(Error::Input(format!(
+                    "a collection link needs a codemark://collection/<id> URL, got '{}'",
+                    add_args.url
+                )));
+            }
 
             let link = CollectionLink {
                 id: uuid::Uuid::new_v4().to_string(),

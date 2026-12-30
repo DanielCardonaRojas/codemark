@@ -331,6 +331,8 @@ impl ResolutionTemplateContext {
 /// Template context for rendering a collection overview (live preview).
 #[derive(Debug, Serialize)]
 pub struct CollectionTemplateContext {
+    /// Full collection ID, for links (`codemark://collection/{{full_id}}`)
+    pub full_id: String,
     /// Collection name
     pub name: String,
     /// Description (optional)
@@ -448,6 +450,7 @@ impl CollectionTemplateContext {
             .collect();
 
         CollectionTemplateContext {
+            full_id: collection.id.clone(),
             name: collection.name.clone(),
             description: collection.description.clone(),
             prompt: collection.prompt.clone(),
@@ -1314,16 +1317,24 @@ mod tests {
             comments: vec![],
         };
 
-        let links = vec![CollectionLink {
-            id: "link-1".to_string(),
-            collection_id: "col-1".to_string(),
-            kind: CollectionLinkKind::Pr,
-            label: "Add login".to_string(),
-            url: "https://example.com/pr/1".to_string(),
-            sort_order: 0,
-            added_at: "2024-01-01T00:00:00Z".to_string(),
-            added_by: None,
-        }];
+        let related = Collection {
+            id: "col-2-full-id".to_string(),
+            name: "Session Store".to_string(),
+            ..collection.clone()
+        };
+        let links = vec![
+            CollectionLink {
+                id: "link-1".to_string(),
+                collection_id: "col-1".to_string(),
+                kind: CollectionLinkKind::Pr,
+                label: "Add login".to_string(),
+                url: "https://example.com/pr/1".to_string(),
+                sort_order: 0,
+                added_at: "2024-01-01T00:00:00Z".to_string(),
+                added_by: None,
+            },
+            CollectionLink::to_collection("col-1", &related, None),
+        ];
 
         // Render against the compiled-in default template (not any on-disk cache)
         // so the assertions are deterministic regardless of the user's config dir.
@@ -1349,6 +1360,22 @@ mod tests {
         // Link rendered with kind
         assert!(output.contains("**pr**"));
         assert!(output.contains("https://example.com/pr/1"));
+        // A related collection is a followable internal link
+        assert!(
+            output
+                .contains("- **collection**: [Session Store](codemark://collection/col-2-full-id)"),
+            "related collection should link by route; got:\n{output}"
+        );
+        // Custom templates can link the collection itself by full id
+        let self_link = render_collection_overview_with_template(
+            "[{{name}}](codemark://collection/{{full_id}})",
+            &collection,
+            &[],
+            vec![],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(self_link.trim(), "[Auth Flow](codemark://collection/col-1)");
         // Step list shows the filename and the human-readable query summary
         assert!(output.contains("login.rs"));
         assert!(

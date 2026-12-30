@@ -11,6 +11,7 @@ pub mod git;
 pub mod grammar;
 pub mod parser;
 pub mod query;
+pub mod route;
 pub mod sort;
 pub mod storage;
 pub mod sync;

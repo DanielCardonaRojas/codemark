@@ -1,15 +1,17 @@
-//! Internal routes: `codemark://` links that navigate inside the TUI.
+//! Internal routes: `codemark://` links that name something in the database.
 //!
-//! Markdown previews render ordinary links; a link whose URL uses the
-//! `codemark` scheme names something in the database instead of a web page,
-//! and following it (focus with `n` / `N`, then `Enter`) navigates there
-//! rather than opening the system browser.
+//! Markdown (collection overviews, notes, comments) renders ordinary links; a
+//! link whose URL uses the `codemark` scheme names a bookmark or collection
+//! instead of a web page. The TUI follows them (focus with `n` / `N`, then
+//! `Enter`, or click) by navigating rather than opening the system browser;
+//! everything else (the CLI, agents, templates) uses this module to build
+//! and recognize the same URLs.
 //!
-//! A route names *what* to show, never *where*: the navigator
-//! (`BrowserLayout::navigate`) decides that from the context the link was
-//! followed in. A bookmark link inside a collection opens that collection's
-//! step, so the same link works in a collection overview, a bookmark's notes
-//! or a comment, and survives steps being reordered.
+//! A route names *what* to show, never *where*: the TUI's navigator decides
+//! that from the context the link was followed in. A bookmark link inside a
+//! collection opens that collection's step, so the same link works in a
+//! collection overview, a bookmark's notes or a comment, and survives steps
+//! being reordered.
 //!
 //! | Route | Shows |
 //! |-------|-------|
@@ -17,7 +19,12 @@
 //! | `codemark://collection/<id>` | the collection's overview |
 //!
 //! `<id>` is a full id or a unique prefix (at least the 8 characters the
-//! templates print), matched the way the CLI matches ids.
+//! templates print), matched the way the CLI matches ids. Links that are
+//! stored (e.g. a collection linking a related collection) should use the
+//! full id: a prefix can become ambiguous as the database grows.
+//!
+//! Ids are local to a database: pack import mints fresh ones, so a stored
+//! route only resolves in the database it was created in.
 
 use std::fmt;
 
@@ -58,6 +65,15 @@ impl Route {
             "bookmark" => Some(Self::Bookmark(id.to_string())),
             "collection" => Some(Self::Collection(id.to_string())),
             _ => None,
+        }
+    }
+
+    /// The collection id `url` routes to, if it is a `codemark://collection/`
+    /// link.
+    pub fn collection_id(url: &str) -> Option<String> {
+        match Self::parse(url)? {
+            Self::Collection(id) => Some(id),
+            Self::Bookmark(_) => None,
         }
     }
 }
@@ -117,6 +133,13 @@ mod tests {
         assert!(Route::is_internal("CodeMark:whatever"));
         assert!(!Route::is_internal("https://example.com"));
         assert!(!Route::is_internal("relative/path.md"));
+    }
+
+    #[test]
+    fn collection_id_only_matches_collection_routes() {
+        assert_eq!(Route::collection_id("codemark://collection/deadbeef"), Some("deadbeef".into()));
+        assert_eq!(Route::collection_id("codemark://bookmark/deadbeef"), None);
+        assert_eq!(Route::collection_id("https://example.com/collection/deadbeef"), None);
     }
 
     #[test]

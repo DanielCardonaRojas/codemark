@@ -37,7 +37,9 @@ pub mod languages_tab;
 pub mod layout;
 pub mod logging;
 pub mod quiet_backend;
-pub mod route;
+/// Internal `codemark://` routes; defined in core so the CLI, agents and
+/// templates build the same URLs the TUI follows.
+pub use codemark_core::route;
 pub mod selection;
 pub mod settings;
 pub mod startup;

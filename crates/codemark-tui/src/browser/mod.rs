@@ -5529,6 +5529,27 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_collection_route_opens_its_overview_and_selects_its_row() {
+        let mut layout = routing_layout();
+        layout.db().insert_collection(&e2e_collection("col-other", "OtherTour")).expect("seed");
+        layout.refresh_all_panels();
+        layout.navigate(&crate::route::Route::Collection("col-other".into()));
+
+        assert!(layout.pending_notification.is_none(), "{:?}", layout.pending_notification);
+        assert!(layout.right_pane.overview_active);
+        assert_eq!(layout.right_pane.active_collection_id.as_deref(), Some("col-other"));
+        let landed = Some((ContentTab::Collections, "col-other".to_string()));
+        assert_eq!(layout.content_selection(), landed, "the list highlights the destination");
+        assert_eq!(layout.previewed_selection, landed, "returning to the list doesn't re-preview");
+        let moved = layout
+            .left_pane
+            .content_panel
+            .active_panel_mut()
+            .and_then(|panel| panel.take_selection_change());
+        assert_eq!(moved, None, "the cursor move was consumed, not left to re-preview");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_route_to_a_bookmark_outside_the_collection_opens_it_alone() {
         let mut layout = routing_layout();
         layout.navigate(&crate::route::Route::Bookmark("bm-loner".into()));
