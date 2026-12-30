@@ -113,7 +113,15 @@ fn bare_repo_at(root: &Path) -> Option<git2::Repository> {
         Ok(_) => return None,
         Err(_) => {}
     }
-    let mut found = std::fs::read_dir(root)
+    // Nor is one nested in a project inside an ordinary checkout (a
+    // `/repo/pkg/.codemark/` holding `/repo/pkg/vendor.git`).
+    if let Ok(enclosing) = git2::Repository::discover(root)
+        && let Some(workdir) = enclosing.workdir()
+        && root.starts_with(canonical(workdir))
+    {
+        return None;
+    }
+    let mut found: Vec<(std::path::PathBuf, git2::Repository)> = std::fs::read_dir(root)
         .ok()?
         .flatten()
         .map(|entry| entry.path())
@@ -124,13 +132,18 @@ fn bare_repo_at(root: &Path) -> Option<git2::Repository> {
             // for a bare repository: its `core.bare` says otherwise.
             git2::Repository::open_ext(&dir, no_search, std::iter::empty::<&Path>()).ok()
         })
-        .filter(|repo| is_ours(repo) && repo.worktrees().is_ok_and(|w| !w.is_empty()));
-    let repo = found.next()?;
-    if found.next().is_some() {
+        .filter(|repo| is_ours(repo) && repo.worktrees().is_ok_and(|w| !w.is_empty()))
+        .map(|repo| (canonical(repo.path()), repo))
+        .collect();
+    // A symlink to the same repository (`alias.git -> mono.git`) is not a
+    // second one.
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found.dedup_by(|a, b| a.0 == b.0);
+    if found.len() > 1 {
         tracing::debug!(target: "codemark::git", root = %root.display(), "several bare repositories here; not picking one");
         return None;
     }
-    Some(repo)
+    found.pop().map(|(_, repo)| repo)
 }
 
 /// The working tree of `repo`'s first (by name) valid linked worktree.
@@ -350,6 +363,13 @@ mod tests {
         assert_eq!(canon(&checkout_root(&root, Some(elsewhere.path()))), canon(&bare.join("main")));
         assert_eq!(canon(&checkout_root(&root, None)), canon(&bare.join("main")));
 
+        // A symlink to it is the same repository, not a second one.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&bare, tmp.path().join("alias.git")).unwrap();
+            assert_eq!(canon(&checkout_root(&root, None)), canon(&bare.join("main")));
+        }
+
         // A second bare clone with a worktree beside it: no telling which.
         git(tmp.path(), &["clone", "-q", "--bare", src.to_str().unwrap(), "other.git"]);
         git(&tmp.path().join("other.git"), &["worktree", "add", "-q", "main"]);
@@ -377,6 +397,11 @@ mod tests {
         git(&src.join("vendor.git"), &["worktree", "add", "-q", "../vendor-wt"]);
         assert_eq!(checkout_root(&src, Some(elsewhere.path())), src);
         assert_eq!(checkout_root(&src, None), src);
+        // Or nested in a project inside it (`pkg/.codemark/`).
+        git(&src, &["clone", "-q", "--bare", ".", "pkg/vendor.git"]);
+        git(&src.join("pkg/vendor.git"), &["worktree", "add", "-q", "../../pkg-vendor-wt"]);
+        let pkg = canon(&src.join("pkg"));
+        assert_eq!(checkout_root(&pkg, Some(elsewhere.path())), pkg);
     }
 
     #[test]

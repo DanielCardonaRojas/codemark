@@ -2176,7 +2176,6 @@ mod tests {
         // `pkg/.codemark/` in the main checkout; `pkg/` is also in the worktree.
         let dir = tempfile::tempdir().expect("tempdir");
         let top = dir.path().to_path_buf();
-        std::mem::forget(dir);
         let root = top.join("pkg");
         Database::create(&root.join(".codemark").join("codemark.db")).expect("init db");
         std::fs::create_dir_all(root.join("lib")).unwrap();
