@@ -50,6 +50,17 @@ fn render_border_hint(area: Rect, buf: &mut Buffer, hint: &str) {
     buf.set_string(area.right() - 1 - width, area.bottom() - 1, hint, style);
 }
 
+/// Draw a thin vertical rule down `area` (one column wide), splitting the
+/// code from the comment list beside it.
+fn render_split_divider(area: Rect, buf: &mut Buffer) {
+    let style = Style::default().fg(crate::theme::palette().dim);
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            buf[(x, y)].set_symbol("│").set_style(style);
+        }
+    }
+}
+
 /// Focus areas within the right pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RightPaneFocus {
@@ -2182,9 +2193,13 @@ impl RightPane {
         let side_width = (inner.width * 2 / 5).clamp(30, 72).min(inner.width / 2);
         let columns = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(0), Constraint::Length(side_width)])
+            .constraints([
+                Constraint::Min(0),
+                Constraint::Length(1),
+                Constraint::Length(side_width),
+            ])
             .split(inner);
-        let (code, rail) = (columns[0], columns[1]);
+        let (code, divider, rail) = (columns[0], columns[1], columns[2]);
         // The list's width sets the preview's scroll range, so give it before
         // the preview draws.
         preview.set_rail_width(rail.width);
@@ -2196,6 +2211,7 @@ impl RightPane {
         if let Some(panel) = self.steps.panels.get(self.steps.tabs.selected_index()) {
             panel.render(code, buf);
         }
+        render_split_divider(divider, buf);
 
         // The preview drew its code just now, so the list lines up with it.
         self.last_rail_area.set(rail);
