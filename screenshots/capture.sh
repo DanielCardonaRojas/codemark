@@ -371,5 +371,11 @@ restore_fixture_db
 record_png move-collection-thumb
 restore_fixture_db
 
+# File-finder demo GIF: bookmark creation mode (`f`). `m` creates a bookmark,
+# so restore the seed after it. The thumbnail only browses, so it needs none.
+record_gif file-finder codemark_tui_file_finder.gif
+restore_fixture_db
+record_png file-finder-thumb
+
 echo "==> Done. Updated:"
 ls -1 "$IMAGES_DIR"/codemark_tui_*.png "$IMAGES_DIR"/codemark_tui_*.gif 2>/dev/null

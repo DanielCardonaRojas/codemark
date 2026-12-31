@@ -74,6 +74,28 @@ collection's overview. On a list pane, `/` still filters the list instead (see
 
 ---
 
+## Bookmark a file from the finder
+
+You don't need an agent or the CLI to make a bookmark. Press `f` and the left
+pane becomes a file finder. The search bar fuzzy-matches every file git tracks,
+and the characters your query matched are highlighted. The list narrows as you
+type, and the selected file shows in the preview. `↑` / `↓` move through the
+list, and `Enter` moves into the preview.
+
+In the preview, move the cursor into a function or type (`/` finds it quickly)
+and press `m`. Codemark bookmarks the code around the cursor, or the lines you
+selected with `v`. It then leaves the finder and opens the new bookmark on the
+Bookmarks tab, so `c` can start a comment right away. `Esc` steps back from the
+preview to the search bar, and then out of the finder.
+
+Files with no installed grammar are still listed and marked `no grammar`. Their
+preview explains how to install one. The `[tui].finder_exclude` setting hides
+more files with gitignore-style globs.
+
+![Codemark TUI bookmark creation from the file finder](../../screenshots/images/codemark_tui_file_finder.gif)
+
+---
+
 ## Comments beside the code
 
 The side-by-side layout gives comment threads a rail of their own to the right

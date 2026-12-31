@@ -28,7 +28,8 @@ The fixture is built fresh on every capture:
 
 The comment tapes (`comments.tape`, `comments-thumb.tape`, `side-comments.tape`,
 `side-comments-thumb.tape`) write comments into the fixture DB, and
-`move-collection.tape` moves and copies collections, so `capture.sh` snapshots
+`move-collection.tape` moves and copies collections, and `file-finder.tape`
+creates a bookmark, so `capture.sh` snapshots
 the fixture's `.codemark/` dir and restores it before and after each one.
 
 Because the fixture is seeded by script rather than committed as a binary, it
@@ -86,6 +87,8 @@ The generated images live in `screenshots/images/`; the tooling (tapes,
 | `single-column-thumb.tape` | `codemark_tui_single_column_thumb.png` | Static thumbnail (a collection step, stacked) — the poster for the single-column demo in the [demo gallery](../dev-docs/guides/demo-gallery.md) |
 | `move-collection.tape` | `codemark_tui_move_collection.gif` | Animated tour of moving (`m`) a collection to `feature/query-cache` and copying (`c`) one to `release/0.9` with the branch picker and confirmation |
 | `move-collection-thumb.tape` | `codemark_tui_move_collection_thumb.png` | Static thumbnail (the open branch picker) — the poster for the move-collection demo in the [demo gallery](../dev-docs/guides/demo-gallery.md) |
+| `file-finder.tape` | `codemark_tui_file_finder.gif` | Animated tour of bookmark creation mode: `f` opens the file finder, `engh` fuzzy-filters the tracked files (matched characters highlighted), `Enter` opens a file's preview, `/fn normalize` moves the cursor, `m` bookmarks the function and opens it on the Bookmarks tab |
+| `file-finder-thumb.tape` | `codemark_tui_file_finder_thumb.png` | Static thumbnail (fuzzy-matched Files list beside a file preview) — the poster for the file-finder demo in the [demo gallery](../dev-docs/guides/demo-gallery.md) |
 | `theme.tape` | `codemark_tui_theme_<slug>.png` | Main view, once per color scheme |
 
 The demo GIF is the README's lead visual. It's recorded at full TUI resolution
