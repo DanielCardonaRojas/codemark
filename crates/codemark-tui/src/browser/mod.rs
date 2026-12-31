@@ -4728,7 +4728,7 @@ mod tests {
 
         // One frame holds code and comments: no border between them, no
         // title over the list, the scrollbar at its far right. Below it the
-        // details pane shows its Details tab alone.
+        // details pane shows its Details tab.
         let top = row(&buf, 0);
         assert!(top.contains("Steps"), "{top}");
         assert!(!top.contains("Comments") && !top.contains("Details"), "{top}");
@@ -4737,7 +4737,7 @@ mod tests {
         assert_eq!(plain.matches('┃').count(), 2, "only the frame's sides: {plain}");
         let details_top = row(&buf, bottom + 1);
         assert!(details_top.contains("Details"), "{details_top}");
-        assert!(!details_top.contains("Comments"), "comments are the list: {details_top}");
+        assert!(!details_top.contains("Comments"), "no Comments tab: {details_top}");
 
         // Clicking the border over the list, or under it, focuses the list.
         let click = |layout: &mut BrowserLayout, column: u16, row: u16| {
@@ -6472,10 +6472,16 @@ mod tests {
             || preview.loose_threads().iter().any(|t| t.root_id == "from-agent");
         assert!(drawn, "the new thread is drawn in the preview");
 
-        // The Comments tab is re-rendered in the background: apply the result.
-        let comments_tab = |layout: &BrowserLayout| match layout.right_pane.details.panels.get(1) {
+        // The Info tab lists comments too, re-rendered in the background:
+        // apply the result.
+        let comments_tab = |layout: &BrowserLayout| match layout
+            .right_pane
+            .steps
+            .panels
+            .get(super::right_pane::INFO_TAB_INDEX)
+        {
             Some(TabContent::Markdown(md)) => md.markdown().to_string(),
-            _ => panic!("comments tab"),
+            _ => panic!("info tab"),
         };
         assert!(!comments_tab(&layout).contains("looks fine"), "rendered off the UI thread");
         let ready = tokio::time::timeout(std::time::Duration::from_secs(10), async {

@@ -4,7 +4,7 @@
 //! bookmark's deepest landmark (see `codemark_core::engine::comment_anchor`).
 //! Only *anchored* threads appear inline. Whole-bookmark, orphaned and
 //! suspended threads have nowhere to sit in the code: they are listed beside
-//! it in the side-by-side layout, and in the Comments tab otherwise.
+//! it in the side-by-side layout (and the Info tab lists every comment).
 
 use codemark_core::engine::bookmark::{Bookmark, BookmarkComment};
 use codemark_core::engine::comment_anchor::{self, AnchorState};

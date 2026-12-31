@@ -814,7 +814,6 @@ fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
 pub const SHOW_TEMPLATE: &str = "codemark_show.md";
 pub const DETAILS_TEMPLATE: &str = "details_panel.md";
 pub const COLLECTION_OVERVIEW_TEMPLATE: &str = "codemark_collection_overview.md";
-pub const COMMENTS_TEMPLATE: &str = "comments_panel.md";
 pub const REMOTE_TOUR_OVERVIEW_TEMPLATE: &str = "codemark_remote_tour_overview.md";
 
 /// Get the default markdown template for the `show` command.
@@ -832,11 +831,6 @@ pub fn default_collection_overview_template() -> &'static str {
     include_str!("../../../templates/codemark_collection_overview.md")
 }
 
-/// Get the default markdown template for the comments panel.
-pub fn default_comments_template() -> &'static str {
-    include_str!("../../../templates/comments_panel.md")
-}
-
 /// Get the default markdown template for the remote tour overview panel.
 pub fn default_remote_tour_overview_template() -> &'static str {
     include_str!("../../../templates/codemark_remote_tour_overview.md")
@@ -848,7 +842,6 @@ pub fn default_template_content(name: &str) -> Option<&'static str> {
         SHOW_TEMPLATE => Some(default_show_template()),
         DETAILS_TEMPLATE => Some(default_details_template()),
         COLLECTION_OVERVIEW_TEMPLATE => Some(default_collection_overview_template()),
-        COMMENTS_TEMPLATE => Some(default_comments_template()),
         REMOTE_TOUR_OVERVIEW_TEMPLATE => Some(default_remote_tour_overview_template()),
         _ => None,
     }
@@ -871,13 +864,8 @@ pub fn create_handlebars_engine() -> Handlebars<'static> {
 }
 
 /// Every template codemark ships.
-pub const ALL_TEMPLATES: &[&str] = &[
-    SHOW_TEMPLATE,
-    DETAILS_TEMPLATE,
-    COLLECTION_OVERVIEW_TEMPLATE,
-    COMMENTS_TEMPLATE,
-    REMOTE_TOUR_OVERVIEW_TEMPLATE,
-];
+pub const ALL_TEMPLATES: &[&str] =
+    &[SHOW_TEMPLATE, DETAILS_TEMPLATE, COLLECTION_OVERVIEW_TEMPLATE, REMOTE_TOUR_OVERVIEW_TEMPLATE];
 
 /// A template on disk that is older than the one this build ships, and that the
 /// user has edited — so it cannot be refreshed automatically.
@@ -1966,66 +1954,6 @@ mod tests {
         let context = BookmarkTemplateContext::from_bookmark(&bm, &[], Path::new("."), None);
         let output = handlebars.render_template(details, &context).unwrap();
         assert!(!output.contains("Collections"), "orphan rendered a section:\n{output}");
-    }
-
-    #[test]
-    fn comments_panel_threads_replies_under_their_root() {
-        use crate::engine::bookmark::BookmarkComment;
-        let comment = |id: &str, parent: Option<&str>, at: &str, body: &str| BookmarkComment {
-            id: id.into(),
-            bookmark_id: "b".into(),
-            author: "ann".into(),
-            body: body.into(),
-            created_at: at.into(),
-            parent_id: parent.map(str::to_string),
-            query: None,
-            content_hash: None,
-            anchor_hint: None,
-        };
-        let anchored = BookmarkComment {
-            query: Some("(x) @target".into()),
-            anchor_hint: Some("L5-L5: let x = 1;".into()),
-            ..comment("c1", None, "2024-01-02T00:00:00Z", "anchored body")
-        };
-        let bm = Bookmark {
-            comments: vec![
-                anchored,
-                comment("c2", None, "2024-01-03T00:00:00Z", "second root"),
-                // Written after the second root but belongs to the first.
-                comment("c3", Some("c1"), "2024-01-04T00:00:00Z", "a reply\nover two lines"),
-            ],
-            id: "b".to_string(),
-            query: "(function_definition) @t".to_string(),
-            language: "rust".to_string(),
-            grammar_source: None,
-            forked_from: None,
-            branch: None,
-            file_path: "file.rs".to_string(),
-            content_hash: None,
-            commit_hash: None,
-            health: BookmarkHealth::Active,
-            resolution_method: None,
-            last_resolved_at: None,
-            stale_since: None,
-            created_at: "2024-01-01T00:00:00Z".to_string(),
-            created_by: None,
-            current_resolution_id: None,
-            repo_id: None,
-            tags: vec![],
-            annotations: vec![],
-        };
-        let context = BookmarkTemplateContext::from_bookmark(&bm, &[], Path::new("."), None);
-        let output = create_handlebars_engine()
-            .render_template(default_comments_template(), &context)
-            .unwrap();
-
-        let first = output.find("anchored body").unwrap();
-        let reply = output.find("> a reply\n> over two lines").unwrap();
-        let rule = output.find("---").unwrap();
-        let second = output.find("second root").unwrap();
-        assert!(first < reply && reply < rule && rule < second, "{output}");
-        assert!(output.contains("originally on `L5-L5: let x = 1;`"), "{output}");
-        assert_eq!(output.matches("---").count(), 1, "one rule between two threads:\n{output}");
     }
 
     #[test]

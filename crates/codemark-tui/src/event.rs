@@ -170,7 +170,7 @@ pub enum Event {
         /// [`HealthStatus::from_resolution_error`]: crate::component::HealthStatus::from_resolution_error
         health: crate::component::HealthStatus,
     },
-    /// The Info/Details/Comments markdown for a collection step finished
+    /// The Info/Details markdown for a collection step finished
     /// rendering on a background task. The code pane is updated inline on
     /// navigation; this carries only the expensive markdown so paging never
     /// blocks on git-ancestry projection + handlebars rendering.
@@ -183,7 +183,7 @@ pub enum Event {
         /// Bookmark the markdown was rendered for. A cheap secondary guard so a
         /// result for a step the user has already paged past is dropped.
         bookmark_id: String,
-        /// Rendered Info/Details/Comments markdown, boxed to keep the enum small.
+        /// Rendered Info/Details markdown, boxed to keep the enum small.
         markdown: Box<crate::browser::StepPreviewMarkdown>,
     },
     /// Live resolution for an open collection's steps finished (or partially

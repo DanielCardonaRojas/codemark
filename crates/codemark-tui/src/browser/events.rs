@@ -565,7 +565,7 @@ impl BrowserLayout {
     }
 
     /// Render the current step: update the code pane inline (cheap — file read +
-    /// cached highlight) and kick off the expensive Info/Details/Comments
+    /// cached highlight) and kick off the expensive Info/Details
     /// markdown render on a background task. Splitting the work this way is what
     /// keeps paging snappy: the pane the user watches updates instantly while the
     /// git-projection + handlebars markdown never blocks the event loop.
@@ -595,7 +595,7 @@ impl BrowserLayout {
         // one indexed lookup on this thread is cheap.
         let collections = super::right_pane::collection_names_for(db, &bm.id);
         let head = self.right_pane.head_commit().map(|s| s.to_string());
-        let (show_tpl, details_tpl, comments_tpl) = self.right_pane.markdown_templates();
+        let (show_tpl, details_tpl) = self.right_pane.markdown_templates();
         let event_handler = self.event_handler.clone();
         let bookmark_id = bm.id.clone();
 
@@ -614,7 +614,6 @@ impl BrowserLayout {
             let markdown = super::StepPreviewMarkdown {
                 info_markdown: render(&show_tpl),
                 details_markdown: render(&details_tpl),
-                comments_markdown: render(&comments_tpl),
             };
             let _ = event_handler.send(Event::StepPreviewReady {
                 request_id,
@@ -1609,9 +1608,6 @@ impl BrowserLayout {
                 codemark_core::templates::load_template(codemark_core::templates::SHOW_TEMPLATE);
             let details_template =
                 codemark_core::templates::load_template(codemark_core::templates::DETAILS_TEMPLATE);
-            let comments_template = codemark_core::templates::load_template(
-                codemark_core::templates::COMMENTS_TEMPLATE,
-            );
 
             // Recover from a poisoned lock: a panicked prior task can't corrupt a
             // parse cache in a way that matters (entries are independent), so reuse it.
@@ -1625,7 +1621,6 @@ impl BrowserLayout {
                 super::right_pane::PreviewTemplates {
                     show: &show_template,
                     details: &details_template,
-                    comments: &comments_template,
                 },
                 head.as_deref(),
                 // This closure runs on a spawn_blocking thread, not a runtime worker.
@@ -2401,10 +2396,6 @@ impl BrowserLayout {
                 // (Regular → Full → SideComments → PreviewOnly → Regular),
                 // skipping SideComments in the portrait layout.
                 let next = current.cycle(grow, portrait);
-                // Entering the side-by-side layout shows the comment list.
-                if next.details_beside() && !current.details_beside() {
-                    self.right_pane.show_details_tab();
-                }
                 self.right_pane_size = next;
                 // Reset details fullscreen to avoid conflicting states
                 self.details_pane_size = DetailsPaneSize::Regular;
