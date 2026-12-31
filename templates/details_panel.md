@@ -1,3 +1,10 @@
+{{#if collections}}
+**Collections**
+{{#each collections}}
+- {{escape_markdown this}}
+{{/each}}
+
+{{/if}}
 {{#if annotations}}
 {{#each annotations}}
 {{#if notes}}

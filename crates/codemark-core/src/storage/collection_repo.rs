@@ -478,6 +478,22 @@ impl Database {
         Ok(health)
     }
 
+    /// How many collections each bookmark belongs to, in a single query.
+    ///
+    /// Bookmarks in no collection (orphans) are absent from the map, so a
+    /// missing key means a count of zero. Meant to be called once per list
+    /// build rather than querying membership row by row.
+    pub fn membership_counts(&self) -> Result<std::collections::HashMap<String, usize>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT bookmark_id, COUNT(*) FROM collection_bookmarks GROUP BY bookmark_id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize)))?;
+        let counts = rows.collect::<std::result::Result<std::collections::HashMap<_, _>, _>>()?;
+        tracing::debug!(target: "codemark::db", bookmarks = counts.len(), "loaded collection membership counts");
+        Ok(counts)
+    }
+
     /// List IDs of collections that contain a specific bookmark.
     pub fn list_collection_ids_for_bookmark(&self, bookmark_id: &str) -> Result<Vec<String>> {
         let mut stmt = self
@@ -724,6 +740,29 @@ mod tests {
         // Duplicate add is silently skipped
         let added = db.add_to_collection("col-sprint-1", &["bm-0001".into()]).unwrap();
         assert_eq!(added, 0);
+    }
+
+    #[test]
+    fn membership_counts_cover_orphans_single_and_multiple_collections() {
+        init_test_env();
+        let db = Database::open_in_memory().unwrap();
+        for id in ["bm-orphan", "bm-one", "bm-many"] {
+            db.insert_bookmark(&test_bookmark(id)).unwrap();
+        }
+        // No collections at all: every bookmark is an orphan.
+        assert!(db.membership_counts().unwrap().is_empty());
+
+        for name in ["a", "b", "c"] {
+            db.insert_collection(&test_collection(name)).unwrap();
+        }
+        db.add_to_collection("col-a", &["bm-one".into(), "bm-many".into()]).unwrap();
+        db.add_to_collection("col-b", &["bm-many".into()]).unwrap();
+        db.add_to_collection("col-c", &["bm-many".into()]).unwrap();
+
+        let counts = db.membership_counts().unwrap();
+        assert_eq!(counts.get("bm-orphan"), None, "orphans have no entry");
+        assert_eq!(counts.get("bm-one"), Some(&1));
+        assert_eq!(counts.get("bm-many"), Some(&3));
     }
 
     #[test]

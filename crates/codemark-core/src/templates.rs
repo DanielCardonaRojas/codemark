@@ -69,6 +69,11 @@ pub struct BookmarkTemplateContext {
     /// Tags
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// Names of the collections this bookmark belongs to. Empty (and omitted)
+    /// for an orphan, or when the caller didn't look membership up — see
+    /// [`BookmarkTemplateContext::with_collections`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub collections: Vec<String>,
     /// Annotations
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<AnnotationTemplateContext>,
@@ -218,6 +223,7 @@ impl BookmarkTemplateContext {
             snapshot: latest_snapshot,
             breadcrumbs,
             tags: bm.tags.clone(),
+            collections: Vec::new(),
             annotations: bm
                 .annotations
                 .iter()
@@ -236,6 +242,14 @@ impl BookmarkTemplateContext {
                 })
                 .collect(),
         }
+    }
+
+    /// Attach the names of the collections the bookmark belongs to. Membership
+    /// lives in the database, not on the [`Bookmark`], so callers that have a
+    /// DB handle look it up and pass it here.
+    pub fn with_collections(mut self, collections: Vec<String>) -> Self {
+        self.collections = collections;
+        self
     }
 }
 
@@ -1937,6 +1951,21 @@ mod tests {
         let context = BookmarkTemplateContext::from_bookmark(&bm, &[], Path::new("."), None);
         let output = handlebars.render_template(default_show_template(), &context).unwrap();
         assert!(!output.contains("## Context"), "empty breadcrumbs rendered a header:\n{output}");
+
+        // Details pane: lists the collection names, and omits the section for
+        // an orphan.
+        let details = default_details_template();
+        let context = BookmarkTemplateContext::from_bookmark(&bm, &[], Path::new("."), None)
+            .with_collections(vec!["Auth *flow*".into(), "onboarding".into()]);
+        let output = handlebars.render_template(details, &context).unwrap();
+        // Names render literally: markdown punctuation is escaped.
+        assert!(
+            output.contains("**Collections**\n- Auth \\*flow\\*\n- onboarding\n"),
+            "collections missing:\n{output}"
+        );
+        let context = BookmarkTemplateContext::from_bookmark(&bm, &[], Path::new("."), None);
+        let output = handlebars.render_template(details, &context).unwrap();
+        assert!(!output.contains("Collections"), "orphan rendered a section:\n{output}");
     }
 
     #[test]

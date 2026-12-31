@@ -591,6 +591,9 @@ impl BrowserLayout {
         let request_id = self.right_pane.next_step_preview_request();
         let db = self.workspace.db_for(self.right_pane.active_repo_root.as_deref());
         let repo_path = db.path().parent().unwrap_or_else(|| db.path()).to_path_buf();
+        // Membership lives in the DB, which can't cross into the blocking task;
+        // one indexed lookup on this thread is cheap.
+        let collections = super::right_pane::collection_names_for(db, &bm.id);
         let head = self.right_pane.head_commit().map(|s| s.to_string());
         let (show_tpl, details_tpl, comments_tpl) = self.right_pane.markdown_templates();
         let event_handler = self.event_handler.clone();
@@ -603,6 +606,7 @@ impl BrowserLayout {
                     &repo_path,
                     &bm,
                     &resolutions,
+                    &collections,
                     tpl,
                     head_ref,
                 )
@@ -932,7 +936,21 @@ impl BrowserLayout {
     pub(super) fn build_bookmark_search_items(
         hits: &[crate::event::BookmarkHit],
         live: &std::collections::HashMap<String, HealthStatus>,
+        workspace: &super::workspace::RepoWorkspace,
     ) -> Vec<PanelItem> {
+        // Membership per owning repo, looked up once per repo the hits span
+        // (not per row). A repo no longer in scope marks nothing.
+        let mut membership: std::collections::HashMap<
+            &str,
+            Option<std::collections::HashMap<String, usize>>,
+        > = std::collections::HashMap::new();
+        for hit in hits {
+            membership.entry(hit.repo_root.as_str()).or_insert_with(|| {
+                workspace
+                    .get(std::path::Path::new(&hit.repo_root))
+                    .and_then(super::tabbed_panel::membership_counts_or_log)
+            });
+        }
         hits.iter()
             .map(|hit| {
                 let bm = &hit.bookmark;
@@ -978,7 +996,8 @@ impl BrowserLayout {
                     item = item.emphasis(summary);
                 }
 
-                item
+                let counts = membership.get(hit.repo_root.as_str()).and_then(Option::as_ref);
+                super::tabbed_panel::mark_orphan(item, counts, &bm.id)
             })
             .collect()
     }
@@ -995,7 +1014,8 @@ impl BrowserLayout {
 
         // Each hit is tagged with its owning repo, so the builder keys health by
         // that repo's root.
-        let items = Self::build_bookmark_search_items(hits, &self.bookmark_live_health);
+        let items =
+            Self::build_bookmark_search_items(hits, &self.bookmark_live_health, &self.workspace);
 
         // A reconcile re-run refreshes an already-visible narrowed list in place,
         // keeping the user's focus and selection instead of jumping onto the
@@ -1844,6 +1864,15 @@ impl BrowserLayout {
                     && self.should_handle_keybindings()
                     && self.comment_thread_focused()
                     && self.confirm_delete_thread() =>
+            {
+                return Some(true);
+            }
+            // `g` on a bookmark (its list row, or open on its own in the
+            // preview) goes to the collection it belongs to.
+            ratatui::crossterm::event::KeyCode::Char('g')
+                if key.modifiers.is_empty()
+                    && self.should_handle_keybindings()
+                    && self.go_to_bookmark_collection() =>
             {
                 return Some(true);
             }
