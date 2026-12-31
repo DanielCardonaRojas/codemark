@@ -50,6 +50,9 @@ pub struct PanelItem {
     /// When true, the primary `text` is treated as a file path that is
     /// compressed at render time to fit the available width of the pane.
     compress_path: bool,
+    /// Char indices into `text` a search matched (sorted), drawn highlighted
+    /// like a fuzzy finder's matches. Empty for no highlight.
+    match_indices: Vec<u32>,
     /// Optional creation timestamp (ISO-8601), used as the key for date-based
     /// [`SortMethod`](codemark_core::sort::SortMethod) ordering. ISO strings
     /// sort chronologically as plain text.
@@ -101,6 +104,7 @@ impl PanelItem {
             orphan: false,
             spinner_text: None,
             compress_path: false,
+            match_indices: Vec::new(),
             created_at: None,
             user_data: None,
             repo_name: None,
@@ -305,6 +309,13 @@ impl PanelItem {
         self
     }
 
+    /// Highlight the characters of the primary text at `indices` (char
+    /// indices, sorted), e.g. the ones a fuzzy query matched.
+    pub fn match_indices(mut self, indices: Vec<u32>) -> Self {
+        self.match_indices = indices;
+        self
+    }
+
     /// Total display width consumed by the spans rendered *after* the primary
     /// text. Used to compute how much horizontal space a compressible path may
     /// occupy. Each optional segment is preceded by a single space separator,
@@ -393,9 +404,25 @@ impl PanelItem {
                 .saturating_sub(leading)
                 .saturating_sub(self.trailing_width());
             let short = shorten_path(&self.text, budget);
-            spans.push(Span::styled(short, primary_style));
+            // A shortened path is a `../` or `...` marker plus a suffix of
+            // the full path: shift the match indices onto that suffix. Compare
+            // the strings, not their lengths: `日本/file.rs` and its short
+            // form `../file.rs` have the same char count.
+            let (marker, offset) = if short == self.text {
+                (0, 0)
+            } else {
+                (3, (self.text.chars().count() + 3).saturating_sub(short.chars().count()))
+            };
+            push_highlighted(&mut spans, short, marker, offset, &self.match_indices, primary_style);
         } else {
-            spans.push(Span::styled(&self.text, primary_style));
+            push_highlighted(
+                &mut spans,
+                self.text.clone(),
+                0,
+                0,
+                &self.match_indices,
+                primary_style,
+            );
         }
 
         // Trailing spans begin here. Any span added below must be mirrored in
@@ -486,6 +513,50 @@ impl PanelItem {
     }
 }
 
+/// Push `text` as spans, drawing the chars at `indices` (into the original
+/// text) in the match style. The first `marker` chars of `text` are a
+/// truncation marker standing in for the original's first `offset` chars, so
+/// char `c` of `text` (past the marker) is original char `c - marker + offset`.
+fn push_highlighted(
+    spans: &mut Vec<Span<'_>>,
+    text: String,
+    marker: usize,
+    offset: usize,
+    indices: &[u32],
+    style: Style,
+) {
+    if indices.is_empty() {
+        spans.push(Span::styled(text, style));
+        return;
+    }
+    let matched = style.fg(crate::theme::palette().warning).add_modifier(Modifier::BOLD);
+    let is_match =
+        |c: usize| c >= marker && indices.binary_search(&((c - marker + offset) as u32)).is_ok();
+    // Split runs only between graphemes: a combining mark drawn in its own
+    // span would leave its base letter's cell. A grapheme is highlighted
+    // when any of its chars matched.
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut run = String::new();
+    let mut run_match = false;
+    let mut c = 0;
+    for grapheme in text.graphemes(true) {
+        let len = grapheme.chars().count();
+        let m = (c..c + len).any(is_match);
+        c += len;
+        if m != run_match && !run.is_empty() {
+            spans.push(Span::styled(
+                std::mem::take(&mut run),
+                if run_match { matched } else { style },
+            ));
+        }
+        run_match = m;
+        run.push_str(grapheme);
+    }
+    if !run.is_empty() {
+        spans.push(Span::styled(run, if run_match { matched } else { style }));
+    }
+}
+
 impl Sortable for PanelItem {
     /// Order by the emphasized text (a bookmark's symbol identifier) when
     /// present, otherwise the primary text (a collection's name).
@@ -522,6 +593,75 @@ mod tests {
         let item = PanelItem::new("x");
         assert_eq!(item.repo_name(), None);
         assert_eq!(item.repo_root(), None);
+    }
+
+    /// The (possibly shortened) path's matched chars, as rendered.
+    fn matched_text(item: &PanelItem, width: u16) -> String {
+        item.to_line(false, false, width)
+            .spans
+            .iter()
+            .filter(|s| s.style.add_modifier.contains(Modifier::BOLD))
+            .map(|s| s.content.as_ref())
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    #[test]
+    fn match_indices_highlight_the_matched_chars() {
+        // "src/main.rs": m=4 a=5 i=6 n=7, r=9 s=10
+        let item = PanelItem::new("src/main.rs")
+            .no_health()
+            .compressible_path()
+            .match_indices(vec![4, 5, 6, 7, 9, 10]);
+        assert_eq!(matched_text(&item, 80), "main|rs");
+        assert!(item.to_line(false, false, 80).to_string().contains("src/main.rs"));
+        assert_eq!(matched_text(&PanelItem::new("src/main.rs").no_health(), 80), "");
+    }
+
+    #[test]
+    fn match_indices_follow_a_shortened_path() {
+        // Shortened to "../deep/file.rs": the leading "a" match falls off and
+        // the marker is never highlighted.
+        let path = "a/very/long/deep/file.rs";
+        let file = path.find("file").unwrap() as u32;
+        let item = PanelItem::new(path).no_health().compressible_path().match_indices(vec![
+            0,
+            file,
+            file + 1,
+            file + 2,
+            file + 3,
+        ]);
+        let line = item.to_line(false, false, 2 + 15).to_string();
+        assert!(line.contains("../deep/file.rs"), "{line}");
+        assert_eq!(matched_text(&item, 2 + 15), "file");
+    }
+
+    #[test]
+    fn match_indices_skip_a_marker_as_long_as_the_hidden_prefix() {
+        // `日本/file.rs` (12 columns, 10 chars) shortens to `../file.rs`
+        // (10 chars too). A match on the hidden `日` must not light up the
+        // marker.
+        let item = PanelItem::new("日本/file.rs")
+            .no_health()
+            .compressible_path()
+            .match_indices(vec![0, 3, 4, 5, 6]);
+        let line = item.to_line(false, false, 2 + 10).to_string();
+        assert!(line.contains("../file.rs"), "{line}");
+        assert_eq!(matched_text(&item, 2 + 10), "file");
+    }
+
+    #[test]
+    fn a_matched_grapheme_keeps_its_combining_mark() {
+        // "cafe\u{301}.rs": the matcher hits `e` (char 3) but not the accent
+        // (char 4); both must land in the same span, drawn in one cell.
+        let item = PanelItem::new("cafe\u{301}.rs").no_health().match_indices(vec![0, 1, 2, 3]);
+        assert_eq!(matched_text(&item, 80), "cafe\u{301}");
+
+        let area = ratatui::layout::Rect::new(0, 0, 12, 1);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(item.to_line(false, false, 12), area, &mut buf);
+        assert_eq!(buf[(5, 0)].symbol(), "e\u{301}");
+        assert_eq!(buf[(6, 0)].symbol(), ".");
     }
 
     #[test]
