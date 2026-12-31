@@ -322,6 +322,34 @@ fn rank(
     scored.into_iter().take(MAX_ROWS_SHOWN).map(|(_, i)| i).collect()
 }
 
+/// Char indices into `row.path` of the characters `query` matched, sorted, for
+/// highlighting the Files list row. With `multi_repo` the repo-name prefix is
+/// matched as in [`rank`], but only indices landing in the path are kept.
+fn path_match_indices(
+    row: &FinderRow,
+    query: &str,
+    multi_repo: bool,
+    matcher: &mut nucleo_matcher::Matcher,
+) -> Vec<u32> {
+    use nucleo_matcher::Utf32Str;
+    use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+    let prefix = if multi_repo { format!("{}/", repo_name(&row.repo_root)) } else { String::new() };
+    let text = format!("{prefix}{}", row.path);
+    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    let mut buf = Vec::new();
+    let mut indices = Vec::new();
+    pattern.indices(Utf32Str::new(&text, &mut buf), matcher, &mut indices);
+    // Atoms push their indices one after another, so they can repeat.
+    indices.sort_unstable();
+    indices.dedup();
+    let skip = prefix.chars().count() as u32;
+    indices.into_iter().filter(|&i| i >= skip).map(|i| i - skip).collect()
+}
+
 /// A repo's display name: the last component of its root.
 fn repo_name(root: &str) -> String {
     super::tabbed_panel::repo_display_name(Path::new(root))
@@ -639,8 +667,14 @@ impl BrowserLayout {
         }
         finder.applied_query = query.clone();
         let ranked = rank(&finder.rows, &query, multi_repo, &mut finder.matcher);
-        let items: Vec<PanelItem> =
-            ranked.iter().map(|&i| file_item(&finder.rows[i], i, multi_repo)).collect();
+        let items: Vec<PanelItem> = ranked
+            .iter()
+            .map(|&i| {
+                let row = &finder.rows[i];
+                let matched = path_match_indices(row, &query, multi_repo, &mut finder.matcher);
+                file_item(row, i, multi_repo).match_indices(matched)
+            })
+            .collect();
         let keep = finder.selected.clone();
         let rows: Vec<FinderRow> = finder.rows.clone();
         tracing::debug!(target: "codemark::finder", %query, shown = items.len(), total = rows.len(), "ranked files");
@@ -1295,6 +1329,16 @@ mod tests {
         assert_eq!(ranked, vec![1]);
         // Single-repo mode doesn't see repo names.
         assert!(rank(&rows, "beta main", false, &mut matcher()).is_empty());
+    }
+
+    #[test]
+    fn match_indices_point_into_the_path() {
+        let r = row("/x/beta", "src/main.rs");
+        let mut m = matcher();
+        assert_eq!(path_match_indices(&r, "main", false, &mut m), vec![4, 5, 6, 7]);
+        // The repo-name prefix is matched but its indices are dropped.
+        assert_eq!(path_match_indices(&r, "beta main", true, &mut m), vec![4, 5, 6, 7]);
+        assert!(path_match_indices(&r, "  ", false, &mut m).is_empty());
     }
 
     #[test]
