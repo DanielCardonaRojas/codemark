@@ -165,6 +165,11 @@ impl PanelItem {
         self
     }
 
+    /// Whether the item is tagged as an orphan (see [`ORPHAN_TAG`]).
+    pub fn is_orphan(&self) -> bool {
+        self.orphan
+    }
+
     /// Whether the item is marked as living in a linked git worktree.
     pub fn is_linked_worktree(&self) -> bool {
         self.linked_worktree

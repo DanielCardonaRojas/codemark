@@ -192,6 +192,32 @@ fn bookmark_to_panel_item_cached(
     item
 }
 
+/// Collection membership counts for one repo's bookmarks (see
+/// [`Database::membership_counts`]), or `None` when the lookup fails so the
+/// caller marks no row rather than every row as an orphan.
+pub(crate) fn membership_counts_or_log(
+    db: &Database,
+) -> Option<std::collections::HashMap<String, usize>> {
+    db.membership_counts()
+        .inspect_err(|e| {
+            tracing::warn!(target: "codemark::db", error = %e, "failed to load collection membership counts");
+        })
+        .ok()
+}
+
+/// Tag a bookmark row as an orphan when `membership` (from
+/// [`membership_counts_or_log`]) has no entry for it. Every builder of
+/// Bookmarks rows (full list, tag-filtered list, search results) goes through
+/// this so the tag survives narrowing the list.
+pub(crate) fn mark_orphan(
+    item: PanelItem,
+    membership: Option<&std::collections::HashMap<String, usize>>,
+    bookmark_id: &str,
+) -> PanelItem {
+    let orphan = membership.is_some_and(|counts| !counts.contains_key(bookmark_id));
+    item.orphan(orphan)
+}
+
 /// Display name for a repo root: its last path component (e.g.
 /// `/home/u/codemark` -> `codemark`), falling back to the full string.
 pub(crate) fn repo_display_name(root: &std::path::Path) -> String {
@@ -608,23 +634,14 @@ impl TabbedPanel {
         }
 
         // One GROUP BY per list build (per repo DB in multi-repo mode), never a
-        // query per row. A missing key means the bookmark is an orphan, the only
-        // case the row marks. If the lookup fails, no row is marked rather than
-        // all of them.
-        let membership = db
-            .membership_counts()
-            .inspect_err(|e| {
-                tracing::warn!(target: "codemark::db", error = %e, "failed to load collection membership counts");
-            })
-            .ok();
+        // query per row.
+        let membership = membership_counts_or_log(db);
         let bookmarks = match db.list_bookmarks(&BookmarkFilter::default()) {
             Ok(bookmarks) => bookmarks
                 .iter()
                 .map(|bm| {
                     let item = bookmark_to_panel_item_cached(bm, bookmark_live, repo_root);
-                    let orphan =
-                        membership.as_ref().is_some_and(|counts| !counts.contains_key(&bm.id));
-                    item.orphan(orphan)
+                    mark_orphan(item, membership.as_ref(), &bm.id)
                 })
                 .collect(),
             Err(_) => Vec::new(),

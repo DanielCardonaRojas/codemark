@@ -936,7 +936,21 @@ impl BrowserLayout {
     pub(super) fn build_bookmark_search_items(
         hits: &[crate::event::BookmarkHit],
         live: &std::collections::HashMap<String, HealthStatus>,
+        workspace: &super::workspace::RepoWorkspace,
     ) -> Vec<PanelItem> {
+        // Membership per owning repo, looked up once per repo the hits span
+        // (not per row). A repo no longer in scope marks nothing.
+        let mut membership: std::collections::HashMap<
+            &str,
+            Option<std::collections::HashMap<String, usize>>,
+        > = std::collections::HashMap::new();
+        for hit in hits {
+            membership.entry(hit.repo_root.as_str()).or_insert_with(|| {
+                workspace
+                    .get(std::path::Path::new(&hit.repo_root))
+                    .and_then(super::tabbed_panel::membership_counts_or_log)
+            });
+        }
         hits.iter()
             .map(|hit| {
                 let bm = &hit.bookmark;
@@ -982,7 +996,8 @@ impl BrowserLayout {
                     item = item.emphasis(summary);
                 }
 
-                item
+                let counts = membership.get(hit.repo_root.as_str()).and_then(Option::as_ref);
+                super::tabbed_panel::mark_orphan(item, counts, &bm.id)
             })
             .collect()
     }
@@ -999,7 +1014,8 @@ impl BrowserLayout {
 
         // Each hit is tagged with its owning repo, so the builder keys health by
         // that repo's root.
-        let items = Self::build_bookmark_search_items(hits, &self.bookmark_live_health);
+        let items =
+            Self::build_bookmark_search_items(hits, &self.bookmark_live_health, &self.workspace);
 
         // A reconcile re-run refreshes an already-visible narrowed list in place,
         // keeping the user's focus and selection instead of jumping onto the

@@ -2111,7 +2111,11 @@ impl BrowserLayout {
                     let items = match tab {
                         ContentTab::Bookmarks => Self::fts_bookmark_hits(&self.workspace, &query)
                             .map(|hits| {
-                                Self::build_bookmark_search_items(&hits, &self.bookmark_live_health)
+                                Self::build_bookmark_search_items(
+                                    &hits,
+                                    &self.bookmark_live_health,
+                                    &self.workspace,
+                                )
                             }),
                         ContentTab::Collections => {
                             Self::fts_collection_hits(&self.workspace, &query).map(|hits| {
@@ -2255,7 +2259,7 @@ impl BrowserLayout {
                     })
                 })
                 .collect();
-            Self::build_bookmark_search_items(&hits, &self.bookmark_live_health)
+            Self::build_bookmark_search_items(&hits, &self.bookmark_live_health, &self.workspace)
         };
 
         self.apply_reconciled_search_items(idx, items)
@@ -3157,6 +3161,7 @@ impl BrowserLayout {
             }
 
             // 2. Update Bookmarks
+            let membership = tabbed_panel::membership_counts_or_log(db);
             if let Ok(bookmarks) = db.list_bookmarks(&BookmarkFilter::default()) {
                 let filtered_bookmarks: Vec<_> = bookmarks
                     .into_iter()
@@ -3210,7 +3215,7 @@ impl BrowserLayout {
                         if multi {
                             item = item.repo(&repo_name, &root_key);
                         }
-                        item
+                        tabbed_panel::mark_orphan(item, membership.as_ref(), &bm.id)
                     })
                     .collect();
 
@@ -5525,6 +5530,83 @@ mod tests {
         assert_eq!(layout.content_tab(), Some(ContentTab::Collections));
         assert_eq!(layout.right_pane.active_tour_name.as_deref(), Some("StartupTour"));
         assert_eq!(layout.right_pane.pager_current, 1, "opened on the bookmark's step");
+    }
+
+    /// A `/` filter hiding the destination row is lifted so `g` leaves the
+    /// collection highlighted, not whichever row the filter left selected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn g_reveals_a_collection_row_hidden_by_a_filter() {
+        use ratatui::crossterm::event::KeyCode;
+        let mut layout = go_to_collection_layout("bm-second", &[]);
+        let collections = layout.tab_position(ContentTab::Collections);
+        layout
+            .left_pane
+            .content_panel
+            .get_list_panel_mut(collections)
+            .expect("collections list")
+            .set_filter("no-such-collection");
+
+        assert!(press_key(&mut layout, KeyCode::Char('g')));
+        let panel = layout.left_pane.content_panel.active_panel().expect("collections list");
+        assert_eq!(
+            panel.selected().and_then(|i| i.user_data.clone()).as_deref(),
+            Some("col-start")
+        );
+        assert_eq!(layout.right_pane.active_tour_name.as_deref(), Some("StartupTour"));
+    }
+
+    /// The orphan tag survives narrowing the Bookmarks list, by a tag filter
+    /// (`update_tours_collections`) or a search (`build_bookmark_search_items`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn orphan_tags_survive_tag_filters_and_search() {
+        let mut layout = go_to_collection_layout("bm-loner", &[]);
+        for id in ["bm-loner", "bm-second"] {
+            layout
+                .db()
+                .insert_tag(&codemark_core::engine::bookmark::Tag {
+                    bookmark_id: id.into(),
+                    tag: "shared".into(),
+                    added_at: "2026-01-01T00:00:00Z".into(),
+                    added_by: None,
+                })
+                .expect("tag bookmark");
+        }
+        let orphans = |items: &[PanelItem]| -> Vec<(String, bool)> {
+            let mut rows: Vec<_> = items
+                .iter()
+                .map(|i| (i.user_data.clone().unwrap_or_default(), i.is_orphan()))
+                .collect();
+            rows.sort();
+            rows
+        };
+        let expected = vec![("bm-loner".to_string(), true), ("bm-second".to_string(), false)];
+
+        // Tag filter.
+        let tags = layout.left_pane.filters_panel.get_list_panel_mut(0).expect("tags list");
+        tags.set_items(vec![PanelItem::new("shared").user_data("shared")]);
+        tags.activate_by_user_data("shared");
+        layout.update_tours_collections();
+        let bookmarks = layout.tab_position(ContentTab::Bookmarks);
+        let items =
+            layout.left_pane.content_panel.get_list_panel_mut(bookmarks).unwrap().all_items();
+        assert_eq!(orphans(items), expected, "tag-filtered rows");
+
+        // Search results.
+        let root = db_repo_root(layout.db()).expect("repo root");
+        let hits: Vec<_> = ["bm-loner", "bm-second"]
+            .iter()
+            .map(|id| crate::event::BookmarkHit {
+                repo_name: "repo".into(),
+                repo_root: root.clone(),
+                bookmark: layout.db().get_bookmark(id).unwrap().unwrap(),
+            })
+            .collect();
+        let items = BrowserLayout::build_bookmark_search_items(
+            &hits,
+            &layout.bookmark_live_health,
+            &layout.workspace,
+        );
+        assert_eq!(orphans(&items), expected, "search rows");
     }
 
     /// `g` on a bookmark in several collections asks which one; the pick opens

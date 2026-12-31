@@ -177,22 +177,47 @@ impl BrowserLayout {
         self.left_pane.content_panel.tabs.set_selected(position);
         self.refresh_tags();
         self.sync_steps_tab_label();
-        if let Some(panel) = self.left_pane.content_panel.active_panel_mut() {
-            // Fall back only to rows without a repo tag: a same-id row tagged
-            // with another repo is a different collection.
-            let selected = panel.select_by_identity(&collection.id, repo_root.as_deref())
-                || (repo_root.is_some() && panel.select_by_identity(&collection.id, None));
-            // Consume the cursor move so the selection poll doesn't re-preview
-            // the row (which would reopen the collection on its overview).
-            let _ = panel.take_selection_change();
-            if selected {
-                self.previewed_selection = Some((ContentTab::Collections, collection.id.clone()));
+        // A search, `/` filter or tag/branch filter can hide the collection's
+        // row; then the highlight would stay on another collection, which
+        // focusing the list would open. Lift what hides it and select again.
+        let mut selected = self.select_collection_row(&collection.id, repo_root.as_deref());
+        if !selected {
+            tracing::debug!(target: "codemark::ui", collection = %collection.name, "collection row hidden; clearing search and filters");
+            self.left_pane.search.clear();
+            self.clear_search_requests();
+            for panel in &mut self.left_pane.filters_panel.panels {
+                if let super::TabContent::List(list) = panel {
+                    list.deactivate_all();
+                }
             }
+            if let Some(list) = self.left_pane.content_panel.get_list_panel_mut(position) {
+                list.set_filter("");
+            }
+            self.update_tours_collections();
+            selected = self.select_collection_row(&collection.id, repo_root.as_deref());
+        }
+        if selected {
+            self.previewed_selection = Some((ContentTab::Collections, collection.id.clone()));
         }
 
         self.details_pane_size = super::DetailsPaneSize::Regular;
         self.right_pane.focus_steps();
         self.set_focus(FocusArea::Main);
+    }
+
+    /// Select collection `id`'s row on the (active) Collections list. The
+    /// cursor move is consumed so the selection poll doesn't re-preview the
+    /// row, which would reopen the collection on its overview.
+    fn select_collection_row(&mut self, id: &str, repo_root: Option<&str>) -> bool {
+        let Some(panel) = self.left_pane.content_panel.active_panel_mut() else {
+            return false;
+        };
+        // Fall back only to rows without a repo tag: a same-id row tagged with
+        // another repo is a different collection.
+        let selected = panel.select_by_identity(id, repo_root)
+            || (repo_root.is_some() && panel.select_by_identity(id, None));
+        let _ = panel.take_selection_change();
+        selected
     }
 
     pub(super) fn collection_picker_bindings() -> [(&'static str, &'static str); 3] {
