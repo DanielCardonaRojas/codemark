@@ -22,8 +22,8 @@ expression: "left_pane_text(&layout, 100, 30)"
 ┃                                      ┃
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 1 of 3 ┛
 ╭──Bookmarks  Collections ──────  [3]─╮
-│  ● src/main.rs fn main               │
-│  ● src/config.rs struct Config       │
+│  ● src/main.rs fn main orphan        │
+│  ● ../config.rs struct Config orphan │
 │                                      │
 │                                      │
 │                                      │

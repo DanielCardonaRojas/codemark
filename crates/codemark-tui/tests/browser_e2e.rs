@@ -1122,7 +1122,7 @@ async fn mouse_drag_selects_text_within_one_pane() {
     let (x, y) = find_on_screen(&buf, "● src/main.rs");
     assert_eq!(
         drag_select(&buf, (x, y), (99, y + 1)).as_deref(),
-        Some("● src/main.rs fn main\n● src/config.rs struct Config")
+        Some("● src/main.rs fn main orphan\n● ../config.rs struct Config orphan")
     );
 
     // A single word in the code preview comes back bare.

@@ -42,6 +42,9 @@ pub struct PanelItem {
     /// branch is checked out outside the main checkout). Draws
     /// [`LINKED_WORKTREE_ICON`] right after the primary text.
     linked_worktree: bool,
+    /// A bookmark in no collection: renders a dimmed [`ORPHAN_TAG`]. Most
+    /// bookmarks belong to a collection, so only the exception is marked.
+    orphan: bool,
     /// Optional spinner text shown at the very end of the item
     spinner_text: Option<String>,
     /// When true, the primary `text` is treated as a file path that is
@@ -63,6 +66,9 @@ pub struct PanelItem {
 /// glyph lazygit uses for branches checked out in another worktree
 /// (Nerd Font `nf-md-link_variant`).
 pub const LINKED_WORKTREE_ICON: &str = "\u{f0339}";
+
+/// Tag shown on a bookmark row that belongs to no collection.
+pub const ORPHAN_TAG: &str = "orphan";
 
 /// Sync direction indicator for tours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +98,7 @@ impl PanelItem {
             active: false,
             published: false,
             linked_worktree: false,
+            orphan: false,
             spinner_text: None,
             compress_path: false,
             created_at: None,
@@ -148,6 +155,13 @@ impl PanelItem {
     /// [`LINKED_WORKTREE_ICON`]).
     pub fn linked_worktree(mut self, linked: bool) -> Self {
         self.linked_worktree = linked;
+        self
+    }
+
+    /// Mark this (bookmark) item as belonging to no collection (see
+    /// [`ORPHAN_TAG`]).
+    pub fn orphan(mut self, orphan: bool) -> Self {
+        self.orphan = orphan;
         self
     }
 
@@ -304,8 +318,11 @@ impl PanelItem {
         if let Some(secondary) = &self.secondary_text {
             width += 1 + secondary.width();
         }
-        if let Some(metadata) = &self.metadata {
+        if let Some(metadata) = self.metadata.as_deref().filter(|m| !m.is_empty()) {
             width += 1 + metadata.width();
+        }
+        if self.orphan {
+            width += 1 + ORPHAN_TAG.width();
         }
         if matches!(self.sync_direction, Some(SyncDirection::Push) | Some(SyncDirection::Pull)) {
             width += 2; // separator + arrow
@@ -403,9 +420,19 @@ impl PanelItem {
         }
 
         // Add metadata if present
-        if let Some(metadata) = &self.metadata {
+        // (An empty value, e.g. a bookmark with no author, adds no separator.)
+        if let Some(metadata) = self.metadata.as_deref().filter(|m| !m.is_empty()) {
             spans.push(Span::raw(" "));
             spans.push(Span::styled(metadata, Style::default().fg(crate::theme::palette().accent)));
+        }
+
+        // Dimmed tag on a bookmark that belongs to no collection.
+        if self.orphan {
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(
+                ORPHAN_TAG,
+                Style::default().fg(crate::theme::palette().dim).add_modifier(Modifier::ITALIC),
+            ));
         }
 
         // Add sync direction arrow for tours (omit if synced)
@@ -523,12 +550,13 @@ mod tests {
             .sync_direction(Some(SyncDirection::Push))
             .checkmark(true)
             .published(true)
-            .linked_worktree(true);
+            .linked_worktree(true)
+            .orphan(true);
         item.spinner_text = Some("⠋".to_string());
 
         // Widths comfortably larger than the fixed trailing content, so the path
         // (not the trailing segments) is the limiting factor.
-        for width in [50u16, 65, 80] {
+        for width in [60u16, 75, 90] {
             let line = item.to_line(false, false, width);
             assert!(
                 line.width() <= width as usize,
@@ -558,5 +586,23 @@ mod tests {
         );
         let plain = PanelItem::new("tour").secondary_text("feature");
         assert!(!text(&plain).contains(LINKED_WORKTREE_ICON));
+    }
+
+    /// Only an orphan bookmark (in no collection) gets the tag; bookmarks in a
+    /// collection render unchanged.
+    #[test]
+    fn orphan_bookmark_rows_get_a_tag() {
+        let text = |item: &PanelItem| {
+            item.to_line(false, false, 80)
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        let orphan = PanelItem::new("src/a.rs").metadata("alice").orphan(true);
+        assert!(text(&orphan).ends_with(&format!("alice {ORPHAN_TAG}")), "{}", text(&orphan));
+
+        let collected = PanelItem::new("src/a.rs").metadata("alice");
+        assert!(!text(&collected).contains(ORPHAN_TAG), "{}", text(&collected));
     }
 }

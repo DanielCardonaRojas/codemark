@@ -8,8 +8,8 @@ expression: screen
 ╶──Repos  Owners  Auth ────────────────────────────────────────────────────[1]─╴
 ╶──Tags ──────────────────────────────────────────────────────── 1 of 1 ───[2]─╴
 ┏━━Bookmarks  Collections ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  [3]━┓
-┃  ● src/main.rs fn main                                                       ┃
-┃  ● src/config.rs struct Config                                               ┃
+┃  ● src/main.rs fn main orphan                                                ┃
+┃  ● src/config.rs struct Config orphan                                        ┃
 ┃                                                                              ┃
 ┃                                                                              ┃
 ┃                                                                              ┃

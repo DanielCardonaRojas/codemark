@@ -276,7 +276,27 @@ fn render_bookmark_markdown(
     current_head: Option<&str>,
 ) -> String {
     let repo_path = db.path().parent().unwrap_or_else(|| db.path());
-    render_bookmark_markdown_at(repo_path, bm, resolutions, template_content, current_head)
+    let collections = collection_names_for(db, &bm.id);
+    render_bookmark_markdown_at(
+        repo_path,
+        bm,
+        resolutions,
+        &collections,
+        template_content,
+        current_head,
+    )
+}
+
+/// Names of the collections a bookmark belongs to, for the Details pane.
+/// A lookup failure degrades to "none" (logged) rather than breaking the render.
+pub(crate) fn collection_names_for(db: &Database, bookmark_id: &str) -> Vec<String> {
+    match db.list_collections_for_bookmark(bookmark_id) {
+        Ok(collections) => collections.into_iter().map(|c| c.name).collect(),
+        Err(e) => {
+            tracing::warn!(target: "codemark::db", bookmark_id, error = %e, "failed to list collections for bookmark");
+            Vec::new()
+        }
+    }
 }
 
 /// Render a bookmark to markdown given the repository path directly (rather than
@@ -287,11 +307,13 @@ pub(crate) fn render_bookmark_markdown_at(
     repo_path: &std::path::Path,
     bm: &Bookmark,
     resolutions: &[Resolution],
+    collections: &[String],
     template_content: &str,
     current_head: Option<&str>,
 ) -> String {
     let context =
-        templates::BookmarkTemplateContext::from_bookmark(bm, resolutions, repo_path, current_head);
+        templates::BookmarkTemplateContext::from_bookmark(bm, resolutions, repo_path, current_head)
+            .with_collections(collections.to_vec());
     let handlebars = templates::create_handlebars_engine();
 
     match handlebars.render_template(template_content, &context) {
@@ -1151,11 +1173,14 @@ impl RightPane {
         // Live resolution carries no persisted resolution, so the header uses
         // the bookmark's own relative path (matches `update_preview`).
         let relative_path = bm.file_path.clone();
-        let info_markdown = render_bookmark_markdown(db, &bm, &resolutions, templates.show, head);
-        let details_markdown =
-            render_bookmark_markdown(db, &bm, &resolutions, templates.details, head);
-        let comments_markdown =
-            render_bookmark_markdown(db, &bm, &resolutions, templates.comments, head);
+        let repo_path = db.path().parent().unwrap_or_else(|| db.path());
+        let collections = collection_names_for(db, &bm.id);
+        let render = |tpl: &str| {
+            render_bookmark_markdown_at(repo_path, &bm, &resolutions, &collections, tpl, head)
+        };
+        let info_markdown = render(templates.show);
+        let details_markdown = render(templates.details);
+        let comments_markdown = render(templates.comments);
         let query = bm.query.clone();
 
         let step = StepData {

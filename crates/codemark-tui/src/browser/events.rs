@@ -591,6 +591,9 @@ impl BrowserLayout {
         let request_id = self.right_pane.next_step_preview_request();
         let db = self.workspace.db_for(self.right_pane.active_repo_root.as_deref());
         let repo_path = db.path().parent().unwrap_or_else(|| db.path()).to_path_buf();
+        // Membership lives in the DB, which can't cross into the blocking task;
+        // one indexed lookup on this thread is cheap.
+        let collections = super::right_pane::collection_names_for(db, &bm.id);
         let head = self.right_pane.head_commit().map(|s| s.to_string());
         let (show_tpl, details_tpl, comments_tpl) = self.right_pane.markdown_templates();
         let event_handler = self.event_handler.clone();
@@ -603,6 +606,7 @@ impl BrowserLayout {
                     &repo_path,
                     &bm,
                     &resolutions,
+                    &collections,
                     tpl,
                     head_ref,
                 )

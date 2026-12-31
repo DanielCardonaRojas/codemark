@@ -607,10 +607,25 @@ impl TabbedPanel {
             }
         }
 
+        // One GROUP BY per list build (per repo DB in multi-repo mode), never a
+        // query per row. A missing key means the bookmark is an orphan, the only
+        // case the row marks. If the lookup fails, no row is marked rather than
+        // all of them.
+        let membership = db
+            .membership_counts()
+            .inspect_err(|e| {
+                tracing::warn!(target: "codemark::db", error = %e, "failed to load collection membership counts");
+            })
+            .ok();
         let bookmarks = match db.list_bookmarks(&BookmarkFilter::default()) {
             Ok(bookmarks) => bookmarks
                 .iter()
-                .map(|bm| bookmark_to_panel_item_cached(bm, bookmark_live, repo_root))
+                .map(|bm| {
+                    let item = bookmark_to_panel_item_cached(bm, bookmark_live, repo_root);
+                    let orphan =
+                        membership.as_ref().is_some_and(|counts| !counts.contains_key(&bm.id));
+                    item.orphan(orphan)
+                })
                 .collect(),
             Err(_) => Vec::new(),
         };
