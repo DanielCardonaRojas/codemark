@@ -1956,10 +1956,11 @@ mod tests {
         // an orphan.
         let details = default_details_template();
         let context = BookmarkTemplateContext::from_bookmark(&bm, &[], Path::new("."), None)
-            .with_collections(vec!["auth-flow".into(), "onboarding".into()]);
+            .with_collections(vec!["Auth *flow*".into(), "onboarding".into()]);
         let output = handlebars.render_template(details, &context).unwrap();
+        // Names render literally: markdown punctuation is escaped.
         assert!(
-            output.contains("**Collections**\n- auth-flow\n- onboarding\n"),
+            output.contains("**Collections**\n- Auth \\*flow\\*\n- onboarding\n"),
             "collections missing:\n{output}"
         );
         let context = BookmarkTemplateContext::from_bookmark(&bm, &[], Path::new("."), None);

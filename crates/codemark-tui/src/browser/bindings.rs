@@ -398,6 +398,9 @@ impl BrowserLayout {
                     );
                 }
                 bindings.push(KeyBinding::new("o", "Open File").with_priority(85));
+                if self.can_go_to_collection() {
+                    bindings.push(KeyBinding::new("g", "Collection").with_priority(50));
+                }
                 if self.code_preview_focused() {
                     bindings.push(KeyBinding::new("c", "Comment").with_priority(60));
                 }

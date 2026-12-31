@@ -5555,6 +5555,63 @@ mod tests {
         assert_eq!(layout.right_pane.active_tour_name.as_deref(), Some("StartupTour"));
     }
 
+    /// The jump from Bookmarks flags the tab switch, so the event loop drops
+    /// the pane's stored `/` filter instead of applying it to collections.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn g_flags_the_tab_switch_to_clear_the_pane_filter() {
+        use ratatui::crossterm::event::KeyCode;
+        let mut layout = go_to_collection_layout("bm-second", &[]);
+        let _ = layout.take_filter_targets_to_clear();
+        press_key(&mut layout, KeyCode::Char('g'));
+        assert!(layout.take_filter_targets_to_clear().contains(&"panel3"));
+    }
+
+    /// An untagged bookmark row (single repo) still selects a repo-tagged
+    /// collection row of the focused repo, as collection search results are.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn g_selects_a_repo_tagged_collection_row_from_an_untagged_bookmark() {
+        use ratatui::crossterm::event::KeyCode;
+        let mut layout = go_to_collection_layout("bm-second", &[]);
+        let root = db_repo_root(layout.db()).expect("repo root");
+        let collections = layout.tab_position(ContentTab::Collections);
+        layout.left_pane.content_panel.get_list_panel_mut(collections).unwrap().set_items(vec![
+            PanelItem::new("OtherTour").user_data("col-other").repo("repo", root.clone()),
+            PanelItem::new("StartupTour").user_data("col-start").repo("repo", root),
+        ]);
+        // A fresh single-repo layout builds untagged bookmark rows.
+        let panel = layout.left_pane.content_panel.active_panel_mut().expect("bookmarks list");
+        panel.set_items(vec![PanelItem::new("src/start.rs").user_data("bm-second")]);
+        assert!(panel.select_by_user_data("bm-second"));
+        let _ = panel.take_selection_change();
+        press_key(&mut layout, KeyCode::Char('g'));
+        let panel = layout.left_pane.content_panel.active_panel().expect("collections list");
+        assert_eq!(
+            panel.selected().and_then(|i| i.user_data.clone()).as_deref(),
+            Some("col-start")
+        );
+        // Found in place: the list (standing in for search results) wasn't
+        // cleared and rebuilt to reveal it.
+        assert!(
+            panel.all_items().iter().any(|i| i.user_data.as_deref() == Some("col-other")),
+            "the shown rows were kept"
+        );
+    }
+
+    /// A semantic search still running when `g` jumps is dropped, so its late
+    /// result can't pull the view back, and its spinner stops.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn g_drops_a_pending_semantic_search() {
+        use ratatui::crossterm::event::KeyCode;
+        let mut layout = go_to_collection_layout("bm-second", &[]);
+        let request = layout.active_search_request;
+        layout.pending_user_search = Some((request, ContentTab::Bookmarks));
+        layout.left_pane.search.set_loading(true);
+        press_key(&mut layout, KeyCode::Char('g'));
+        assert!(layout.pending_user_search.is_none());
+        assert_ne!(layout.active_search_request, request, "late result is stale");
+        assert!(!layout.left_pane.search.is_loading());
+    }
+
     /// The orphan tag survives narrowing the Bookmarks list, by a tag filter
     /// (`update_tours_collections`) or a search (`build_bookmark_search_items`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

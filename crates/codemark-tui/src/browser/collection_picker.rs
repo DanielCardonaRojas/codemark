@@ -151,8 +151,10 @@ impl BrowserLayout {
         bookmark_id: &str,
     ) {
         // A preview queued or still resolving for the bookmark would otherwise
-        // land on top of the collection.
+        // land on top of the collection, and a semantic search still running
+        // would switch back to its results tab when it lands.
         self.cancel_inflight_preview();
+        self.drop_pending_user_search();
         let db = self.workspace.db_for(repo_root.as_deref());
         if !self.right_pane.load_collection_live_at(
             db,
@@ -174,7 +176,14 @@ impl BrowserLayout {
         // Mirror a keyboard tab switch: the Filters panel contents and the
         // steps tab label depend on the active Content tab.
         let position = self.tab_position(ContentTab::Collections);
-        self.left_pane.content_panel.tabs.set_selected(position);
+        if self.left_pane.content_panel.tabs.selected_index() != position {
+            self.left_pane.content_panel.tabs.set_selected(position);
+            // Filters are pane-scoped: drop them, and flag the switch so the
+            // event loop clears the pane's stored filter too, which would
+            // otherwise apply the Bookmarks filter to collection names.
+            self.left_pane.content_panel.clear_filters();
+            self.left_pane.content_panel.tab_changed.set(true);
+        }
         self.refresh_tags();
         self.sync_steps_tab_label();
         // A search, `/` filter or tag/branch filter can hide the collection's
@@ -209,15 +218,31 @@ impl BrowserLayout {
     /// cursor move is consumed so the selection poll doesn't re-preview the
     /// row, which would reopen the collection on its overview.
     fn select_collection_row(&mut self, id: &str, repo_root: Option<&str>) -> bool {
+        let root = repo_root.map(str::to_string).or_else(|| super::db_repo_root(self.db()));
         let Some(panel) = self.left_pane.content_panel.active_panel_mut() else {
             return false;
         };
+        // An untagged source (single-repo rows) belongs to the focused repo,
+        // whose rows may still be tagged (e.g. collection search results).
         // Fall back only to rows without a repo tag: a same-id row tagged with
         // another repo is a different collection.
-        let selected = panel.select_by_identity(id, repo_root)
-            || (repo_root.is_some() && panel.select_by_identity(id, None));
+        let selected = panel.select_by_identity(id, root.as_deref())
+            || (root.is_some() && panel.select_by_identity(id, None));
         let _ = panel.take_selection_change();
         selected
+    }
+
+    /// Forget a semantic user search still waiting for results, so its late
+    /// arrival can't switch tabs or steal focus, and stop its spinner.
+    fn drop_pending_user_search(&mut self) {
+        let Some(tab) = self.pending_user_search_tab() else { return };
+        tracing::debug!(target: "codemark::ui", ?tab, "dropping pending search for a collection jump");
+        self.active_search_request = self.active_search_request.wrapping_add(1);
+        self.pending_user_search = None;
+        if let Some(context) = self.search_contexts.get_mut(tab.index()) {
+            *context = None;
+        }
+        self.left_pane.search.set_loading(false);
     }
 
     pub(super) fn collection_picker_bindings() -> [(&'static str, &'static str); 3] {

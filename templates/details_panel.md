@@ -1,7 +1,7 @@
 {{#if collections}}
 **Collections**
 {{#each collections}}
-- {{this}}
+- {{escape_markdown this}}
 {{/each}}
 
 {{/if}}
