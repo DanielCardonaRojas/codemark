@@ -19,6 +19,9 @@ impl BrowserLayout {
         if self.agent_picker.is_some() {
             return Self::agent_picker_bindings().to_vec();
         }
+        if self.collection_picker.is_some() {
+            return Self::collection_picker_bindings().to_vec();
+        }
         if self.tag_input.is_some() {
             return Self::tag_input_bindings().to_vec();
         }
@@ -117,6 +120,7 @@ impl BrowserLayout {
                     Some(ContentTab::Bookmarks) => {
                         bindings.push(("Enter", "Preview bookmark"));
                         bindings.push(("o", "Open in editor"));
+                        bindings.push(("g", "Go to collection"));
                         bindings.push(("d", "Delete bookmark"));
                         bindings.push(("H", "Heal"));
                         bindings.push(("S", "Sort"));
@@ -133,6 +137,9 @@ impl BrowserLayout {
                     bindings.push(("Enter", enter));
                 }
                 bindings.push(("o", "Open in editor"));
+                if self.can_go_to_collection() {
+                    bindings.push(("g", "Go to collection"));
+                }
                 if self.code_preview_focused() {
                     bindings.push(("c", "Comment on code / selection"));
                     bindings.push(("v", "Select a range to comment on"));
@@ -256,6 +263,12 @@ impl BrowserLayout {
                 .map(|(k, d)| KeyBinding::new(k, d))
                 .collect();
         }
+        if self.collection_picker.is_some() {
+            return Self::collection_picker_bindings()
+                .into_iter()
+                .map(|(k, d)| KeyBinding::new(k, d))
+                .collect();
+        }
         if self.tag_input.is_some() {
             return Self::tag_input_bindings()
                 .into_iter()
@@ -364,6 +377,7 @@ impl BrowserLayout {
                                 .with_priority(HIDDEN_BINDING_PRIORITY),
                         );
                         bindings.push(KeyBinding::new("o", "Open").with_priority(85));
+                        bindings.push(KeyBinding::new("g", "Collection").with_priority(78));
                         bindings.push(KeyBinding::new("d", "Delete").with_priority(75));
                         bindings.push(
                             KeyBinding::new("H", "Heal").with_priority(HIDDEN_BINDING_PRIORITY),

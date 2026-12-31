@@ -5,6 +5,7 @@
 
 mod agent_picker;
 mod bindings;
+mod collection_picker;
 mod comment_draft;
 mod config_info;
 mod data;
@@ -331,6 +332,9 @@ pub struct BrowserLayout {
     branch_picker: Option<BranchPicker>,
     /// `a` on a thread: the agent session list (see [`agent_picker`]).
     agent_picker: Option<agent_picker::AgentPicker>,
+    /// `g` on a bookmark in several collections: which one to go to (see
+    /// [`collection_picker`]).
+    collection_picker: Option<collection_picker::CollectionPicker>,
     /// Name input for creating or renaming a tag on the Tags tab (`n` / `R`).
     /// Modal like `dialog`.
     tag_input: Option<TagInput>,
@@ -504,6 +508,7 @@ impl BrowserLayout {
             dialog: None,
             branch_picker: None,
             agent_picker: None,
+            collection_picker: None,
             tag_input: None,
             comment_draft: None,
             transfer_planning: false,
@@ -3797,6 +3802,7 @@ impl BrowserLayout {
         self.render_dialog(area, buf);
         self.render_branch_picker(area, buf);
         self.render_agent_picker(area, buf);
+        self.render_collection_picker(area, buf);
         self.render_tag_input(area, buf);
         self.render_comment_draft(area, buf);
     }
@@ -5450,6 +5456,112 @@ mod tests {
         assert_eq!(layout.focus(), FocusArea::Main);
         assert_eq!(layout.right_pane.active_tour_name.as_deref(), Some("StartupTour"));
         assert!(!layout.right_pane.overview_active, "steps flow, not the overview");
+    }
+
+    /// [`startup_layout`] with `bm-second` as step 2 of `StartupTour`, a
+    /// bookmark in no collection (`bm-loner`), and the Bookmarks list focused
+    /// on `selected`. `extra` names further collections holding `bm-second`.
+    fn go_to_collection_layout(selected: &str, extra: &[(&str, &str)]) -> BrowserLayout {
+        let mut layout = startup_layout();
+        for id in ["bm-second", "bm-loner"] {
+            layout
+                .db()
+                .insert_bookmark(&e2e_bookmark(id, &format!("fn {id}"), "src/start.rs"))
+                .expect("seed bookmark");
+        }
+        layout.db().add_to_collection("col-start", &["bm-second".into()]).expect("add step");
+        for (id, name) in extra {
+            layout.db().insert_collection(&e2e_collection(id, name)).expect("seed collection");
+            layout.db().add_to_collection(id, &["bm-second".into()]).expect("add step");
+        }
+        layout.refresh_all_panels();
+        let bookmarks = layout.tab_position(ContentTab::Bookmarks);
+        layout.left_pane.content_panel.tabs.set_selected(bookmarks);
+        let panel = layout.left_pane.content_panel.active_panel_mut().expect("bookmarks list");
+        assert!(panel.select_by_user_data(selected), "{selected} is listed");
+        let _ = panel.take_selection_change();
+        layout.set_focus(FocusArea::ContentPanel);
+        layout
+    }
+
+    fn press_key(layout: &mut BrowserLayout, code: ratatui::crossterm::event::KeyCode) -> bool {
+        use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
+        layout.handle_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+    }
+
+    /// `g` on a bookmark in one collection opens that collection on the
+    /// bookmark's step, with the Collections row selected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn g_opens_the_bookmarks_only_collection_on_its_step() {
+        use ratatui::crossterm::event::KeyCode;
+        let mut layout = go_to_collection_layout("bm-second", &[]);
+        assert!(press_key(&mut layout, KeyCode::Char('g')));
+
+        assert!(layout.collection_picker.is_none(), "no choice to make");
+        assert_eq!(layout.content_tab(), Some(ContentTab::Collections));
+        assert_eq!(layout.focus(), FocusArea::Main);
+        assert_eq!(layout.right_pane.active_tour_name.as_deref(), Some("StartupTour"));
+        assert!(!layout.right_pane.overview_active, "steps flow, not the overview");
+        assert_eq!(layout.right_pane.pager_current, 1, "opened on the bookmark's step");
+        let selected = layout
+            .left_pane
+            .content_panel
+            .active_panel()
+            .and_then(|p| p.selected())
+            .and_then(|i| i.user_data.clone());
+        assert_eq!(selected.as_deref(), Some("col-start"), "Collections row selected");
+    }
+
+    /// `g` also works on a bookmark opened on its own in the preview.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn g_from_a_previewed_bookmark_opens_its_collection() {
+        use ratatui::crossterm::event::KeyCode;
+        let mut layout = go_to_collection_layout("bm-second", &[]);
+        press_key(&mut layout, KeyCode::Enter);
+        assert_eq!(layout.focus(), FocusArea::Main);
+        assert_eq!(layout.right_pane.active_bookmark_id.as_deref(), Some("bm-second"));
+
+        assert!(press_key(&mut layout, KeyCode::Char('g')));
+        assert_eq!(layout.content_tab(), Some(ContentTab::Collections));
+        assert_eq!(layout.right_pane.active_tour_name.as_deref(), Some("StartupTour"));
+        assert_eq!(layout.right_pane.pager_current, 1, "opened on the bookmark's step");
+    }
+
+    /// `g` on a bookmark in several collections asks which one; the pick opens
+    /// it on the bookmark's step. Esc closes the picker without moving.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn g_asks_which_collection_when_there_are_several() {
+        use ratatui::crossterm::event::KeyCode;
+        let mut layout = go_to_collection_layout("bm-second", &[("col-another", "AnotherTour")]);
+
+        press_key(&mut layout, KeyCode::Char('g'));
+        assert!(layout.collection_picker.is_some(), "picker opened");
+        assert!(layout.has_active_dialog(), "and is modal");
+        press_key(&mut layout, KeyCode::Esc);
+        assert!(layout.collection_picker.is_none());
+        assert_eq!(layout.content_tab(), Some(ContentTab::Bookmarks), "cancel stays put");
+
+        press_key(&mut layout, KeyCode::Char('g'));
+        // Listed by name: AnotherTour, then StartupTour.
+        press_key(&mut layout, KeyCode::Char('j'));
+        press_key(&mut layout, KeyCode::Enter);
+        assert!(layout.collection_picker.is_none());
+        assert_eq!(layout.content_tab(), Some(ContentTab::Collections));
+        assert_eq!(layout.right_pane.active_tour_name.as_deref(), Some("StartupTour"));
+        assert_eq!(layout.right_pane.pager_current, 1, "opened on the bookmark's step");
+    }
+
+    /// `g` on an orphan says so and stays on the Bookmarks list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn g_on_an_orphan_bookmark_notifies() {
+        use ratatui::crossterm::event::KeyCode;
+        let mut layout = go_to_collection_layout("bm-loner", &[]);
+        assert!(press_key(&mut layout, KeyCode::Char('g')));
+        assert!(layout.collection_picker.is_none());
+        assert_eq!(layout.content_tab(), Some(ContentTab::Bookmarks));
+        assert_eq!(layout.focus(), FocusArea::ContentPanel);
+        let message = layout.pending_notification.as_ref().map(|n| format!("{n:?}"));
+        assert!(message.as_deref().is_some_and(|m| m.contains("no collection")), "{message:?}");
     }
 
     /// [`startup_layout`] with a second step (`bm-second`) in `StartupTour`

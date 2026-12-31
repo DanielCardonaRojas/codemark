@@ -1851,6 +1851,15 @@ impl BrowserLayout {
             {
                 return Some(true);
             }
+            // `g` on a bookmark (its list row, or open on its own in the
+            // preview) goes to the collection it belongs to.
+            ratatui::crossterm::event::KeyCode::Char('g')
+                if key.modifiers.is_empty()
+                    && self.should_handle_keybindings()
+                    && self.go_to_bookmark_collection() =>
+            {
+                return Some(true);
+            }
             // `c` / `m` copy or move the selected collection to another branch.
             ratatui::crossterm::event::KeyCode::Char('c')
                 if key.modifiers.is_empty()
