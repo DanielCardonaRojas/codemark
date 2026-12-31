@@ -340,9 +340,15 @@ fn path_match_indices(
     let prefix = if multi_repo { format!("{}/", repo_name(&row.repo_root)) } else { String::new() };
     let text = format!("{prefix}{}", row.path);
     let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
-    let mut buf = Vec::new();
+    // One haystack slot per `char`, so the indices are the char indices the
+    // row renders with. `Utf32Str::new` folds each grapheme into one slot
+    // (or keeps raw bytes when every grapheme starts with ASCII), which
+    // would shift highlights past decomposed Unicode like `e\u{301}`.
+    let chars: Vec<char> = text.chars().collect();
+    let haystack =
+        if text.is_ascii() { Utf32Str::Ascii(text.as_bytes()) } else { Utf32Str::Unicode(&chars) };
     let mut indices = Vec::new();
-    pattern.indices(Utf32Str::new(&text, &mut buf), matcher, &mut indices);
+    pattern.indices(haystack, matcher, &mut indices);
     // Atoms push their indices one after another, so they can repeat.
     indices.sort_unstable();
     indices.dedup();
@@ -1339,6 +1345,11 @@ mod tests {
         // The repo-name prefix is matched but its indices are dropped.
         assert_eq!(path_match_indices(&r, "beta main", true, &mut m), vec![4, 5, 6, 7]);
         assert!(path_match_indices(&r, "  ", false, &mut m).is_empty());
+        // Decomposed Unicode (`e` + combining acute) still yields char
+        // indices: "main" is chars 5..=8 of "é/e\u{301}/main.rs".
+        let decomposed = row("/x/beta", "é/e\u{301}/main.rs");
+        assert_eq!(path_match_indices(&decomposed, "main", false, &mut m), vec![5, 6, 7, 8]);
+        assert_eq!(path_match_indices(&decomposed, "beta main", true, &mut m), vec![5, 6, 7, 8]);
     }
 
     #[test]

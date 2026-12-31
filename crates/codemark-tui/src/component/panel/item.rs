@@ -405,10 +405,14 @@ impl PanelItem {
                 .saturating_sub(self.trailing_width());
             let short = shorten_path(&self.text, budget);
             // A shortened path is a `../` or `...` marker plus a suffix of
-            // the full path: shift the match indices onto that suffix.
-            let full = self.text.chars().count();
-            let shown = short.chars().count();
-            let (marker, offset) = if shown == full { (0, 0) } else { (3, full + 3 - shown) };
+            // the full path: shift the match indices onto that suffix. Compare
+            // the strings, not their lengths: `日本/file.rs` and its short
+            // form `../file.rs` have the same char count.
+            let (marker, offset) = if short == self.text {
+                (0, 0)
+            } else {
+                (3, (self.text.chars().count() + 3).saturating_sub(short.chars().count()))
+            };
             push_highlighted(&mut spans, short, marker, offset, &self.match_indices, primary_style);
         } else {
             push_highlighted(
@@ -623,6 +627,20 @@ mod tests {
         let line = item.to_line(false, false, 2 + 15).to_string();
         assert!(line.contains("../deep/file.rs"), "{line}");
         assert_eq!(matched_text(&item, 2 + 15), "file");
+    }
+
+    #[test]
+    fn match_indices_skip_a_marker_as_long_as_the_hidden_prefix() {
+        // `日本/file.rs` (12 columns, 10 chars) shortens to `../file.rs`
+        // (10 chars too). A match on the hidden `日` must not light up the
+        // marker.
+        let item = PanelItem::new("日本/file.rs")
+            .no_health()
+            .compressible_path()
+            .match_indices(vec![0, 3, 4, 5, 6]);
+        let line = item.to_line(false, false, 2 + 10).to_string();
+        assert!(line.contains("../file.rs"), "{line}");
+        assert_eq!(matched_text(&item, 2 + 10), "file");
     }
 
     #[test]
