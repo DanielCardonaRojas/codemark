@@ -5,9 +5,8 @@
 {{/if}}
 
 ## Overview
-| Property | Value |
-|----------|-------|
 | **Steps** | {{step_count}} |
+|-----------|----------------|
 {{#if branch}}
 | **Branch** | {{branch}} |
 {{/if}}
