@@ -1,5 +1,6 @@
 ---
 source: crates/codemark-tui/tests/browser_e2e.rs
+assertion_line: 389
 expression: "render_to_string(&layout, PORTRAIT_WIDTH, PORTRAIT_HEIGHT)"
 ---
 ╭──────────────────────────────────────────────────────────────────────────────╮
@@ -41,4 +42,4 @@ expression: "render_to_string(&layout, PORTRAIT_WIDTH, PORTRAIT_HEIGHT)"
 │                                                                              │
 │                                                                              │
 ╰──────────────────────────────────────────────────────────────────────────────╯
-╶──Details  Comments ──────────────────────────────────────────────────────[5]─╴
+╶──Details ────────────────────────────────────────────────────────────────[5]─╴

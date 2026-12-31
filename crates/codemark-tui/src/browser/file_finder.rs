@@ -1619,7 +1619,7 @@ mod tests {
         wait_previewed(&mut layout, "notes.zzz").await;
         let screen = render(&layout);
         assert!(screen.contains("File"), "{screen}");
-        for hidden in ["Steps", "Content", "Info", "Query", "Details", "Comments"] {
+        for hidden in ["Steps", "Content", "Info", "Query", "Details"] {
             assert!(!screen.contains(hidden), "{hidden} is hidden:\n{screen}");
         }
         assert!(screen.contains("notes.zzz · "), "the blocker is in the header:\n{screen}");
@@ -2119,13 +2119,11 @@ mod tests {
     async fn leaving_restores_the_right_pane_tabs() {
         let root = git_repo();
         let mut layout = layout_on(&root);
-        layout.right_pane.details.tabs.set_selected(1);
         layout.right_pane.steps.tabs.set_selected(1);
         key(&mut layout, KeyCode::Char('f'));
         wait_indexed(&mut layout).await;
         assert_eq!(layout.right_pane.steps.tabs.selected_index(), 0, "the code tab in the mode");
         key(&mut layout, KeyCode::Esc);
-        assert_eq!(layout.right_pane.details.tabs.selected_index(), 1, "Comments again");
         assert_eq!(layout.right_pane.steps.tabs.selected_index(), 1, "Info again");
     }
 

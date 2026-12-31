@@ -23,19 +23,12 @@ use std::collections::HashMap;
 /// The steps panel has tabs in order: Steps (0), Info (1), Query (2).
 pub const INFO_TAB_INDEX: usize = 1;
 
-/// Tab indices for the bottom details panel, which holds Details (0) and
-/// Comments (1) tabs created by [`TabbedPanel::new_details_comments`]. Keeping
-/// these named avoids coupling the markdown-update sites to positional literals.
-const DETAILS_TAB_INDEX: usize = 0;
-const COMMENTS_TAB_INDEX: usize = 1;
-
 /// Borrowed markdown templates used to render a bookmark preview. Bundled so
 /// the render path takes one grouped argument instead of three loose strings.
 #[derive(Clone, Copy)]
 pub(crate) struct PreviewTemplates<'a> {
     pub show: &'a str,
     pub details: &'a str,
-    pub comments: &'a str,
 }
 
 /// Draw `hint` right-aligned on the bottom border of `area`, when it fits
@@ -104,7 +97,7 @@ pub struct ReloadOutcome {
 }
 
 /// Where the right pane's markdown panels were scrolled to (overview, the
-/// Info and Query tabs, Details, Comments), for [`RightPane::restore_reading`].
+/// Info and Query tabs, Details), for [`RightPane::restore_reading`].
 #[derive(Debug, Default, Clone)]
 pub struct ReadingPositions(Vec<MarkdownPanel>);
 
@@ -120,9 +113,8 @@ pub struct ActiveSnapshot {
     collection_id: Option<String>,
     collection_source: Option<String>,
     pager_current: usize,
-    /// Selected Steps/Info/Query and Details/Comments tabs.
+    /// Selected Steps/Info/Query tab.
     steps_tab: usize,
-    details_tab: usize,
     /// Code or Details (the comment list beside the code comes back as the
     /// code: it is only there in some layouts).
     focused: RightPaneFocus,
@@ -159,8 +151,8 @@ pub struct RightPane {
     /// paging back to a step doesn't parse its file again.
     inline_threads_cache: Option<(u64, super::inline_threads::Threads)>,
     /// Whether the last frame drew the details pane beside the preview
-    /// ([`RightPaneSize::SideComments`]), its Comments tab listing threads
-    /// level with their code.
+    /// ([`RightPaneSize::SideComments`]), with the comment list beside the
+    /// code, its threads level with their code.
     side_comments: std::cell::Cell<bool>,
     /// Where the comment list was drawn beside the code last frame.
     last_rail_area: std::cell::Cell<Rect>,
@@ -186,7 +178,7 @@ pub struct RightPane {
     /// re-imports a collection under a fresh id; this finds the replacement
     /// (names aren't unique) when a refresh reloads the overview.
     pub active_collection_source: Option<String>,
-    /// Details panel showing bookmark metadata and comments (now template-driven)
+    /// Details panel showing bookmark metadata (template-driven)
     pub details: TabbedPanel,
     /// Data for each step in the current tour
     pub steps_data: Vec<StepData>,
@@ -233,8 +225,6 @@ pub struct RightPane {
     cached_show_template: String,
     /// Cached details template content to avoid repeated disk reads
     cached_details_template: String,
-    /// Cached comments template content to avoid repeated disk reads
-    cached_comments_template: String,
     /// Cached collection overview template content to avoid repeated disk reads
     cached_collection_overview_template: String,
     /// Flag set when step navigation changes and the caller must call update_preview
@@ -343,7 +333,6 @@ impl RightPane {
     pub fn new(db: &Database) -> Self {
         let cached_show_template = load_template(templates::SHOW_TEMPLATE);
         let cached_details_template = load_template(templates::DETAILS_TEMPLATE);
-        let cached_comments_template = load_template(templates::COMMENTS_TEMPLATE);
         let cached_collection_overview_template =
             load_template(templates::COLLECTION_OVERVIEW_TEMPLATE);
 
@@ -355,7 +344,7 @@ impl RightPane {
             overview_health: None,
             active_collection_id: None,
             active_collection_source: None,
-            details: TabbedPanel::new_details_comments(),
+            details: TabbedPanel::new_details(),
             steps_data: Vec::new(),
             focused: RightPaneFocus::Steps,
             pager_total: 0,
@@ -379,7 +368,6 @@ impl RightPane {
             needs_preview_update: false,
             cached_show_template,
             cached_details_template,
-            cached_comments_template,
             cached_collection_overview_template,
             cached_head_commit: {
                 let db_dir = db.path().parent().unwrap_or_else(|| db.path());
@@ -538,7 +526,7 @@ impl RightPane {
     }
 
     /// Fully re-render the preview for the current step: the code pane *and* the
-    /// Info/Details/Comments markdown, synchronously.
+    /// Info/Details markdown, synchronously.
     ///
     /// Used by the load paths (entering a collection/tour, single-bookmark
     /// preview), where one synchronous render is fine. The per-keypress paging
@@ -603,7 +591,7 @@ impl RightPane {
     /// a file read plus a syntax highlight that is cached per step (see
     /// [`CodePreview::set_code_keyed`](crate::component::CodePreview::set_code_keyed))
     /// — so it runs inline on every pager move for instant feedback. The
-    /// expensive Info/Details/Comments markdown is rendered off-thread instead.
+    /// expensive Info/Details markdown is rendered off-thread instead.
     pub fn update_step_code(&mut self) {
         let Some(step) = self.steps_data.get(self.pager_current) else { return };
 
@@ -758,7 +746,7 @@ impl RightPane {
     }
 
     /// Reload the current step's comments from `db` after one was added, then
-    /// refresh the inline threads and the Comments tab.
+    /// refresh the inline threads and the Info tab.
     pub fn reload_step_comments(&mut self, db: &Database) {
         let Some(step) = self.steps_data.get_mut(self.pager_current) else { return };
         match db.list_comments_for_bookmark(&step.bookmark.id) {
@@ -771,7 +759,7 @@ impl RightPane {
         self.reload_agent_states(db);
         self.refresh_inline_comments();
         // Supersede any background render of this step started before the
-        // save, or its stale Comments tab would replace the fresh one.
+        // save, or its stale Info tab would replace the fresh one.
         self.next_step_preview_request();
         self.update_step_markdown(db);
     }
@@ -887,7 +875,7 @@ impl RightPane {
         self.steps_data.get(self.pager_current)
     }
 
-    /// Render and apply the Info/Details/Comments markdown for the current step
+    /// Render and apply the Info/Details markdown for the current step
     /// synchronously. Split out of [`update_preview`] so the paging path can run
     /// the same work off-thread; the load paths call it inline via
     /// [`update_preview`].
@@ -909,33 +897,21 @@ impl RightPane {
             templates::DETAILS_TEMPLATE,
             head_ref,
         );
-        let comments_markdown = self.generate_markdown(
-            db,
-            &step.bookmark,
-            &step.resolutions,
-            templates::COMMENTS_TEMPLATE,
-            head_ref,
-        );
         self.apply_step_markdown(crate::browser::StepPreviewMarkdown {
             info_markdown,
             details_markdown,
-            comments_markdown,
         });
     }
 
     /// Apply pre-rendered step markdown to the Info tab and the bottom
-    /// Details/Comments panes. Pure UI-thread assignment (no rendering), so it
+    /// Details pane. Pure UI-thread assignment (no rendering), so it
     /// never blocks — this is the apply half of the background markdown render.
     pub fn apply_step_markdown(&mut self, markdown: crate::browser::StepPreviewMarkdown) {
-        let crate::browser::StepPreviewMarkdown {
-            info_markdown,
-            details_markdown,
-            comments_markdown,
-        } = markdown;
+        let crate::browser::StepPreviewMarkdown { info_markdown, details_markdown } = markdown;
         if let Some(md_panel) = self.steps.get_markdown_mut() {
             md_panel.set_markdown(info_markdown);
         }
-        self.set_details_and_comments(details_markdown, comments_markdown);
+        self.set_details(details_markdown);
     }
 
     /// The bookmark id of the step currently shown, if a collection/tour step is
@@ -974,14 +950,10 @@ impl RightPane {
         self.steps_data.get(self.pager_current).map(|s| (s.bookmark.clone(), s.resolutions.clone()))
     }
 
-    /// The cached Info/Details/Comments template strings, cloned so a background
+    /// The cached Info/Details template strings, cloned so a background
     /// task can render markdown without touching the (non-`Send`) `RightPane`.
-    pub fn markdown_templates(&self) -> (String, String, String) {
-        (
-            self.cached_show_template.clone(),
-            self.cached_details_template.clone(),
-            self.cached_comments_template.clone(),
-        )
+    pub fn markdown_templates(&self) -> (String, String) {
+        (self.cached_show_template.clone(), self.cached_details_template.clone())
     }
 
     // @lat: [[tui-line-range-selection#Load bookmark with range]]
@@ -1081,7 +1053,6 @@ impl RightPane {
             PreviewTemplates {
                 show: &self.cached_show_template,
                 details: &self.cached_details_template,
-                comments: &self.cached_comments_template,
             },
             self.cached_head_commit.as_deref(),
             // Synchronous path runs on the UI runtime worker thread.
@@ -1180,7 +1151,6 @@ impl RightPane {
         };
         let info_markdown = render(templates.show);
         let details_markdown = render(templates.details);
-        let comments_markdown = render(templates.comments);
         let query = bm.query.clone();
 
         let step = StepData {
@@ -1206,7 +1176,6 @@ impl RightPane {
             relative_path,
             info_markdown,
             details_markdown,
-            comments_markdown,
             query,
         })))
     }
@@ -1224,7 +1193,6 @@ impl RightPane {
             relative_path,
             info_markdown,
             details_markdown,
-            comments_markdown,
             query,
         } = payload;
 
@@ -1237,7 +1205,7 @@ impl RightPane {
             query_preview.set_code(query);
             query_preview.set_extension(crate::component::highlight::QUERY_EXTENSION.to_string());
         }
-        self.set_details_and_comments(details_markdown, comments_markdown);
+        self.set_details(details_markdown);
 
         self.steps_data = vec![step];
         self.pager_total = 1;
@@ -1654,7 +1622,7 @@ impl RightPane {
         if let Some(query_preview) = self.steps.get_query_preview_mut() {
             query_preview.set_code(String::new());
         }
-        self.set_details_and_comments(String::new(), String::new());
+        self.set_details(String::new());
 
         // Still call update_preview for any additional side effects
         self.update_preview(db);
@@ -1674,7 +1642,6 @@ impl RightPane {
             collection_source: self.active_collection_source.clone(),
             pager_current: self.pager_current,
             steps_tab: self.steps.tabs.selected_index(),
-            details_tab: self.details.tabs.selected_index(),
             focused: self.focused,
             preview: self.steps.get_step_preview().cloned(),
             shown_preview: self.shown_preview,
@@ -1724,7 +1691,6 @@ impl RightPane {
         self.active_collection_source = snapshot.collection_source;
         self.pager_current = snapshot.pager_current;
         self.steps.tabs.set_selected(snapshot.steps_tab);
-        self.details.tabs.set_selected(snapshot.details_tab);
         match snapshot.focused {
             RightPaneFocus::Details => self.focus_details(),
             RightPaneFocus::Steps | RightPaneFocus::Comments => self.focus_steps(),
@@ -1754,7 +1720,7 @@ impl RightPane {
             preview.set_file_header(Some(header));
             preview.jump_to_line(0);
         }
-        self.set_details_and_comments(String::new(), String::new());
+        self.set_details(String::new());
     }
 
     /// Show only the code, in a single "File" tab with no Details pane
@@ -1833,7 +1799,7 @@ impl RightPane {
 
         // Clear the Details pane so stale annotations from a previously viewed
         // bookmark don't linger beneath the overview.
-        self.set_details_and_comments(String::new(), String::new());
+        self.set_details(String::new());
 
         // No per-step code preview while showing the overview.
         self.steps_data.clear();
@@ -1862,7 +1828,7 @@ impl RightPane {
 
         // Clear the Details pane so stale annotations from a previously viewed
         // bookmark don't linger beneath the overview.
-        self.set_details_and_comments(String::new(), String::new());
+        self.set_details(String::new());
 
         // No per-step code preview while showing a remote tour overview.
         self.steps_data.clear();
@@ -1983,7 +1949,6 @@ impl RightPane {
         let template_content = match template {
             templates::SHOW_TEMPLATE => &self.cached_show_template,
             templates::DETAILS_TEMPLATE => &self.cached_details_template,
-            templates::COMMENTS_TEMPLATE => &self.cached_comments_template,
             _ => {
                 // Fallback for unknown templates (shouldn't happen in normal use)
                 return format!(
@@ -2029,8 +1994,7 @@ impl RightPane {
     ) {
         self.last_area.set(area);
 
-        // Collections have no notes or comments, so the details pane (Details /
-        // Comments tabs) is meaningless while previewing a collection overview.
+        // Collections have no notes, so the details pane is meaningless while previewing a collection overview.
         // Hide it until the collection is entered and per-bookmark previews load.
         let hide_details = size.hides_details() || self.details_hidden();
         let beside = size.details_beside() && !hide_details;
@@ -2152,24 +2116,19 @@ impl RightPane {
         }
     }
 
-    /// Borrow the markdown panel backing one of the bottom details tabs
-    /// (`DETAILS_TAB_INDEX` or `COMMENTS_TAB_INDEX`). Returns `None` if the tab
-    /// isn't a markdown panel, so callers can update content without depending
-    /// on the positional layout of `new_details_comments`.
-    fn details_markdown_mut(&mut self, tab_index: usize) -> Option<&mut MarkdownPanel> {
-        match self.details.panels.get_mut(tab_index) {
+    /// Borrow the markdown panel backing the bottom Details pane (its only
+    /// tab, see [`TabbedPanel::new_details`]).
+    fn details_markdown_mut(&mut self) -> Option<&mut MarkdownPanel> {
+        match self.details.panels.first_mut() {
             Some(crate::browser::TabContent::Markdown(md)) => Some(md),
             _ => None,
         }
     }
 
-    /// Set the markdown for both bottom details tabs in one call.
-    fn set_details_and_comments(&mut self, details_markdown: String, comments_markdown: String) {
-        if let Some(md) = self.details_markdown_mut(DETAILS_TAB_INDEX) {
+    /// Set the markdown of the bottom Details pane.
+    fn set_details(&mut self, details_markdown: String) {
+        if let Some(md) = self.details_markdown_mut() {
             md.set_markdown(details_markdown);
-        }
-        if let Some(md) = self.details_markdown_mut(COMMENTS_TAB_INDEX) {
-            md.set_markdown(comments_markdown);
         }
     }
 
@@ -2177,8 +2136,7 @@ impl RightPane {
     /// its comment list, so they read as a single viewport scrolling
     /// together. The list only accompanies the code: with the Info or Query
     /// tab the content takes the whole frame. The pager sits under it, then
-    /// the details pane with its Details tab only (the Comments tab is the
-    /// list).
+    /// the details pane.
     fn render_side_by_side(&self, area: Rect, buf: &mut Buffer) {
         let pager_height = if self.pager_total > 1 { 1 } else { 0 };
         let details_height = if self.focused == RightPaneFocus::Details {
@@ -2201,8 +2159,7 @@ impl RightPane {
             let pager = Pager::new(self.pager_total, self.pager_current).with_health(health);
             pager.render(rows[1], buf);
         }
-        self.last_details_area.set(rows[2]);
-        self.details.render_single_tab(rows[2], buf, DETAILS_TAB_INDEX);
+        self.render_details_block(rows[2], buf);
 
         let Some(preview) = self.rail_preview() else {
             if let Some(preview) = self.steps.get_step_preview() {
@@ -2253,12 +2210,6 @@ impl RightPane {
             return None;
         }
         self.steps.get_step_preview()
-    }
-
-    /// Select the details pane's Details tab: beside the code the bottom
-    /// pane shows only that one (its Comments tab is the list).
-    pub fn show_details_tab(&mut self) {
-        self.details.tabs.set_selected(DETAILS_TAB_INDEX);
     }
 
     /// Focus the comment list beside the code, when it is shown; otherwise
@@ -2909,7 +2860,7 @@ impl RightPane {
             return false;
         }
         match self.focused {
-            // Both bottom tabs (Details/Comments) are markdown panels.
+            // The bottom Details pane is a markdown panel.
             RightPaneFocus::Details => matches!(
                 self.details.panels.get(self.details.tabs.selected_index()),
                 Some(crate::browser::TabContent::Markdown(_))
@@ -3032,19 +2983,17 @@ mod tests {
     fn restore_reading_keeps_the_scroll_of_unchanged_panels() {
         let (mut pane, _db, _tmp) = right_pane_with_collection();
         let long: String = (0..50).map(|i| format!("line {i}\n\n")).collect();
-        pane.set_details_and_comments(long.clone(), "comments".into());
-        let details = |pane: &mut RightPane| {
-            pane.details_markdown_mut(DETAILS_TAB_INDEX).unwrap().scroll_offset()
-        };
-        assert!(pane.details_markdown_mut(DETAILS_TAB_INDEX).unwrap().scroll_by(7));
+        pane.set_details(long.clone());
+        let details = |pane: &mut RightPane| pane.details_markdown_mut().unwrap().scroll_offset();
+        assert!(pane.details_markdown_mut().unwrap().scroll_by(7));
         let saved = pane.active_snapshot().reading();
 
-        pane.set_details_and_comments(long.clone(), "comments".into());
+        pane.set_details(long.clone());
         assert_eq!(details(&mut pane), 0, "a reload starts at the top");
         pane.restore_reading(saved.clone());
         assert_eq!(details(&mut pane), 7, "same text: the scroll comes back");
 
-        pane.set_details_and_comments(format!("{long}more\n"), "comments".into());
+        pane.set_details(format!("{long}more\n"));
         pane.restore_reading(saved);
         assert_eq!(details(&mut pane), 0, "other text starts at the top");
     }
@@ -3253,7 +3202,6 @@ mod tests {
         pane.apply_step_markdown(crate::browser::StepPreviewMarkdown {
             info_markdown: "# INFO-MARKER".to_string(),
             details_markdown: "DETAILS-MARKER".to_string(),
-            comments_markdown: "COMMENTS-MARKER".to_string(),
         });
 
         // `get_markdown` only returns the Info panel when its tab is active
@@ -3272,7 +3220,6 @@ mod tests {
         pane.apply_step_markdown(crate::browser::StepPreviewMarkdown {
             info_markdown: "[old](codemark://bookmark/stale)".to_string(),
             details_markdown: String::new(),
-            comments_markdown: String::new(),
         });
         let area = Rect::new(0, 0, 80, 30);
         pane.render(

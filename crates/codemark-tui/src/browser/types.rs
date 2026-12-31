@@ -293,8 +293,8 @@ pub enum RightPaneSize {
     /// (details pane hidden)
     PreviewOnly,
     /// Full window width (100%) - left pane hidden, preview + pagination with
-    /// the details pane beside it on the right, its Comments tab listing the
-    /// comment threads level with their code instead of inline
+    /// the comment list beside the code on the right, its threads level with
+    /// their code instead of inline
     SideComments,
 }
 
@@ -659,17 +659,15 @@ pub struct PreviewPayload {
     pub info_markdown: String,
     /// Rendered markdown for the Details pane.
     pub details_markdown: String,
-    /// Rendered markdown for the Comments pane.
-    pub comments_markdown: String,
     /// The bookmark's query (shown in the Query tab).
     pub query: String,
 }
 
-/// The Info/Details/Comments markdown for a single collection step, rendered
+/// The Info/Details markdown for a single collection step, rendered
 /// off the UI thread.
 ///
 /// Rendering this markdown is the expensive part of a step preview: it projects
-/// each resolution's status (git ancestry queries) and compiles + renders three
+/// each resolution's status (git ancestry queries) and compiles + renders two
 /// handlebars templates. Doing it synchronously on every pager move is what made
 /// collection paging lag, so the code pane is updated inline (cheap) while this
 /// is computed on a background task and applied via
@@ -680,8 +678,6 @@ pub struct StepPreviewMarkdown {
     pub info_markdown: String,
     /// Rendered markdown for the Details pane.
     pub details_markdown: String,
-    /// Rendered markdown for the Comments pane.
-    pub comments_markdown: String,
 }
 
 /// A live-resolved update for one collection step, produced off the UI thread.
