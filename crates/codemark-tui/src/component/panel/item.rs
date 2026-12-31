@@ -532,10 +532,17 @@ fn push_highlighted(
     let matched = style.fg(crate::theme::palette().warning).add_modifier(Modifier::BOLD);
     let is_match =
         |c: usize| c >= marker && indices.binary_search(&((c - marker + offset) as u32)).is_ok();
+    // Split runs only between graphemes: a combining mark drawn in its own
+    // span would leave its base letter's cell. A grapheme is highlighted
+    // when any of its chars matched.
+    use unicode_segmentation::UnicodeSegmentation;
     let mut run = String::new();
     let mut run_match = false;
-    for (c, ch) in text.chars().enumerate() {
-        let m = is_match(c);
+    let mut c = 0;
+    for grapheme in text.graphemes(true) {
+        let len = grapheme.chars().count();
+        let m = (c..c + len).any(is_match);
+        c += len;
         if m != run_match && !run.is_empty() {
             spans.push(Span::styled(
                 std::mem::take(&mut run),
@@ -543,7 +550,7 @@ fn push_highlighted(
             ));
         }
         run_match = m;
-        run.push(ch);
+        run.push_str(grapheme);
     }
     if !run.is_empty() {
         spans.push(Span::styled(run, if run_match { matched } else { style }));
@@ -641,6 +648,20 @@ mod tests {
         let line = item.to_line(false, false, 2 + 10).to_string();
         assert!(line.contains("../file.rs"), "{line}");
         assert_eq!(matched_text(&item, 2 + 10), "file");
+    }
+
+    #[test]
+    fn a_matched_grapheme_keeps_its_combining_mark() {
+        // "cafe\u{301}.rs": the matcher hits `e` (char 3) but not the accent
+        // (char 4); both must land in the same span, drawn in one cell.
+        let item = PanelItem::new("cafe\u{301}.rs").no_health().match_indices(vec![0, 1, 2, 3]);
+        assert_eq!(matched_text(&item, 80), "cafe\u{301}");
+
+        let area = ratatui::layout::Rect::new(0, 0, 12, 1);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(item.to_line(false, false, 12), area, &mut buf);
+        assert_eq!(buf[(5, 0)].symbol(), "e\u{301}");
+        assert_eq!(buf[(6, 0)].symbol(), ".");
     }
 
     #[test]
